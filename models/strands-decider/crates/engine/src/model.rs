@@ -861,6 +861,30 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         self.forward_single(&[], &[], token_ids, false)
     }
 
+    /// Runs one causal question sequence after a reusable state prefix and returns its last
+    /// hidden row. The state prefix KV tensors are retained by the model's GPU cache.
+    ///
+    /// # Errors
+    /// Returns [`StrandsDeciderError`] when either sequence is empty or GPU execution fails.
+    pub fn forward_hidden_with_state_prefix(
+        &self,
+        state_ids: &[u32],
+        question_ids: &[u32],
+    ) -> Result<Vec<bf16>> {
+        if state_ids.is_empty() || question_ids.is_empty() {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "state and question token IDs must not be empty".to_owned(),
+            ));
+        }
+        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids])?;
+        let width = self.config.text.hidden_size;
+        let last = hidden
+            .len()
+            .checked_sub(width)
+            .ok_or_else(|| StrandsDeciderError::InvalidRequest("empty hidden output".to_owned()))?;
+        Ok(hidden[last..].to_vec())
+    }
+
     /// Computes tied `embed_tokens` vocabulary logits from one final hidden state on the GPU.
     ///
     /// # Errors

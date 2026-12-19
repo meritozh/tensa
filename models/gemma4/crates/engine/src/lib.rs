@@ -200,21 +200,27 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
             return Err(Error::InvalidInput("top_p must be finite".to_owned()));
         };
         let started = Instant::now();
-        let mut all_ids = prompt_ids.clone();
+        let state_ids = &prompt_ids[..prompt_ids.len().saturating_sub(1)];
+        let prompt_last = *prompt_ids
+            .last()
+            .ok_or_else(|| Error::InvalidInput("rendered prompt is empty".to_owned()))?;
+        let mut question_ids = vec![prompt_last];
         let mut generated_ids = Vec::with_capacity(max_tokens);
         let mut emitted = String::new();
         let mut first_token_at = None;
         let mut finish_reason = "length".to_owned();
         for _ in 0..max_tokens {
-            let hidden = self.inner.forward_hidden_token_ids(&all_ids)?;
+            let hidden = self
+                .inner
+                .forward_hidden_with_state_prefix(state_ids, &question_ids)?;
             let logits = self.inner.logits_from_hidden(&hidden)?;
             let next = sample_token(&logits, temperature, top_p, options.top_k)?;
             if is_stop_token(next) {
                 finish_reason = "stop".to_owned();
                 break;
             }
-            all_ids.push(next);
             generated_ids.push(next);
+            question_ids.push(next);
             let decoded = self
                 .tokenizer()
                 .decode(&generated_ids, false)
