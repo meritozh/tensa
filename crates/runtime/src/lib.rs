@@ -9,8 +9,6 @@
 
 pub mod artifacts;
 pub mod error;
-#[cfg(feature = "hub")]
-pub mod hub;
 pub mod jobs;
 pub mod manager;
 pub mod model;

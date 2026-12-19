@@ -97,7 +97,7 @@ serde.workspace = true
 serde_json.workspace = true
 tensa.workspace = true
 tensa-core.workspace = true
-tensa-runtime = { workspace = true, features = ["hub"] }
+tensa-runtime.workspace = true
 tensa-server = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
 tower-http.workspace = true

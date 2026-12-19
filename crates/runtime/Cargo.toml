@@ -12,38 +12,19 @@ repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 
-[features]
-default = []
-hub = [
-    "dep:anyhow",
-    "dep:futures-util",
-    "dep:indicatif",
-    "dep:reqwest",
-    "dep:secrecy",
-    "dep:url",
-]
-
 [dependencies]
-anyhow = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
-indicatif = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
 rusqlite.workspace = true
-secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 tracing.workspace = true
-url = { workspace = true, optional = true }
 uuid.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-axum.workspace = true
 tempfile = "3.27.0"
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true
