@@ -1,18 +1,21 @@
-//! Zero-Python Hugging Face Hub model resolver and resumable downloader compatible with the
-//! standard `~/.cache/huggingface/hub` layout.
+//! Zero-Python model hub resolver and resumable downloader compatible with the standard
+//! `~/.cache/huggingface/hub` layout.
 //!
-//! - Reuses any existing local snapshots downloaded by `hf`, `mlx-lm`, or `oMLX` with zero network
-//!   traffic.
+//! - Supports both **Hugging Face Hub** (`https://huggingface.co`, plus HF-compatible mirrors via
+//!   `HF_ENDPOINT`) and **ModelScope** (`https://www.modelscope.cn`).
+//! - Reuses any existing local snapshots downloaded by `hf`, `mlx-lm`, `splash`, or `oMLX` with
+//!   zero network traffic.
 //! - Automatically downloads missing weights + companion tokenizer (`tokenizer.json` &
-//!   `chat_template.jinja`) with `indicatif` progress bars, atomic `.part` -> final renames, HTTP
-//!   Range resume, `HF_TOKEN` auth (`secrecy::SecretString`), and `HF_ENDPOINT` mirrors.
+//!   `chat_template.jinja`) with `indicatif` progress bars (plus optional structured callbacks),
+//!   atomic `.part` -> final renames, HTTP Range resume, and token auth (`secrecy::SecretString`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -20,7 +23,7 @@ use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::{
     Client, StatusCode,
-    header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE},
+    header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE, USER_AGENT},
     redirect,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -30,6 +33,9 @@ use url::Url;
 
 /// Default Hugging Face Hub base endpoint.
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
+
+/// Default ModelScope Hub base endpoint.
+pub const DEFAULT_MODELSCOPE_ENDPOINT: &str = "https://www.modelscope.cn";
 
 /// Default model preset when `--model` is omitted (`64 GB Apple M5 Pro` Pareto optimum).
 pub const DEFAULT_MODEL_PRESET: &str = "oq4e-mtp";
@@ -320,7 +326,6 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in
 /// `~/.cache/huggingface/hub` containing `config.json`.
-#[cfg(any(feature = "asr", feature = "tts", feature = "svg"))]
 #[must_use]
 #[allow(clippy::disallowed_methods)]
 pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {
@@ -450,12 +455,95 @@ pub struct ResolvedModelPaths {
     pub from_cache: bool,
 }
 
-/// Options controlling Hugging Face resolution and downloading.
+/// Remote model hub backend protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HubSource {
+    /// Standard Hugging Face Hub (or HF-compatible mirror via `HF_ENDPOINT`).
+    #[default]
+    HuggingFace,
+    /// ModelScope (`https://www.modelscope.cn`) using git smart HTTP ref discovery and
+    /// ModelScope's `/api/v1/models/{org}/{repo}/repo/files` + `/models/{org}/{repo}/resolve/` API.
+    ModelScope,
+}
+
+impl HubSource {
+    /// Parses a hub source name (`"huggingface"` / `"hf"` or `"modelscope"` / `"ms"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` does not match a known hub source.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "huggingface" | "hf" | "huggingface.co" => Ok(Self::HuggingFace),
+            "modelscope" | "ms" | "modelscope.cn" | "www.modelscope.cn" => Ok(Self::ModelScope),
+            other => bail!(
+                "unknown hub source `{other}` (expected `huggingface` or `modelscope`)"
+            ),
+        }
+    }
+
+    /// Canonical lowercase identifier for this hub source.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HuggingFace => "huggingface",
+            Self::ModelScope => "modelscope",
+        }
+    }
+
+    /// Infers [`HubSource`] from an endpoint URL host (`modelscope.cn` -> [`HubSource::ModelScope`]).
+    #[must_use]
+    pub fn from_endpoint_url(url: &Url) -> Self {
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        if host == "modelscope.cn" || host.ends_with(".modelscope.cn") {
+            Self::ModelScope
+        } else {
+            Self::HuggingFace
+        }
+    }
+
+    /// Default base endpoint URL for this source.
+    #[must_use]
+    pub const fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::HuggingFace => DEFAULT_HF_ENDPOINT,
+            Self::ModelScope => DEFAULT_MODELSCOPE_ENDPOINT,
+        }
+    }
+}
+
+/// Structured progress update emitted during model downloads.
+#[derive(Debug, Clone)]
+pub struct DownloadProgress {
+    /// Canonical repository ID being downloaded.
+    pub repo_id: String,
+    /// Relative path of the current file.
+    pub file: String,
+    /// 1-based index of the current file within the batch.
+    pub file_index: usize,
+    /// Total number of files in the download batch.
+    pub total_files: usize,
+    /// Bytes downloaded so far for the current file.
+    pub file_bytes: u64,
+    /// Expected total bytes for the current file (`0` if unknown).
+    pub file_total_bytes: u64,
+    /// Bytes completed across all files in this batch (including reused blobs).
+    pub batch_bytes: u64,
+    /// Expected total bytes across all files in this batch (`0` if unknown).
+    pub batch_total_bytes: u64,
+}
+
+/// Thread-safe callback invoked with [`DownloadProgress`] updates.
+pub type ProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
+
+/// Options controlling Hugging Face / ModelScope resolution and downloading.
 #[derive(Clone)]
 pub struct HubOptions {
-    /// Base HF Hub URL (defaults to `HF_ENDPOINT` env var or `https://huggingface.co`).
+    /// Remote hub protocol (`HuggingFace` or `ModelScope`).
+    pub source: HubSource,
+    /// Base hub URL (defaults to `HF_ENDPOINT` / `MODELSCOPE_ENDPOINT` or source default).
     pub endpoint: String,
-    /// Optional HF access token (`HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`).
+    /// Optional access token (`HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` or `MODELSCOPE_TOKEN`).
     pub token: Option<SecretString>,
     /// Git revision / branch / commit SHA (default: `"main"`).
     pub revision: String,
@@ -464,49 +552,118 @@ pub struct HubOptions {
     pub cache_dir: Option<PathBuf>,
     /// When `true`, fail instead of attempting network downloads when files are missing.
     pub offline: bool,
-    /// When `true`, query Hugging Face Hub for the latest commit on `revision` even if a local
-    /// snapshot already exists, reusing unchanged files from `blobs/` via symlinks.
+    /// When `true`, query the hub for the latest commit on `revision` even if a local snapshot
+    /// already exists, reusing unchanged files from `blobs/` via symlinks.
     pub check_updates: bool,
+    /// Optional structured progress callback for GUI/host consumers.
+    pub progress: Option<ProgressCallback>,
 }
 
 impl std::fmt::Debug for HubOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HubOptions")
+            .field("source", &self.source)
             .field("endpoint", &self.endpoint)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("revision", &self.revision)
             .field("cache_dir", &self.cache_dir)
             .field("offline", &self.offline)
             .field("check_updates", &self.check_updates)
+            .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
             .finish()
     }
 }
 
 impl HubOptions {
-    /// Builds [`HubOptions`] from environment variables (`HF_ENDPOINT`, `HF_TOKEN`,
-    /// `HUGGING_FACE_HUB_TOKEN`, `HF_HUB_CACHE`, `HF_HOME`) and falls back to
-    /// `~/.cache/huggingface/token` (or `$HF_HOME/token`) for gated repositories.
+    /// Builds [`HubOptions`] from environment variables (`TENSA_HUB_SOURCE`, `HF_ENDPOINT`,
+    /// `MODELSCOPE_ENDPOINT`, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `MODELSCOPE_TOKEN`,
+    /// `HF_HUB_CACHE`, `HF_HOME`) and falls back to `~/.cache/huggingface/token` (or
+    /// `$HF_HOME/token`) for gated Hugging Face repositories.
     #[must_use]
     #[allow(clippy::disallowed_methods)]
     pub fn from_env(endpoint_override: Option<String>, offline: bool) -> Self {
-        let endpoint = endpoint_override
-            .or_else(|| std::env::var("HF_ENDPOINT").ok())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
-        let token = std::env::var("HF_TOKEN")
-            .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        let env_source = std::env::var("TENSA_HUB_SOURCE")
             .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(read_hf_token_file)
-            .map(SecretString::from);
+            .and_then(|raw| HubSource::parse(&raw).ok());
+        let env_hf_endpoint = std::env::var("HF_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let env_ms_endpoint = std::env::var("MODELSCOPE_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        let mut source = env_source.unwrap_or(HubSource::HuggingFace);
+        let raw_endpoint = endpoint_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| match source {
+                HubSource::ModelScope => env_ms_endpoint.or_else(|| {
+                    env_hf_endpoint
+                        .as_deref()
+                        .and_then(|s| Url::parse(s.trim()).ok())
+                        .filter(|u| HubSource::from_endpoint_url(u) == HubSource::ModelScope)
+                        .and(env_hf_endpoint.clone())
+                }),
+                HubSource::HuggingFace => env_hf_endpoint,
+            });
+
+        if let Some(ref ep) = raw_endpoint
+            && let Ok(parsed) = Url::parse(ep.trim())
+            && HubSource::from_endpoint_url(&parsed) == HubSource::ModelScope
+        {
+            source = HubSource::ModelScope;
+        }
+
+        let endpoint = raw_endpoint.unwrap_or_else(|| source.default_endpoint().to_owned());
+        Self::build_with_env_token(source, endpoint, offline)
+    }
+
+    /// Builds [`HubOptions`] for an explicit [`HubSource`] and optional endpoint override.
+    #[must_use]
+    #[allow(clippy::disallowed_methods)]
+    pub fn with_source(
+        source: HubSource,
+        endpoint_override: Option<String>,
+        offline: bool,
+    ) -> Self {
+        let endpoint = endpoint_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| match source {
+                HubSource::ModelScope => std::env::var("MODELSCOPE_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty()),
+                HubSource::HuggingFace => std::env::var("HF_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty()),
+            })
+            .unwrap_or_else(|| source.default_endpoint().to_owned());
+        Self::build_with_env_token(source, endpoint, offline)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn build_with_env_token(source: HubSource, endpoint: String, offline: bool) -> Self {
+        let token = match source {
+            HubSource::ModelScope => std::env::var("MODELSCOPE_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(SecretString::from),
+            HubSource::HuggingFace => std::env::var("HF_TOKEN")
+                .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(read_hf_token_file)
+                .map(SecretString::from),
+        };
         Self {
+            source,
             endpoint,
             token,
             revision: "main".to_owned(),
             cache_dir: None,
             offline,
             check_updates: false,
+            progress: None,
         }
     }
 
@@ -990,7 +1147,15 @@ async fn download_repo_files(
 ) -> Result<(PathBuf, bool)> {
     validate_repo_id(repo_id)?;
     validate_revision(&opts.revision)?;
-    let base_url = validate_endpoint(&opts.endpoint)?;
+    let raw_base_url = validate_endpoint(&opts.endpoint)?;
+    let source = if opts.source == HubSource::ModelScope
+        || HubSource::from_endpoint_url(&raw_base_url) == HubSource::ModelScope
+    {
+        HubSource::ModelScope
+    } else {
+        HubSource::HuggingFace
+    };
+    let base_url = normalize_endpoint_for_source(raw_base_url, source);
 
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(30))
@@ -1000,27 +1165,22 @@ async fn download_repo_files(
         .build()
         .context("failed to initialize HTTPS client")?;
 
-    let api_url = build_hf_api_url(&base_url, repo_id, &opts.revision)?;
-    let mut meta_req = client.get(api_url.clone());
-    if let Some(ref tok) = opts.token {
-        meta_req = meta_req.header(AUTHORIZATION, bearer_header(tok)?);
-    }
-    let meta_resp = meta_req
-        .send()
-        .await
-        .with_context(|| format!("failed to query Hugging Face metadata at {api_url}"))?;
-    if !meta_resp.status().is_success() {
-        bail!(
-            "Hugging Face API returned {} for `{repo_id}` (rev `{}`). Set HF_TOKEN if the repo is \
-             gated, or HF_ENDPOINT for a mirror.",
-            meta_resp.status(),
-            opts.revision
-        );
-    }
-    let info: HfRepoInfo = meta_resp
-        .json()
-        .await
-        .context("failed to parse Hugging Face repository metadata JSON")?;
+    let info = match source {
+        HubSource::HuggingFace => {
+            fetch_hf_repo_info(&client, &base_url, repo_id, &opts.revision, opts.token.as_ref())
+                .await?
+        }
+        HubSource::ModelScope => {
+            fetch_modelscope_repo_info(
+                &client,
+                &base_url,
+                repo_id,
+                &opts.revision,
+                opts.token.as_ref(),
+            )
+            .await?
+        }
+    };
     validate_snapshot_sha(&info.sha)?;
 
     let files: Vec<HfSibling> = info
@@ -1087,20 +1247,29 @@ async fn download_repo_files(
         DownloadFilter::TokenizerOnly => "tokenizer",
     };
     let download_count = to_download.len();
+    let batch_total_bytes: u64 = reused_bytes.saturating_add(
+        to_download
+            .iter()
+            .map(|s| s.blob_key_and_size().and_then(|(_, sz)| sz).or(s.size).unwrap_or(0))
+            .sum::<u64>(),
+    );
+    let mut completed_batch_bytes = reused_bytes;
+
     {
         let mut stderr = std::io::stderr().lock();
+        let src_name = source.as_str();
         if reused_files > 0 {
             let _ = writeln!(
                 stderr,
-                "Updating {label} `{repo_id}` (reusing {reused_files} unchanged files [{}], \
-                 downloading {download_count} changed files) -> {}",
+                "Updating {label} `{repo_id}` from {src_name} (reusing {reused_files} unchanged \
+                 files [{}], downloading {download_count} changed files) -> {}",
                 format_bytes(reused_bytes),
                 snapshot_dir.display()
             );
         } else {
             let _ = writeln!(
                 stderr,
-                "Downloading {label} `{repo_id}` ({download_count} files) -> {}",
+                "Downloading {label} `{repo_id}` from {src_name} ({download_count} files) -> {}",
                 snapshot_dir.display()
             );
         }
@@ -1109,12 +1278,23 @@ async fn download_repo_files(
     for (idx, sib) in to_download.iter().enumerate() {
         let rel_name = &sib.rfilename;
         let dest = snapshot_dir.join(rel_name);
-        let file_url = build_hf_resolve_url(&base_url, repo_id, &info.sha, rel_name)?;
+        let file_url = match source {
+            HubSource::HuggingFace => build_hf_resolve_url(&base_url, repo_id, &info.sha, rel_name)?,
+            HubSource::ModelScope => {
+                build_modelscope_resolve_url(&base_url, repo_id, &info.sha, rel_name)?
+            }
+        };
+        let progress_ctx = opts.progress.as_ref().map(|cb| FileProgressContext {
+            callback: Arc::clone(cb),
+            repo_id: repo_id.to_owned(),
+            batch_completed_before: completed_batch_bytes,
+            batch_total_bytes,
+        });
 
-        if let Some((blob_key, _expected_size)) = sib.blob_key_and_size() {
+        let downloaded_size = if let Some((blob_key, _expected_size)) = sib.blob_key_and_size() {
             tokio::fs::create_dir_all(&blobs_dir).await?;
             let blob_path = blobs_dir.join(blob_key);
-            download_single_file(
+            let sz = download_single_file(
                 &client,
                 &file_url,
                 &blob_path,
@@ -1122,10 +1302,12 @@ async fn download_repo_files(
                 idx + 1,
                 download_count,
                 rel_name,
+                progress_ctx.as_ref(),
             )
             .await
             .with_context(|| format!("failed downloading `{rel_name}` from `{repo_id}`"))?;
             link_snapshot_to_blob(&dest, rel_name, blob_key).await?;
+            sz
         } else {
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent).await?;
@@ -1138,10 +1320,12 @@ async fn download_repo_files(
                 idx + 1,
                 download_count,
                 rel_name,
+                progress_ctx.as_ref(),
             )
             .await
-            .with_context(|| format!("failed downloading `{rel_name}` from `{repo_id}`"))?;
-        }
+            .with_context(|| format!("failed downloading `{rel_name}` from `{repo_id}`"))?
+        };
+        completed_batch_bytes = completed_batch_bytes.saturating_add(downloaded_size);
     }
 
     // Atomically record refs/<revision> = <sha> (compatible with huggingface_hub cache layout).
@@ -1150,6 +1334,321 @@ async fn download_repo_files(
     Ok((snapshot_dir, download_count == 0))
 }
 
+struct FileProgressContext {
+    callback: ProgressCallback,
+    repo_id: String,
+    batch_completed_before: u64,
+    batch_total_bytes: u64,
+}
+
+async fn fetch_hf_repo_info(
+    client: &Client,
+    base_url: &Url,
+    repo_id: &str,
+    revision: &str,
+    token: Option<&SecretString>,
+) -> Result<HfRepoInfo> {
+    let api_url = build_hf_api_url(base_url, repo_id, revision)?;
+    let mut meta_req = client.get(api_url.clone());
+    if let Some(tok) = token {
+        meta_req = meta_req.header(AUTHORIZATION, bearer_header(tok)?);
+    }
+    let meta_resp = meta_req
+        .send()
+        .await
+        .with_context(|| format!("failed to query Hugging Face metadata at {api_url}"))?;
+    if !meta_resp.status().is_success() {
+        bail!(
+            "Hugging Face API returned {} for `{repo_id}` (rev `{revision}`). Set HF_TOKEN if \
+             the repo is gated, or HF_ENDPOINT / TENSA_HUB_SOURCE=modelscope for a mirror.",
+            meta_resp.status()
+        );
+    }
+    meta_resp
+        .json()
+        .await
+        .context("failed to parse Hugging Face repository metadata JSON")
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelScopeFilesResponse {
+    #[serde(rename = "Data", default)]
+    data: Option<ModelScopeFilesData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelScopeFilesData {
+    #[serde(rename = "Files", default)]
+    files: Vec<ModelScopeFileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelScopeFileEntry {
+    #[serde(rename = "Path", default)]
+    path: String,
+    #[serde(rename = "Type", default)]
+    kind: String,
+    #[serde(rename = "Size", default)]
+    size: u64,
+    #[serde(rename = "Sha256", default)]
+    sha256: String,
+    #[serde(rename = "IsLFS", default)]
+    is_lfs: bool,
+}
+
+async fn fetch_modelscope_repo_info(
+    client: &Client,
+    base_url: &Url,
+    repo_id: &str,
+    revision: &str,
+    token: Option<&SecretString>,
+) -> Result<HfRepoInfo> {
+    let upstream_repo = modelscope_upstream_repo_id(repo_id);
+    let sha = resolve_modelscope_revision(client, base_url, &upstream_repo, revision, token).await?;
+
+    let files_url = build_modelscope_files_api_url(base_url, &upstream_repo, &sha)?;
+    let mut req = client.get(files_url.clone());
+    if let Some(tok) = token {
+        req = req.header(AUTHORIZATION, bearer_header(tok)?);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to query ModelScope file list at {files_url}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "ModelScope API returned {} for `{repo_id}` (upstream `{upstream_repo}`, rev `{sha}`)",
+            resp.status()
+        );
+    }
+    let parsed: ModelScopeFilesResponse = resp
+        .json()
+        .await
+        .context("failed to parse ModelScope repository file list JSON")?;
+    let raw_files = parsed.data.map(|d| d.files).unwrap_or_default();
+    let siblings = raw_files
+        .into_iter()
+        .filter(|entry| entry.kind != "tree" && !entry.path.is_empty())
+        .map(|entry| {
+            let sha256_opt = (!entry.sha256.is_empty()).then_some(entry.sha256);
+            let lfs = if entry.is_lfs {
+                sha256_opt.as_ref().map(|digest| HfLfsInfo {
+                    sha256: digest.clone(),
+                    size: Some(entry.size),
+                })
+            } else {
+                None
+            };
+            HfSibling {
+                rfilename: entry.path,
+                blob_id: sha256_opt,
+                size: Some(entry.size),
+                lfs,
+            }
+        })
+        .collect();
+
+    Ok(HfRepoInfo { sha, siblings })
+}
+
+async fn resolve_modelscope_revision(
+    client: &Client,
+    base_url: &Url,
+    upstream_repo: &str,
+    revision: &str,
+    token: Option<&SecretString>,
+) -> Result<String> {
+    if is_40_hex_sha(revision) {
+        return Ok(revision.to_ascii_lowercase());
+    }
+    let refs_url = build_modelscope_git_refs_url(base_url, upstream_repo)?;
+    let mut req = client
+        .get(refs_url.clone())
+        .header(USER_AGENT, HeaderValue::from_static("git/2.45.0"));
+    if let Some(tok) = token {
+        req = req.header(AUTHORIZATION, bearer_header(tok)?);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to query ModelScope git refs at {refs_url}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "ModelScope git refs returned {} for `{upstream_repo}` (model may not be mirrored on \
+             ModelScope)",
+            resp.status()
+        );
+    }
+    let body = resp
+        .bytes()
+        .await
+        .context("failed reading ModelScope git ref advertisement")?;
+    let refs = parse_git_ref_advertisement(&body);
+    let rev_trimmed = revision.trim();
+    let is_default = matches!(
+        rev_trimmed,
+        "" | "main" | "master" | "HEAD" | "refs/heads/main" | "refs/heads/master"
+    );
+    let resolved = if is_default {
+        refs.get("HEAD")
+            .or_else(|| refs.get("refs/heads/master"))
+            .or_else(|| refs.get("refs/heads/main"))
+            .cloned()
+    } else {
+        let stripped = rev_trimmed
+            .strip_prefix("refs/heads/")
+            .or_else(|| rev_trimmed.strip_prefix("refs/tags/"))
+            .unwrap_or(rev_trimmed);
+        refs.get(&format!("refs/heads/{stripped}"))
+            .or_else(|| refs.get(&format!("refs/tags/{stripped}")))
+            .cloned()
+    };
+    resolved.ok_or_else(|| {
+        anyhow::anyhow!(
+            "revision `{revision}` not found on ModelScope for `{upstream_repo}`"
+        )
+    })
+}
+
+/// Maps well-known Hugging Face org/repo names to their ModelScope mirror equivalents while
+/// keeping the local `~/.cache/huggingface/hub` key identical to the canonical Hugging Face ID.
+#[must_use]
+pub fn modelscope_upstream_repo_id(repo_id: &str) -> String {
+    let Some((owner, name)) = repo_id.split_once('/') else {
+        return repo_id.to_owned();
+    };
+    let mapped_org = match owner.to_ascii_lowercase().as_str() {
+        "minimaxai" => Some("MiniMax"),
+        "openmoss-team" => Some("openmoss"),
+        "zai-org" => Some("ZhipuAI"),
+        "01-ai" => Some("01ai"),
+        "tencent" => Some("tencent-community"),
+        "openai" => Some("openai-mirror"),
+        "nvidia" => Some("nv-community"),
+        "alibaba-nlp" => Some("iic"),
+        _ => None,
+    };
+    match mapped_org {
+        Some(org) => format!("{org}/{name}"),
+        None => repo_id.to_owned(),
+    }
+}
+
+/// Parses a Git Smart HTTP (`info/refs?service=git-upload-pack`) pkt-line ref advertisement into a
+/// map of ref names (`HEAD`, `refs/heads/master`, etc.) to 40-char lowercase commit SHAs.
+#[must_use]
+pub fn parse_git_ref_advertisement(body: &[u8]) -> BTreeMap<String, String> {
+    let mut refs = BTreeMap::new();
+    let mut pos = 0_usize;
+    while pos.saturating_add(4) <= body.len() {
+        let len_hex = std::str::from_utf8(&body[pos..pos + 4]).unwrap_or("");
+        let Ok(pkt_len) = usize::from_str_radix(len_hex, 16) else {
+            break;
+        };
+        if pkt_len < 4 {
+            pos = pos.saturating_add(4);
+            continue;
+        }
+        let end = pos.saturating_add(pkt_len).min(body.len());
+        let payload = &body[pos + 4..end];
+        pos = end;
+        let line_bytes = payload.split(|&b| b == 0).next().unwrap_or(payload);
+        let line = String::from_utf8_lossy(line_bytes);
+        let trimmed = line.trim();
+        if let Some((sha, ref_name)) = trimmed.split_once(' ')
+            && is_40_hex_sha(sha)
+            && !ref_name.is_empty()
+        {
+            refs.insert(ref_name.to_owned(), sha.to_ascii_lowercase());
+        }
+    }
+    refs
+}
+
+fn is_40_hex_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_endpoint_for_source(mut base: Url, source: HubSource) -> Url {
+    if source == HubSource::ModelScope {
+        let trimmed = base.path().trim_end_matches('/');
+        if trimmed.eq_ignore_ascii_case("/models") {
+            base.set_path("");
+        }
+    }
+    base
+}
+
+fn build_modelscope_git_refs_url(base: &Url, upstream_repo: &str) -> Result<Url> {
+    let (owner, name) = upstream_repo
+        .split_once('/')
+        .context("repo_id must contain owner/name")?;
+    let mut url = base.clone();
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("ModelScope endpoint URL cannot be a base"))?;
+        segs.pop_if_empty();
+        segs.push(owner).push(&format!("{name}.git")).push("info").push("refs");
+    }
+    url.set_query(Some("service=git-upload-pack"));
+    Ok(url)
+}
+
+fn build_modelscope_files_api_url(base: &Url, upstream_repo: &str, sha: &str) -> Result<Url> {
+    let (owner, name) = upstream_repo
+        .split_once('/')
+        .context("repo_id must contain owner/name")?;
+    let mut url = base.clone();
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("ModelScope endpoint URL cannot be a base"))?;
+        segs.pop_if_empty();
+        segs.push("api")
+            .push("v1")
+            .push("models")
+            .push(owner)
+            .push(name)
+            .push("repo")
+            .push("files");
+    }
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("Revision", sha)
+        .append_pair("Recursive", "true");
+    Ok(url)
+}
+
+fn build_modelscope_resolve_url(
+    base: &Url,
+    repo_id: &str,
+    sha: &str,
+    rel_name: &str,
+) -> Result<Url> {
+    let upstream_repo = modelscope_upstream_repo_id(repo_id);
+    let (owner, name) = upstream_repo
+        .split_once('/')
+        .context("repo_id must contain owner/name")?;
+    let mut url = base.clone();
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("ModelScope endpoint URL cannot be a base"))?;
+        segs.pop_if_empty();
+        segs.push("models")
+            .push(owner)
+            .push(name)
+            .push("resolve")
+            .push(sha);
+        for part in rel_name.split('/') {
+            segs.push(part);
+        }
+    }
+    Ok(url)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_single_file(
     client: &Client,
     url: &Url,
@@ -1158,7 +1657,8 @@ async fn download_single_file(
     file_index: usize,
     total_files: usize,
     display_name: &str,
-) -> Result<()> {
+    progress_ctx: Option<&FileProgressContext>,
+) -> Result<u64> {
     let part_path = part_path_for(dest);
     let existing_len = tokio::fs::metadata(&part_path)
         .await
@@ -1199,6 +1699,7 @@ async fn download_single_file(
                         file_index,
                         total_files,
                         display_name,
+                        progress_ctx,
                     )
                     .await
                 }
@@ -1215,6 +1716,7 @@ async fn download_single_file(
                         file_index,
                         total_files,
                         display_name,
+                        progress_ctx,
                     )
                     .await
                 }
@@ -1232,6 +1734,7 @@ async fn download_single_file(
                 file_index,
                 total_files,
                 display_name,
+                progress_ctx,
             )
             .await
         }
@@ -1251,7 +1754,19 @@ async fn download_single_file(
                         dest.display()
                     )
                 })?;
-                return Ok(());
+                if let Some(ctx) = progress_ctx {
+                    (ctx.callback)(DownloadProgress {
+                        repo_id: ctx.repo_id.clone(),
+                        file: display_name.to_owned(),
+                        file_index,
+                        total_files,
+                        file_bytes: existing_len,
+                        file_total_bytes: existing_len,
+                        batch_bytes: ctx.batch_completed_before.saturating_add(existing_len),
+                        batch_total_bytes: ctx.batch_total_bytes,
+                    });
+                }
+                return Ok(existing_len);
             }
             drop(resp);
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -1264,6 +1779,7 @@ async fn download_single_file(
                 file_index,
                 total_files,
                 display_name,
+                progress_ctx,
             )
             .await
         }
@@ -1281,7 +1797,8 @@ async fn restart_full_download(
     file_index: usize,
     total_files: usize,
     display_name: &str,
-) -> Result<()> {
+    progress_ctx: Option<&FileProgressContext>,
+) -> Result<u64> {
     let mut retry = client.get(url.clone());
     if let Some(tok) = token {
         retry = retry.header(AUTHORIZATION, bearer_header(tok)?);
@@ -1301,6 +1818,7 @@ async fn restart_full_download(
         file_index,
         total_files,
         display_name,
+        progress_ctx,
     )
     .await
 }
@@ -1316,7 +1834,8 @@ async fn write_stream_to_file(
     file_index: usize,
     total_files: usize,
     display_name: &str,
-) -> Result<()> {
+    progress_ctx: Option<&FileProgressContext>,
+) -> Result<u64> {
     let pb = if total_bytes > 0 {
         let bar = ProgressBar::new(total_bytes);
         if let Ok(style) = ProgressStyle::with_template(
@@ -1342,6 +1861,7 @@ async fn write_stream_to_file(
     };
 
     let mut bytes_received = 0_u64;
+    let mut last_emit = Instant::now();
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
         let chunk = match chunk_res {
@@ -1355,6 +1875,22 @@ async fn write_stream_to_file(
         let n = u64::try_from(chunk.len()).unwrap_or(0);
         bytes_received = bytes_received.saturating_add(n);
         pb.inc(n);
+        if let Some(ctx) = progress_ctx
+            && last_emit.elapsed() >= Duration::from_millis(250)
+        {
+            let file_done = initial_bytes.saturating_add(bytes_received);
+            (ctx.callback)(DownloadProgress {
+                repo_id: ctx.repo_id.clone(),
+                file: display_name.to_owned(),
+                file_index,
+                total_files,
+                file_bytes: file_done,
+                file_total_bytes: total_bytes,
+                batch_bytes: ctx.batch_completed_before.saturating_add(file_done),
+                batch_total_bytes: ctx.batch_total_bytes,
+            });
+            last_emit = Instant::now();
+        }
     }
     file.flush().await?;
     drop(file);
@@ -1383,7 +1919,19 @@ async fn write_stream_to_file(
         )
     })?;
     pb.finish_and_clear();
-    Ok(())
+    if let Some(ctx) = progress_ctx {
+        (ctx.callback)(DownloadProgress {
+            repo_id: ctx.repo_id.clone(),
+            file: display_name.to_owned(),
+            file_index,
+            total_files,
+            file_bytes: final_size,
+            file_total_bytes: total_bytes.max(final_size),
+            batch_bytes: ctx.batch_completed_before.saturating_add(final_size),
+            batch_total_bytes: ctx.batch_total_bytes,
+        });
+    }
+    Ok(final_size)
 }
 
 /// Parsed HTTP `Content-Range` response header for byte ranges.
@@ -1888,12 +2436,14 @@ mod tests {
         ));
 
         let opts = HubOptions {
+            source: super::HubSource::HuggingFace,
             endpoint: format!("http://{addr}"),
             token: None,
             revision: "main".to_owned(),
             cache_dir: Some(temp_cache.clone()),
             offline: false,
             check_updates: false,
+            progress: None,
         };
 
         // 1. Cold auto-download: fetches model + companion tokenizer (skipping companion weights)
@@ -2069,12 +2619,14 @@ mod tests {
         ));
 
         let mut opts = HubOptions {
+            source: super::HubSource::HuggingFace,
             endpoint: format!("http://{addr}"),
             token: None,
             revision: "main".to_owned(),
             cache_dir: Some(temp_cache.clone()),
             offline: false,
             check_updates: false,
+            progress: None,
         };
 
         // 1. Initial pull downloads v1 shards into content-addressed `blobs/`.
@@ -2166,5 +2718,201 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn test_should_parse_modelscope_git_refs_and_normalize_endpoints() {
+        let sha_head = "d6647b0360bad97eaa40c0cd30c5161f57307281";
+        let sha_tag = "1111111111111111111111111111111111111111";
+        let line1 = format!("{sha_head} HEAD\0multi_ack symref=HEAD:refs/heads/master\n");
+        let line2 = format!("{sha_head} refs/heads/master\n");
+        let line3 = format!("{sha_tag} refs/tags/v1\n");
+        let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+        let body = format!(
+            "001e# service=git-upload-pack\n0000{}{}{}0000",
+            pkt(&line1),
+            pkt(&line2),
+            pkt(&line3)
+        );
+        let refs = super::parse_git_ref_advertisement(body.as_bytes());
+        assert_eq!(refs.get("HEAD").map(String::as_str), Some(sha_head));
+        assert_eq!(
+            refs.get("refs/heads/master").map(String::as_str),
+            Some(sha_head)
+        );
+        assert_eq!(refs.get("refs/tags/v1").map(String::as_str), Some(sha_tag));
+
+        assert_eq!(super::HubSource::parse("modelscope").ok(), Some(super::HubSource::ModelScope));
+        assert_eq!(super::HubSource::parse("hf").ok(), Some(super::HubSource::HuggingFace));
+        assert_eq!(
+            super::modelscope_upstream_repo_id("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"),
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+        );
+        assert_eq!(
+            super::modelscope_upstream_repo_id("zai-org/GLM-4"),
+            "ZhipuAI/GLM-4"
+        );
+
+        let parsed = url::Url::parse("https://www.modelscope.cn/models");
+        assert!(parsed.is_ok());
+        if let Ok(u) = parsed {
+            assert_eq!(
+                super::HubSource::from_endpoint_url(&u),
+                super::HubSource::ModelScope
+            );
+            let normalized = super::normalize_endpoint_for_source(u, super::HubSource::ModelScope);
+            assert_eq!(normalized.as_str(), "https://www.modelscope.cn/");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_should_download_model_from_mock_modelscope_and_hit_hf_cache() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let sha_model = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_tok = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let blob_cfg = "1111111111111111111111111111111111111111111111111111111111111111";
+        let blob_idx = "2222222222222222222222222222222222222222222222222222222222222222";
+        let blob_w1 = "3333333333333333333333333333333333333333333333333333333333333333";
+        let blob_tok = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        let pkt_refs = |sha: &str| {
+            let l1 = format!("{sha} HEAD\0symref=HEAD:refs/heads/master\n");
+            let l2 = format!("{sha} refs/heads/master\n");
+            format!(
+                "001e# service=git-upload-pack\n0000{:04x}{l1}{:04x}{l2}0000",
+                l1.len() + 4,
+                l2.len() + 4
+            )
+        };
+        let model_refs_body = pkt_refs(sha_model);
+        let tok_refs_body = pkt_refs(sha_tok);
+
+        let mock_ms = Router::new()
+            .route(
+                "/org/ms-test.git/info/refs",
+                get(move || {
+                    let b = model_refs_body.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/api/v1/models/org/ms-test/repo/files",
+                get(move || async move {
+                    axum::Json(json!({
+                        "Code": 200,
+                        "Data": {
+                            "Files": [
+                                { "Path": "sub", "Type": "tree", "Size": 0, "Sha256": "", "IsLFS": false },
+                                { "Path": "config.json", "Type": "blob", "Size": 26, "Sha256": blob_cfg, "IsLFS": false },
+                                { "Path": "model.safetensors.index.json", "Type": "blob", "Size": 61, "Sha256": blob_idx, "IsLFS": false },
+                                { "Path": "model-00001-of-00001.safetensors", "Type": "blob", "Size": 18, "Sha256": blob_w1, "IsLFS": true },
+                                { "Path": "README.md", "Type": "blob", "Size": 10, "Sha256": "", "IsLFS": false }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/models/org/ms-test/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/config.json",
+                get(|| async { r#"{"model_type":"qwen4_moe"}"# }),
+            )
+            .route(
+                "/models/org/ms-test/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.safetensors.index.json",
+                get(|| async { r#"{"weight_map":{"embed":"model-00001-of-00001.safetensors"}}"# }),
+            )
+            .route(
+                "/models/org/ms-test/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model-00001-of-00001.safetensors",
+                get(|| async { axum::response::Redirect::temporary("/cdn/shard1") }),
+            )
+            .route("/cdn/shard1", get(|| async { "MODELSCOPE_WEIGHTS" }))
+            .route(
+                "/mlx-community/Qwen4-35B-A3B-4bit-text.git/info/refs",
+                get(move || {
+                    let b = tok_refs_body.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/api/v1/models/mlx-community/Qwen4-35B-A3B-4bit-text/repo/files",
+                get(move || async move {
+                    axum::Json(json!({
+                        "Code": 200,
+                        "Data": {
+                            "Files": [
+                                { "Path": "tokenizer.json", "Type": "blob", "Size": 17, "Sha256": blob_tok, "IsLFS": false }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/models/mlx-community/Qwen4-35B-A3B-4bit-text/resolve/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/tokenizer.json",
+                get(|| async { r#"{"version":"1.0"}"# }),
+            );
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_ms).await;
+        });
+
+        let temp_cache = std::env::temp_dir().join(format!(
+            "tensa_ms_hub_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+
+        let progress_hits = Arc::new(AtomicUsize::new(0));
+        let progress_counter = Arc::clone(&progress_hits);
+        let opts = HubOptions {
+            source: super::HubSource::ModelScope,
+            endpoint: format!("http://{addr}"),
+            token: None,
+            revision: "main".to_owned(),
+            cache_dir: Some(temp_cache.clone()),
+            offline: false,
+            check_updates: false,
+            progress: Some(Arc::new(move |_| {
+                progress_counter.fetch_add(1, Ordering::SeqCst);
+            })),
+        };
+
+        let first = resolve_or_download_model("org/ms-test", None, None, &opts).await;
+        assert!(first.is_ok(), "ModelScope download failed: {first:?}");
+        if let Ok(res) = first {
+            assert!(!res.from_cache);
+            assert!(res.model_dir.join("config.json").is_file());
+            assert_eq!(
+                tokio::fs::read_to_string(res.model_dir.join("model-00001-of-00001.safetensors"))
+                    .await
+                    .ok()
+                    .as_deref(),
+                Some("MODELSCOPE_WEIGHTS")
+            );
+            assert!(res.tokenizer_path.as_ref().is_some_and(|p| p.is_file()));
+        }
+        assert!(progress_hits.load(Ordering::SeqCst) >= 3);
+
+        // Must hit the standard Hugging Face cache layout offline afterwards.
+        let mut offline_opts = opts;
+        offline_opts.offline = true;
+        let second = resolve_or_download_model("org/ms-test", None, None, &offline_opts).await;
+        assert!(second.is_ok(), "offline cache hit after ModelScope failed: {second:?}");
+        if let Ok(res2) = second {
+            assert!(res2.from_cache);
+        }
+
+        server_task.abort();
+        let _ = tokio::fs::remove_dir_all(&temp_cache).await;
     }
 }

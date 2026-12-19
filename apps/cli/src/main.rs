@@ -10,7 +10,7 @@
 mod audio;
 mod chat;
 mod client;
-mod hub;
+pub(crate) use tensa_runtime::hub;
 mod plugins;
 mod web;
 
@@ -38,7 +38,7 @@ use crate::{
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
-    hub::{DEFAULT_MODEL_PRESET, HubOptions, resolve_or_download_model},
+    hub::{DEFAULT_MODEL_PRESET, HubOptions, HubSource, resolve_or_download_model},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -232,15 +232,18 @@ enum Command {
         #[arg(long)]
         cancel: Option<String>,
     },
-    /// Download a model preset or Hugging Face repository into the local cache.
+    /// Download a model preset or Hugging Face / ModelScope repository into the local cache.
     Pull {
-        /// Preset name (`oq4e-mtp`, `4bit`) or Hugging Face `owner/repo`.
+        /// Preset name (`oq4e-mtp`, `4bit`) or `owner/repo`.
         #[arg(default_value = DEFAULT_MODEL_PRESET)]
         model: String,
         /// List built-in downloadable presets and exit.
         #[arg(long)]
         list: bool,
-        /// Optional Hugging Face endpoint override.
+        /// Remote model hub source (`huggingface` or `modelscope`).
+        #[arg(long, env = "TENSA_HUB_SOURCE")]
+        source: Option<String>,
+        /// Optional hub endpoint override (e.g. `https://hf-mirror.com` or `https://www.modelscope.cn`).
         #[arg(long)]
         hf_endpoint: Option<String>,
         /// Query Hub for updates even when a local snapshot is cached.
@@ -672,9 +675,10 @@ async fn main() -> Result<()> {
         Command::Pull {
             model,
             list,
+            source,
             hf_endpoint,
             update,
-        } => cmd_pull(&model, list, hf_endpoint, update).await,
+        } => cmd_pull(&model, list, source.as_deref(), hf_endpoint, update).await,
         Command::Chat {
             model,
             system,
@@ -1042,6 +1046,7 @@ fn cmd_hardware() -> Result<()> {
 async fn cmd_pull(
     model: &str,
     list: bool,
+    source: Option<&str>,
     hf_endpoint: Option<String>,
     update: bool,
 ) -> Result<()> {
@@ -1061,7 +1066,12 @@ async fn cmd_pull(
         }
         return Ok(());
     }
-    let mut hub_opts = HubOptions::from_env(hf_endpoint, false);
+    let mut hub_opts = if let Some(src_raw) = source {
+        let parsed = HubSource::parse(src_raw)?;
+        HubOptions::with_source(parsed, hf_endpoint, false)
+    } else {
+        HubOptions::from_env(hf_endpoint, false)
+    };
     hub_opts.check_updates = update;
     let resolved = resolve_or_download_model(model, None, None, &hub_opts).await?;
     let mut out = io::stdout().lock();
