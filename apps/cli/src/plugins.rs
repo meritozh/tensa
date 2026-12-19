@@ -11,6 +11,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tensa_server::PluginRegistry;
 #[cfg(any(
     feature = "qwen4",
+    feature = "gemma4",
     feature = "asr",
     feature = "tts",
     feature = "indextts",
@@ -46,6 +47,8 @@ pub struct ModelServeOptions {
     pub bind: SocketAddr,
     pub config: Option<PathBuf>,
     pub qwen4_model_dir: Option<PathBuf>,
+    pub gemma4_model_dir: Option<PathBuf>,
+    pub gemma4_model_id: String,
     pub tokenizer: Option<PathBuf>,
     pub qwen4_model_id: String,
     pub dense_bits: Option<String>,
@@ -102,6 +105,15 @@ pub async fn build_default_registry(
             qwen4_kv_spill_dir: opts.qwen4_kv_spill_dir,
             qwen4_kv_snapshot_dir: opts.qwen4_kv_snapshot_dir,
             resolved,
+        }));
+    }
+
+    #[cfg(feature = "gemma4")]
+    {
+        registry.push(Box::new(Gemma4Plugin {
+            backend: Arc::clone(&backend),
+            model_dir: opts.gemma4_model_dir,
+            model_id: opts.gemma4_model_id,
         }));
     }
 
@@ -199,6 +211,53 @@ pub async fn build_default_registry(
 
 // ---------------------------------------------------------------------------
 // 1. Qwen4 Chat / Reasoning / Anthropic / OpenAI Responses plugin
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gemma4")]
+#[derive(Debug)]
+struct Gemma4Plugin {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: Option<PathBuf>,
+    model_id: String,
+}
+
+#[cfg(feature = "gemma4")]
+impl CapabilityPlugin for Gemma4Plugin {
+    fn name(&self) -> &'static str {
+        "gemma4"
+    }
+
+    fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        let Some(model_dir) = &self.model_dir else {
+            return Ok(None);
+        };
+        if !model_dir.join("config.json").is_file() {
+            return Err(format!(
+                "Gemma 4 config.json is missing in {}",
+                model_dir.display()
+            ));
+        }
+        let app = tensa_server::gemma4::AppState::register(
+            ctx.models.clone(),
+            tensa_server::gemma4::Config {
+                model_id: self.model_id.clone(),
+                model_dir: model_dir.clone(),
+                max_body_bytes: 128 * 1024 * 1024,
+            },
+            Arc::clone(&self.backend),
+        );
+        ctx.server_state.gemma_chat = Some(app);
+        Ok(Some(PluginRegistration {
+            registered_models: vec![self.model_id.clone()],
+            advertised_capabilities: vec!["chat".to_owned()],
+            preload_models: vec![self.model_id.clone()],
+            ..PluginRegistration::default()
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Qwen4 Chat / Reasoning / Anthropic / OpenAI Responses plugin
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "qwen4")]

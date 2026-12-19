@@ -93,6 +93,12 @@ struct ServeArgs {
     /// Optional local Qwen4 checkpoint directory (auto-detects local HF cache when omitted).
     #[arg(long)]
     qwen4_model_dir: Option<PathBuf>,
+    /// Optional local Gemma 4 MLX checkpoint directory.
+    #[arg(long)]
+    gemma4_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for Gemma 4.
+    #[arg(long, default_value = "gemma4")]
+    gemma4_model_id: String,
     /// Optional explicit `tokenizer.json` path for Qwen4.
     #[arg(long)]
     tokenizer: Option<PathBuf>,
@@ -1114,6 +1120,8 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             bind: args.bind,
             config: args.config,
             qwen4_model_dir: args.qwen4_model_dir,
+            gemma4_model_dir: args.gemma4_model_dir,
+            gemma4_model_id: args.gemma4_model_id,
             tokenizer: args.tokenizer,
             qwen4_model_id: args.qwen4_model_id,
             dense_bits: args.dense_bits,

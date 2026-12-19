@@ -502,7 +502,7 @@ pub struct StrandsDeciderModel<B: Backend> {
     vision: Option<VisionTower<B>>,
     layers: Vec<DeciderLayer<B>>,
     final_norm: B::Buffer,
-    readout_weight: Vec<bf16>,
+    readout_weight: Option<Vec<bf16>>,
     memory_bytes: usize,
     _residency: B::Residency,
     scratch: Mutex<RuntimeScratch<B>>,
@@ -539,26 +539,31 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .map_err(|e| StrandsDeciderError::Tokenizer(e.to_string()))?;
         tokenizer.set_encode_special_tokens(true);
 
-        let readout_repo = SafetensorsRepo::open_file(&model_dir.join("readout.safetensors"))?;
-        let readout_weight = load_bf16_vec(&readout_repo, "weight")?;
-        let expected_readout = MAX_CODES * config.text.hidden_size;
-        if readout_weight.len() != expected_readout {
-            return Err(StrandsDeciderError::Weight {
-                name: "readout.safetensors:weight".to_owned(),
-                reason: format!(
-                    "expected {expected_readout} BF16 elements ([{MAX_CODES}, {}]), got {}",
-                    config.text.hidden_size,
-                    readout_weight.len()
-                ),
-            });
-        }
-
         let pfx = if repo.contains("model.language_model.embed_tokens.weight") {
             "model.language_model"
         } else if repo.contains("language_model.model.embed_tokens.weight") {
             "language_model.model"
         } else {
             "model"
+        };
+
+        let readout_weight = if model_dir.join("readout.safetensors").is_file() {
+            let readout_repo = SafetensorsRepo::open_file(&model_dir.join("readout.safetensors"))?;
+            let readout = load_bf16_vec(&readout_repo, "weight")?;
+            let expected_readout = MAX_CODES * config.text.hidden_size;
+            if readout.len() != expected_readout {
+                return Err(StrandsDeciderError::Weight {
+                    name: "readout.safetensors:weight".to_owned(),
+                    reason: format!(
+                        "expected {expected_readout} BF16 elements ([{MAX_CODES}, {}]), got {}",
+                        config.text.hidden_size,
+                        readout.len()
+                    ),
+                });
+            }
+            Some(readout)
+        } else {
+            None
         };
 
         let tc = &config.text;
@@ -731,8 +736,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         let final_norm = load_bf16_buf(dev.as_ref(), &repo, &format!("{pfx}.norm.weight"))?;
 
-        let mut memory_bytes =
-            embed_tokens.len_bytes() + final_norm.len_bytes() + readout_weight.len() * 2;
+        let mut memory_bytes = embed_tokens.len_bytes()
+            + final_norm.len_bytes()
+            + readout_weight.as_ref().map_or(0, |weight| weight.len() * 2);
         if let Some(p) = &ple {
             memory_bytes += p.embed_tokens_per_layer.len_bytes()
                 + p.per_layer_model_projection.len_bytes()
@@ -841,6 +847,59 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         })
     }
 
+    /// Runs the native Gemma 4 text backbone and returns the final hidden state for the last
+    /// token. This is used by the chat wrapper for tied-vocabulary projection and generation.
+    ///
+    /// # Errors
+    /// Returns [`StrandsDeciderError`] when the token sequence is empty or GPU execution fails.
+    pub fn forward_hidden_token_ids(&self, token_ids: &[u32]) -> Result<Vec<bf16>> {
+        if token_ids.is_empty() {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "token_ids must not be empty".to_owned(),
+            ));
+        }
+        self.forward_single(&[], &[], token_ids, false)
+    }
+
+    /// Computes tied `embed_tokens` vocabulary logits from one final hidden state on the GPU.
+    ///
+    /// # Errors
+    /// Returns [`StrandsDeciderError`] when the hidden width is invalid or GPU execution fails.
+    pub fn logits_from_hidden(&self, hidden: &[bf16]) -> Result<Vec<f32>> {
+        let d = self.config.text.hidden_size;
+        if hidden.len() != d {
+            return Err(StrandsDeciderError::InvalidRequest(format!(
+                "hidden state width {} does not match model width {d}",
+                hidden.len()
+            )));
+        }
+        let vocab = self.config.text.vocab_size;
+        let input = self.dev.buffer_from_slice(hidden)?;
+        let output = self.dev.alloc_buffer(vocab * 2, Placement::Host)?;
+        let mut batch = self.dev.begin_batch()?;
+        self.kernels.linear_bf16(
+            &mut batch,
+            input.view(),
+            self.embed_tokens.view(),
+            output.view(),
+            1,
+            u32::try_from(vocab).map_err(|_| {
+                StrandsDeciderError::InvalidRequest("vocabulary size exceeds u32".to_owned())
+            })?,
+            u32::try_from(d).map_err(|_| {
+                StrandsDeciderError::InvalidRequest("hidden size exceeds u32".to_owned())
+            })?,
+        )?;
+        batch.commit_and_wait()?;
+        let bytes = output.as_bytes()?;
+        Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&raw| bf16::from_le_bytes(raw).to_f32())
+            .collect())
+    }
+
     /// Evaluates a System-One [`DecideRequest`] end-to-end and returns calibrated probabilities,
     /// answers, confidences, and latency metrics.
     ///
@@ -861,7 +920,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let mut answers = OrderedMap::new();
         for (idx, q) in rendered.questions.iter().enumerate() {
             let row = &final_hidden[idx * d..(idx + 1) * d];
-            let raw_logits = readout_logits_bf16(&self.readout_weight, row, d);
+            let readout = self.readout_weight.as_ref().ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest(
+                    "decision readout is unavailable for tied-vocabulary checkpoints".to_owned(),
+                )
+            })?;
+            let raw_logits = readout_logits_bf16(readout, row, d);
             let probs = code_probabilities(
                 &raw_logits[..q.options.len()],
                 self.config.decision.final_logit_softcapping,
@@ -923,7 +987,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let mut out = Vec::with_capacity(question_ids.len());
         for (idx, &n_opts) in option_counts.iter().enumerate() {
             let row = &final_hidden[idx * d..(idx + 1) * d];
-            let raw_logits = readout_logits_bf16(&self.readout_weight, row, d);
+            let readout = self.readout_weight.as_ref().ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest(
+                    "decision readout is unavailable for tied-vocabulary checkpoints".to_owned(),
+                )
+            })?;
+            let raw_logits = readout_logits_bf16(readout, row, d);
             out.push(code_probabilities(
                 &raw_logits[..n_opts],
                 self.config.decision.final_logit_softcapping,
@@ -2610,16 +2679,12 @@ fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Res
     })?;
     match meta.dtype {
         StDtype::BF16 => Ok(repo.load_buffer(dev, name)?.1),
-        StDtype::F32 => {
-            let (_, raw) = repo.read_vec(name)?;
-            let out: Vec<u16> = raw
-                .as_chunks::<4>()
-                .0
+        StDtype::F32 | StDtype::U32 => Ok(dev.buffer_from_slice(
+            &load_bf16_vec(repo, name)?
                 .iter()
-                .map(|&b| bf16::from_f32(f32::from_le_bytes(b)).to_bits())
-                .collect();
-            Ok(dev.buffer_from_slice(&out)?)
-        }
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        )?),
         other => Err(StrandsDeciderError::Weight {
             name: name.to_owned(),
             reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
@@ -2634,35 +2699,13 @@ fn load_concat_bf16_buf<B: Backend>(
     repo: &SafetensorsRepo,
     names: &[&str],
 ) -> Result<B::Buffer> {
-    let mut total_bytes = 0_usize;
+    let mut combined = Vec::new();
     for &name in names {
-        let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
-            name: name.to_owned(),
-            reason: "tensor not found".to_owned(),
-        })?;
-        let elems: usize = meta.shape.iter().product();
-        total_bytes += elems * 2;
-    }
-    let mut combined = Vec::with_capacity(total_bytes);
-    for &name in names {
-        let (meta, raw) = repo.read_vec(name)?;
-        match meta.dtype {
-            StDtype::BF16 => combined.extend_from_slice(&raw),
-            StDtype::F32 => {
-                for &b in raw.as_chunks::<4>().0 {
-                    let bits = bf16::from_f32(f32::from_le_bytes(b))
-                        .to_bits()
-                        .to_le_bytes();
-                    combined.extend_from_slice(&bits);
-                }
-            }
-            other => {
-                return Err(StrandsDeciderError::Weight {
-                    name: name.to_owned(),
-                    reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
-                });
-            }
-        }
+        combined.extend(
+            load_bf16_vec(repo, name)?
+                .into_iter()
+                .flat_map(|v| v.to_bits().to_le_bytes()),
+        );
     }
     Ok(dev.buffer_from_slice(&combined)?)
 }
@@ -2682,11 +2725,121 @@ fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
             .iter()
             .map(|&b| bf16::from_f32(f32::from_le_bytes(b)))
             .collect()),
+        StDtype::U32 => decode_affine_bf16(repo, name, meta, &raw),
         other => Err(StrandsDeciderError::Weight {
             name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
+            reason: format!(
+                "unsupported tensor dtype {other:?} (expected BF16, F32, or MLX U32 affine)"
+            ),
         }),
     }
+}
+
+fn decode_affine_bf16(
+    repo: &SafetensorsRepo,
+    name: &str,
+    meta: &tensa_core::ShardTensorMeta,
+    raw: &[u8],
+) -> Result<Vec<bf16>> {
+    if meta.shape.len() != 2 {
+        return Err(StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: format!("MLX affine tensor must be 2D, got {:?}", meta.shape),
+        });
+    }
+    let rows = meta.shape[0];
+    let packed_cols = meta.shape[1];
+    let scale_name = name.replace(".weight", ".scales");
+    let bias_name = name.replace(".weight", ".biases");
+    let scale_meta = repo
+        .meta(&scale_name)
+        .ok_or_else(|| StrandsDeciderError::Weight {
+            name: scale_name.clone(),
+            reason: "missing MLX affine scales".to_owned(),
+        })?;
+    let group_count = scale_meta.shape.get(1).copied().unwrap_or(0);
+    let group_size = 64_usize;
+    let in_dim =
+        group_count
+            .checked_mul(group_size)
+            .ok_or_else(|| StrandsDeciderError::Weight {
+                name: name.to_owned(),
+                reason: "MLX affine input dimension overflow".to_owned(),
+            })?;
+    let bits = packed_cols
+        .checked_mul(32)
+        .and_then(|v| v.checked_div(in_dim.max(1)))
+        .ok_or_else(|| StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "invalid MLX affine dimensions".to_owned(),
+        })?;
+    if !matches!(bits, 4 | 5 | 6 | 8)
+        || rows
+            .checked_mul(packed_cols)
+            .is_none_or(|n| n.checked_mul(4) != Some(raw.len()))
+    {
+        return Err(StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: format!("unsupported MLX affine shape or bits={bits}"),
+        });
+    }
+    let scales = load_bf16_vec(repo, &scale_name)?;
+    let biases = load_bf16_vec(repo, &bias_name)?;
+    if scales.len() != rows * group_count || biases.len() != rows * group_count {
+        return Err(StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "MLX affine scales/biases shape mismatch".to_owned(),
+        });
+    }
+    let words = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect::<Vec<_>>();
+    let mask = (1_u32 << bits) - 1;
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, |count| count.get().min(8))
+        .min(rows.max(1));
+    let rows_per_worker = rows.div_ceil(worker_count);
+    let words_ref = &words;
+    let scales_ref = &scales;
+    let biases_ref = &biases;
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for start in (0..rows).step_by(rows_per_worker) {
+            let end = (start + rows_per_worker).min(rows);
+            workers.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity((end - start) * in_dim);
+                for row in start..end {
+                    let row_words = &words_ref[row * packed_cols..(row + 1) * packed_cols];
+                    for col in 0..in_dim {
+                        let bit = col * bits;
+                        let word = bit / 32;
+                        let shift = bit % 32;
+                        let mut q = row_words[word] >> shift;
+                        if shift + bits > 32 {
+                            q |= row_words[word + 1] << (32 - shift);
+                        }
+                        let q = q & mask;
+                        let group = col / group_size;
+                        let scale = scales_ref[row * group_count + group].to_f32();
+                        let bias = biases_ref[row * group_count + group].to_f32();
+                        out.push(bf16::from_f32((q as f32).mul_add(scale, bias)));
+                    }
+                }
+                out
+            }));
+        }
+        let mut out = Vec::with_capacity(rows * in_dim);
+        for worker in workers {
+            out.extend(worker.join().map_err(|_| StrandsDeciderError::Weight {
+                name: name.to_owned(),
+                reason: "MLX affine decode worker panicked".to_owned(),
+            })?);
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(test)]

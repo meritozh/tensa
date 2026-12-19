@@ -27,7 +27,7 @@ qwen4 = [
     "dep:tracing-subscriber",
     "dep:uuid",
 ]
-gemma4 = []
+gemma4 = ["dep:gemma4-rs", "dep:tensa"]
 asr = [
     "dep:base64",
     "dep:cohere-transcribe",
@@ -104,6 +104,7 @@ cuda = [
     "fish-atd?/cuda",
     "fish-thinker?/cuda",
     "strands-decider?/cuda",
+    "gemma4-rs?/cuda",
     "wan-core?/cuda",
     "wan-pipeline?/cuda",
 ]
@@ -126,6 +127,7 @@ flume = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 governor = { workspace = true, optional = true }
+gemma4-rs = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 index-tts-rs-director = { workspace = true, optional = true }

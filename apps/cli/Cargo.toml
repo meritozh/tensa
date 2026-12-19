@@ -18,13 +18,14 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
     "dep:qwen4-rs-tokenizer",
     "tensa-server/qwen4",
 ]
+gemma4 = ["tensa-server/gemma4"]
 asr = [
     "dep:cohere-transcribe",
     "tensa-server/asr",

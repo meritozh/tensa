@@ -1,0 +1,30 @@
+[package]
+name = "gemma4-rs"
+description = "Native Rust + Metal/CUDA Gemma 4 text generation engine"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "strands-decider/cuda"]
+
+[dependencies]
+half.workspace = true
+rand.workspace = true
+serde.workspace = true
+strands-decider.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tokenizers.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

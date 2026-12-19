@@ -356,8 +356,24 @@ impl StrandsDeciderConfig {
     pub fn load_from_dir(model_dir: &Path) -> Result<Self> {
         let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
         let top: TopLevelModelConfig = serde_json::from_str(&cfg_text)?;
-        let dec_text = std::fs::read_to_string(model_dir.join("decision_config.json"))?;
-        let decision: DecisionConfig = serde_json::from_str(&dec_text)?;
+        let decision = if model_dir.join("decision_config.json").is_file() {
+            let dec_text = std::fs::read_to_string(model_dir.join("decision_config.json"))?;
+            serde_json::from_str(&dec_text)?
+        } else {
+            DecisionConfig {
+                interface: "gemma4-chat".to_owned(),
+                format_version: 1,
+                prompt: "gemma4-chat".to_owned(),
+                inputs: vec!["text".to_owned()],
+                codes: (0..MAX_CODES).map(|i| format!("{i}")).collect(),
+                token_ids: vec![0; MAX_CODES],
+                temperature: 1.0,
+                final_logit_softcapping: default_softcap(),
+                attention_mode: default_attn_mode(),
+                pooling: default_pooling(),
+                max_length_validated: default_max_len(),
+            }
+        };
 
         let cfg = Self {
             model_type: top.model_type,

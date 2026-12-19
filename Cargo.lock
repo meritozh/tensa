@@ -1672,6 +1672,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "616e8f476a586f1b078d9eece21f7a071f27997e709e2b471f5697deea53bda9"
 
 [[package]]
+name = "gemma4-rs"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rand 0.9.5",
+ "serde",
+ "strands-decider",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "thiserror",
+ "tokenizers 0.23.2",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5017,6 +5032,7 @@ dependencies = [
  "flume",
  "flux-schnell-core",
  "futures-util",
+ "gemma4-rs",
  "governor",
  "image",
  "index-tts-rs-core",
