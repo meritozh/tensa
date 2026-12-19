@@ -13,6 +13,8 @@
 pub mod asr;
 #[cfg(feature = "decide")]
 pub mod decide;
+#[cfg(feature = "gemma4")]
+pub mod gemma4;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "indextts")]
@@ -134,6 +136,9 @@ pub struct TensaServerState {
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
+    /// Optional Gemma 4 chat capability state.
+    #[cfg(feature = "gemma4")]
+    pub gemma_chat: Option<gemma4::AppState>,
 }
 
 impl TensaServerState {
@@ -153,6 +158,8 @@ impl TensaServerState {
             shutdown: ShutdownSignal::new(),
             #[cfg(feature = "qwen4")]
             chat: None,
+            #[cfg(feature = "gemma4")]
+            gemma_chat: None,
         }
     }
 
@@ -161,6 +168,14 @@ impl TensaServerState {
     #[must_use]
     pub fn with_chat(mut self, chat: qwen4::AppState) -> Self {
         self.chat = Some(chat);
+        self
+    }
+
+    /// Attaches Gemma 4 chat capability state.
+    #[cfg(feature = "gemma4")]
+    #[must_use]
+    pub fn with_gemma_chat(mut self, chat: gemma4::AppState) -> Self {
+        self.gemma_chat = Some(chat);
         self
     }
 
@@ -221,10 +236,19 @@ pub fn build_unified_router_with_extensions(
     #[cfg(feature = "qwen4")]
     let chat_for_metrics = state.chat.clone();
 
+    #[cfg(feature = "gemma4")]
+    let gemma_for_metrics = state.gemma_chat.clone();
+
     #[cfg(feature = "qwen4")]
     if let Some(ref chat_state) = state.chat {
         max_body_bytes = max_body_bytes.max(chat_state.config.load().max_body_bytes);
         v1 = v1.merge(qwen4::build_chat_v1_router(chat_state.clone()));
+    }
+
+    #[cfg(feature = "gemma4")]
+    if let Some(ref chat_state) = state.gemma_chat {
+        max_body_bytes = max_body_bytes.max(chat_state.config.max_body_bytes);
+        v1 = v1.merge(gemma4::build_chat_v1_router(chat_state.clone()));
     }
 
     #[cfg(feature = "asr")]
@@ -272,6 +296,15 @@ pub fn build_unified_router_with_extensions(
             .route("/metrics", get(qwen4::routes::metrics))
             .with_state(chat_state);
         router = router.merge(metrics_router);
+    }
+
+    #[cfg(feature = "gemma4")]
+    if let Some(gemma_state) = gemma_for_metrics {
+        router = router.merge(
+            Router::new()
+                .route("/metrics", get(gemma4::metrics))
+                .with_state(gemma_state),
+        );
     }
 
     for extra_root in extensions.root_routers {

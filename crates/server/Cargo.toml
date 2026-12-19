@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -27,6 +27,7 @@ qwen4 = [
     "dep:tracing-subscriber",
     "dep:uuid",
 ]
+gemma4 = []
 asr = [
     "dep:base64",
     "dep:cohere-transcribe",
