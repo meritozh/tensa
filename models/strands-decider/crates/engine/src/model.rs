@@ -265,6 +265,8 @@ struct TextScratch<B: Backend> {
     vision_embeds: Option<B::Buffer>,
     // Reusable host-visible readout buffer (`[cap_q, D]`)
     out_host: B::Buffer,
+    // Split-KV decode attention partials (`[8 heads, 8 splits, max head dim + 2]` FP32).
+    attn_partial: B::Buffer,
 }
 
 impl<B: Backend> TextScratch<B> {
@@ -356,6 +358,10 @@ impl<B: Backend> TextScratch<B> {
             ple_gate,
             vision_embeds,
             out_host: dev.alloc_buffer(cap_q * d * 2, Placement::Host)?,
+            attn_partial: dev.alloc_buffer(
+                8 * 8 * (512 + 2) * std::mem::size_of::<f32>(),
+                Placement::Device,
+            )?,
         })
     }
 
@@ -2557,6 +2563,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.o_out.view(),
                 ts.gate_up.view(),
                 ts.ff_mid.view(),
+                ts.attn_partial.view(),
                 pos_buf.view(),
                 owner_buf.view(),
                 starts_buf.view(),
@@ -2721,6 +2728,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.o_out.view(),
                 ts.gate_up.view(),
                 ts.ff_mid.view(),
+                ts.attn_partial.view(),
                 pos_buf.view(),
                 owner_buf.view(),
                 starts_buf.view(),
@@ -3683,6 +3691,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         o_out: B::View<'_>,
         gate_up: B::View<'_>,
         ff_mid: B::View<'_>,
+        attn_partial: B::View<'_>,
         pos_ids: B::View<'_>,
         q_owner: B::View<'_>,
         q_starts: B::View<'_>,
@@ -3809,7 +3818,24 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             self.profile_gpu_op(batch, "ring_scatter")?;
         }
 
-        self.kernels.shared_prefix_sdpa(
+        let attention_params = SharedPrefixSdpaParams {
+            total_q_tokens: 1,
+            state_len,
+            n_heads,
+            kv_heads,
+            head_dim: hd,
+            scale: 1.0,
+            state_start,
+            q_base,
+            causal: u32::from(causal),
+            sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                GEMMA4_SLIDING_WINDOW as u32
+            } else {
+                0
+            },
+            query_from_owner: 1,
+        };
+        if !self.kernels.shared_prefix_sdpa_split(
             batch,
             q_buf,
             k_state,
@@ -3820,24 +3846,23 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             q_starts,
             q_lens,
             B::reborrow(attn_out),
-            SharedPrefixSdpaParams {
-                total_q_tokens: 1,
-                state_len,
-                n_heads,
-                kv_heads,
-                head_dim: hd,
-                scale: 1.0,
-                state_start,
-                q_base,
-                causal: u32::from(causal),
-                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
-                    GEMMA4_SLIDING_WINDOW as u32
-                } else {
-                    0
-                },
-                query_from_owner: 1,
-            },
-        )?;
+            attn_partial,
+            attention_params,
+        )? {
+            self.kernels.shared_prefix_sdpa(
+                batch,
+                q_buf,
+                k_state,
+                v_state,
+                attention_k,
+                attention_v,
+                q_owner,
+                q_starts,
+                q_lens,
+                B::reborrow(attn_out),
+                attention_params,
+            )?;
+        }
         self.profile_gpu_op(batch, "shared_prefix_sdpa")?;
         batch.barrier()?;
         self.encode_post_attn_ffn_ple(
@@ -3978,6 +4003,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         o_out: B::View<'_>,
         gate_up: B::View<'_>,
         ff_mid: B::View<'_>,
+        attn_partial: B::View<'_>,
         pos_ids: B::View<'_>,
         q_owner: B::View<'_>,
         q_starts: B::View<'_>,
@@ -4032,7 +4058,24 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         self.profile_gpu_op(batch, "q_norm_rope")?;
         batch.barrier()?;
-        self.kernels.shared_prefix_sdpa(
+        let attention_params = SharedPrefixSdpaParams {
+            total_q_tokens: 1,
+            state_len,
+            n_heads,
+            kv_heads,
+            head_dim: hd,
+            scale: 1.0,
+            state_start,
+            q_base,
+            causal: u32::from(causal),
+            sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                GEMMA4_SLIDING_WINDOW as u32
+            } else {
+                0
+            },
+            query_from_owner: 1,
+        };
+        if !self.kernels.shared_prefix_sdpa_split(
             batch,
             q_buf,
             k_state,
@@ -4043,24 +4086,23 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             q_starts,
             q_lens,
             B::reborrow(attn_out),
-            SharedPrefixSdpaParams {
-                total_q_tokens: 1,
-                state_len,
-                n_heads,
-                kv_heads,
-                head_dim: hd,
-                scale: 1.0,
-                state_start,
-                q_base,
-                causal: u32::from(causal),
-                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
-                    GEMMA4_SLIDING_WINDOW as u32
-                } else {
-                    0
-                },
-                query_from_owner: 1,
-            },
-        )?;
+            attn_partial,
+            attention_params,
+        )? {
+            self.kernels.shared_prefix_sdpa(
+                batch,
+                q_buf,
+                k_state,
+                v_state,
+                k_q_all,
+                v_q_all,
+                q_owner,
+                q_starts,
+                q_lens,
+                B::reborrow(attn_out),
+                attention_params,
+            )?;
+        }
         self.profile_gpu_op(batch, "shared_prefix_sdpa")?;
         batch.barrier()?;
         self.encode_post_attn_ffn_ple(
@@ -4396,14 +4438,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             B::reborrow(ff_mid),
             seq_len,
         )?;
-        self.profile_gpu_op(
-            batch,
-            if fused_geglu {
-                "gate_up_geglu"
-            } else {
-                "gate_up_proj"
-            },
-        )?;
+        if fused_geglu {
+            self.profile_gpu_op(batch, "gate_up_geglu")?;
+        }
         if !fused_geglu {
             self.encode_weight_linear(
                 batch,
@@ -4414,6 +4451,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 inter * 2,
                 d,
             )?;
+            self.profile_gpu_op(batch, "gate_up_proj")?;
             batch.barrier()?;
             self.kernels
                 .geglu_split(batch, gate_up, B::reborrow(ff_mid), seq_len, inter)?;
@@ -4452,14 +4490,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 B::reborrow(ple_gate),
                 seq_len,
             )?;
-            self.profile_gpu_op(
-                batch,
-                if fused_ple_geglu {
-                    "ple_input_gate_geglu"
-                } else {
-                    "ple_input_gate"
-                },
-            )?;
+            if fused_ple_geglu {
+                self.profile_gpu_op(batch, "ple_input_gate_geglu")?;
+            }
             if !fused_ple_geglu {
                 self.encode_weight_linear(
                     batch,
@@ -4470,6 +4503,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     ple_dim,
                     d,
                 )?;
+                self.profile_gpu_op(batch, "ple_input_gate")?;
                 batch.barrier()?;
                 self.kernels.geglu_mul(
                     batch,

@@ -140,6 +140,8 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     prefix_bidir_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_bf16: B::Kernel,
     shared_prefix_sdpa_gqa4_bf16: Option<B::Kernel>,
+    shared_prefix_sdpa_split_bf16: Option<B::Kernel>,
+    shared_prefix_sdpa_split_reduce_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     // Gemma 4 Vision Tower kernels
@@ -232,6 +234,10 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
                 .flatten(),
             shared_prefix_sdpa_bf16: lib.kernel("shared_prefix_sdpa_bf16")?,
             shared_prefix_sdpa_gqa4_bf16: lib.kernel("shared_prefix_sdpa_gqa4_bf16").ok(),
+            shared_prefix_sdpa_split_bf16: lib.kernel("shared_prefix_sdpa_split_bf16").ok(),
+            shared_prefix_sdpa_split_reduce_bf16: lib
+                .kernel("shared_prefix_sdpa_split_reduce_bf16")
+                .ok(),
             shared_prefix_sdpa_mqa8_d256_tc_bf16: has_matrix_units
                 .then(|| lib.kernel("shared_prefix_sdpa_mqa8_d256_tc_bf16").ok())
                 .flatten(),
@@ -1135,6 +1141,61 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             ),
             (32, 4, 1),
         )
+    }
+
+    /// Encodes split-KV decode attention and its FP32 partial reduction when the Metal library
+    /// provides the specialized kernels. The split path is limited to one-token Gemma MQA/GQA
+    /// decode because that is the regime where a single attention threadgroup underutilizes a
+    /// wide Apple GPU. Returns `false` when the portable path should be used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_prefix_sdpa_split(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        k_state: B::View<'_>,
+        v_state: B::View<'_>,
+        k_q: B::View<'_>,
+        v_q: B::View<'_>,
+        q_owner: B::View<'_>,
+        q_starts: B::View<'_>,
+        q_lens: B::View<'_>,
+        out: B::View<'_>,
+        partial: B::View<'_>,
+        params: SharedPrefixSdpaParams,
+    ) -> CoreResult<bool> {
+        let Some(split_kernel) = &self.shared_prefix_sdpa_split_bf16 else {
+            return Ok(false);
+        };
+        let Some(reduce_kernel) = &self.shared_prefix_sdpa_split_reduce_bf16 else {
+            return Ok(false);
+        };
+        if self.is_cuda
+            || params.total_q_tokens != 1
+            || params.n_heads != 8
+            || !matches!(params.kv_heads, 1 | 2)
+            || !matches!(params.head_dim, 256 | 512)
+        {
+            return Ok(false);
+        }
+        batch.set_kernel(split_kernel)?;
+        batch.set_buffer(0, q)?;
+        batch.set_buffer(1, k_state)?;
+        batch.set_buffer(2, v_state)?;
+        batch.set_buffer(3, k_q)?;
+        batch.set_buffer(4, v_q)?;
+        batch.set_buffer(5, q_owner)?;
+        batch.set_buffer(6, q_starts)?;
+        batch.set_buffer(7, q_lens)?;
+        batch.set_buffer(8, partial)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threadgroups((1, 8, 8), (32, 1, 1))?;
+
+        batch.set_kernel(reduce_kernel)?;
+        batch.set_buffer(0, partial)?;
+        batch.set_buffer(1, out)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threadgroups((8, 1, 1), (256, 1, 1))?;
+        Ok(true)
     }
 
     /// Encodes fused Vision Tower QKV output-clamp + per-head norm + 2D RoPE + split.
