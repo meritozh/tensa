@@ -2065,10 +2065,18 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             ) = if layer.attn_type == LayerAttentionType::SlidingAttention {
                 let actual_state_start = state_start.max(cached.sl_state_start);
                 let actual_state_len = s_state.saturating_sub(actual_state_start);
-                let state_offset = actual_state_start
-                    .saturating_sub(cached.sl_state_start)
-                    .saturating_mul(width)
-                    .saturating_mul(2);
+                // Once the question has advanced past the sliding window, the cached state
+                // contributes zero rows. Keep the view anchored at the start of the allocation
+                // in that case because a zero-row logical range can have an absolute start just
+                // beyond the compact cached prefix buffer.
+                let state_offset = if actual_state_len == 0 {
+                    0
+                } else {
+                    actual_state_start
+                        .saturating_sub(cached.sl_state_start)
+                        .saturating_mul(width)
+                        .saturating_mul(2)
+                };
                 let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
                 (
                     cached.k[l].slice(state_offset, state_bytes.max(64))?,
@@ -2206,10 +2214,16 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     let width = kvh.saturating_mul(hd);
                     let actual_state_start = state_start.max(cached.sl_state_start);
                     let actual_state_len = s_state.saturating_sub(actual_state_start);
-                    let state_offset = actual_state_start
-                        .saturating_sub(cached.sl_state_start)
-                        .saturating_mul(width)
-                        .saturating_mul(2);
+                    // See the non-shared path above. A zero-row state view still needs a valid
+                    // backend slice, even when its logical absolute start is beyond the cache.
+                    let state_offset = if actual_state_len == 0 {
+                        0
+                    } else {
+                        actual_state_start
+                            .saturating_sub(cached.sl_state_start)
+                            .saturating_mul(width)
+                            .saturating_mul(2)
+                    };
                     let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
                     (
                         rope.sl_cos.view(),
