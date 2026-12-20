@@ -297,8 +297,11 @@ inline void qmv_geglu_impl(
 
     #pragma clang loop unroll(full)
     for (uint r = 0; r < NR; ++r) {
-        float gate = simd_sum(gate_acc[r]);
-        float up = simd_sum(up_acc[r]);
+        // Keep the same two BF16 roundings as the unfused qmv + geglu_split sequence.
+        bfloat gate_bf = bfloat(simd_sum(gate_acc[r]));
+        bfloat up_bf = bfloat(simd_sum(up_acc[r]));
+        float gate = float(gate_bf);
+        float up = float(up_bf);
         if (lane == 0 && (row0 + r) < p.N) {
             y[row0 + r] = bfloat(qmv_geglu_activation(gate) * up);
         }
