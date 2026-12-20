@@ -227,6 +227,21 @@ pub struct CommittedBatch {
     cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
+impl CommittedBatch {
+    /// Returns the GPU execution interval in seconds once Metal has completed this batch.
+    ///
+    /// Metal reports zero timestamps until the command buffer has executed. Call [`Self::wait`]
+    /// before reading this value. `None` is returned when the timestamps are unavailable or
+    /// invalid, which keeps callers from treating a not-yet-started command buffer as a real
+    /// zero-duration operation.
+    #[must_use]
+    pub fn gpu_elapsed_secs(&self) -> Option<f64> {
+        let (start, end) = (self.cmd_buf.GPUStartTime(), self.cmd_buf.GPUEndTime());
+        let elapsed = end - start;
+        (start > 0.0 && end >= start && elapsed.is_finite() && elapsed > 0.0).then_some(elapsed)
+    }
+}
+
 impl fmt::Debug for CommittedBatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommittedBatch").finish()

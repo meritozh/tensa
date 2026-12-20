@@ -151,7 +151,7 @@ mod metal_impl {
             fuse_hc_inject_norm_down: false,
             fuse_moe_router_topk: false,
             fuse_moe_shared_down: false,
-            multiblock_argmax: false,
+            multiblock_argmax: profile.is_wide_gpu,
             grouped_moe_min_s: 4,
             tiled_qmm_min_m: 9,
             tiled_qmm_min_n: 1024,
