@@ -471,7 +471,7 @@ impl<B: Backend> QuantKernels<B> {
             && w.in_dim >= 2_048
             && w.in_dim <= 4_096
             && w.out_dim >= 1_024
-            && w.out_dim <= 4_096
+            && w.out_dim <= 65_536
             && let Some(kernels) = &self.qmv_mid
         {
             batch.set_kernel(&kernels[slot])?;
