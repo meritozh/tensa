@@ -433,7 +433,7 @@ inline void qmv_splitk_long_impl(
     uint tile_id,
     threadgroup float* partial
 ) {
-    constexpr uint SPLITS = 8u;
+    constexpr uint SPLITS = 16u;
     constexpr uint NR = 4u;
     uint row0 = tile_id * NR;
     if (row0 >= p.N || sg_id >= SPLITS) {
