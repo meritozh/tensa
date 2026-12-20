@@ -477,7 +477,10 @@ impl<B: Backend> QuantKernels<B> {
             batch.set_kernel(&kernels[slot])?;
             Self::bind(batch, x, w, y, &params)?;
             let num_sgs = (w.out_dim as usize).div_ceil(2);
-            let grid_y = num_sgs.div_ceil(8).checked_mul(8).ok_or_else(overflow_err)?;
+            let grid_y = num_sgs
+                .div_ceil(8)
+                .checked_mul(8)
+                .ok_or_else(overflow_err)?;
             batch.dispatch_threads((32, grid_y, 1), (32, 8, 1))?;
         } else if m == 1 {
             let (pipe, nr) = if use_narrow {

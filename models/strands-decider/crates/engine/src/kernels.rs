@@ -1015,10 +1015,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             batch.set_buffer(7, q_lens)?;
             batch.set_buffer(8, out)?;
             batch.set_bytes(9, &params)?;
-            return batch.dispatch_threadgroups(
-                (1, params.total_q_tokens as usize, 2),
-                (32, 4, 1),
-            );
+            return batch.dispatch_threadgroups((1, params.total_q_tokens as usize, 2), (32, 4, 1));
         }
         batch.set_kernel(&self.shared_prefix_sdpa_bf16)?;
         batch.set_buffer(0, q)?;
