@@ -640,6 +640,7 @@ impl<Buf> DecodeInputBuffers<Buf> {
 
 struct ReadoutBuffers<Buf> {
     input: Buf,
+    fused_input: Buf,
     logits: Buf,
     token_id: Buf,
 }
@@ -652,9 +653,8 @@ enum IncrementalReadout {
 impl<Buf> ReadoutBuffers<Buf> {
     fn allocate<B: Backend<Buffer = Buf>>(dev: &B, hidden: usize, vocab: usize) -> Result<Self> {
         Ok(Self {
-            // Keep the fused decode readout on the device.  The same buffer is also used as the
-            // upload staging area by the public hidden-state readout API.
-            input: dev.alloc_buffer(hidden * 2, Placement::Device)?,
+            input: dev.alloc_buffer(hidden * 2, Placement::Host)?,
+            fused_input: dev.alloc_buffer(hidden * 2, Placement::Device)?,
             logits: dev.alloc_buffer(vocab * 2, Placement::Device)?,
             token_id: dev.buffer_from_slice(&[0_u32])?,
         })
@@ -2149,7 +2149,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 &mut batch,
                 ts.hidden.view(),
                 Some(self.final_norm.view()),
-                readout.input.view(),
+                readout.fused_input.view(),
                 1,
                 d as u32,
                 eps,
@@ -2160,7 +2160,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             })?;
             self.encode_weight_linear(
                 &mut batch,
-                readout.input.view(),
+                readout.fused_input.view(),
                 &self.embed_tokens,
                 readout.logits.view(),
                 1,
