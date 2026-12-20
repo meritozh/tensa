@@ -2356,6 +2356,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let Some(decode) = decode_kv.as_mut() else {
             return Ok(None);
         };
+        let profile_stages = std::env::var_os("TENSA_PROFILE_STAGES").is_some();
         let mut batch = dev.begin_batch()?;
         self.encode_weight_embedding(
             &mut batch,
@@ -2408,6 +2409,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
         }
         batch.barrier()?;
+        if profile_stages {
+            batch.set_label("embed_ple")?;
+            batch.commit_and_wait()?;
+            batch = dev.begin_batch()?;
+        }
 
         for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
             let (cos_v, sin_v) = match layer.attn_type {
@@ -2520,6 +2526,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
         }
 
+        if profile_stages {
+            batch.set_label("non_shared_layers")?;
+            batch.commit_and_wait()?;
+            batch = dev.begin_batch()?;
+        }
+
         if q_window_len > 0 {
             let (hd, kvh, _) = tc.layer_attn_dims(cached.sl_state_src);
             let width = kvh.saturating_mul(hd);
@@ -2566,6 +2578,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 )?;
             }
             batch.barrier()?;
+        }
+
+        if profile_stages {
+            batch.set_label("sliding_ring_scatter")?;
+            batch.commit_and_wait()?;
+            batch = dev.begin_batch()?;
         }
 
         for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
@@ -2659,6 +2677,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
         }
 
+        if profile_stages {
+            batch.set_label("shared_layers")?;
+            batch.commit_and_wait()?;
+            batch = dev.begin_batch()?;
+        }
+
         if fused_greedy {
             self.kernels.rmsnorm(
                 &mut batch,
@@ -2689,6 +2713,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 readout.token_id.view(),
                 vocab,
             )?;
+            if profile_stages {
+                batch.set_label("readout_argmax")?;
+            }
             batch.commit_and_wait()?;
             decode.q_len = new_q_len;
             return Ok(Some(IncrementalReadout::Greedy(
@@ -2705,6 +2732,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             d as u32,
             eps,
         )?;
+        if profile_stages {
+            batch.set_label("readout_hidden")?;
+        }
         batch.commit_and_wait()?;
         decode.q_len = new_q_len;
         let bytes = &ts.out_host.as_bytes()?[..d * 2];

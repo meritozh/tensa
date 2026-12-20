@@ -609,6 +609,18 @@ pub trait CommandList: fmt::Debug + Sized {
     /// Number of kernel launches recorded so far.
     fn dispatch_count(&self) -> usize;
 
+    /// Attaches a human-readable label to the submitted work when the backend supports labels.
+    ///
+    /// Labels are intended for GPU profiling and diagnostics. Backends without native command
+    /// labels may ignore this request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recorder is no longer open.
+    fn set_label(&mut self, _label: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Submits the recorded work without waiting.
     fn commit_async(self) -> Self::Pending;
 

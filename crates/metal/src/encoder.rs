@@ -9,6 +9,7 @@ use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
+use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLResource,
@@ -31,6 +32,7 @@ pub struct CommandBatch {
     dispatch_count: usize,
     dispatches_since_barrier: usize,
     barrier_count: usize,
+    label: Option<String>,
 }
 
 impl fmt::Debug for CommandBatch {
@@ -83,6 +85,7 @@ impl CommandBatch {
                 dispatch_count: 0,
                 dispatches_since_barrier: 0,
                 barrier_count: 0,
+                label: None,
             })
         })
     }
@@ -225,6 +228,7 @@ impl KernelEncoder<MetalContext> for CommandBatch {
 /// Handle to an already-committed asynchronous `MTLCommandBuffer`.
 pub struct CommittedBatch {
     cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    label: Option<String>,
 }
 
 impl CommittedBatch {
@@ -283,6 +287,20 @@ impl CommandList for CommandBatch {
         self.dispatch_count
     }
 
+    fn set_label(&mut self, label: &str) -> Result<()> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CommandBatch::set_label",
+                reason: "command label must not be empty".to_owned(),
+            });
+        }
+        let label_obj = NSString::from_str(label);
+        self.cmd_buf.setLabel(Some(&label_obj));
+        self.label = Some(label.to_owned());
+        Ok(())
+    }
+
     /// Finalizes the compute encoder, commits the command buffer asynchronously, and returns a
     /// completion handle so callers can overlap the next step's CPU work.
     fn commit_async(mut self) -> CommittedBatch {
@@ -292,6 +310,7 @@ impl CommandList for CommandBatch {
         self.cmd_buf.commit();
         CommittedBatch {
             cmd_buf: self.cmd_buf.clone(),
+            label: self.label.clone(),
         }
     }
 
@@ -317,7 +336,11 @@ impl PendingWork for CommittedBatch {
             if std::env::var_os("TENSA_GPU_TIMING").is_some()
                 && let Some(seconds) = self.gpu_elapsed_secs()
             {
-                tracing::info!(gpu_ms = seconds * 1_000.0, "metal command buffer completed");
+                tracing::info!(
+                    stage = self.label.as_deref().unwrap_or("unlabeled"),
+                    gpu_ms = seconds * 1_000.0,
+                    "metal command buffer completed"
+                );
             }
             if self.cmd_buf.status() == MTLCommandBufferStatus::Error {
                 let reason = self.cmd_buf.error().map_or_else(
