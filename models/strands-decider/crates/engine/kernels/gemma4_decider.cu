@@ -43,6 +43,13 @@ struct RmsNormResidualAddScaledParams {
     float scalar;
 };
 
+struct RmsNormResidualAddScaledNextNormParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+};
+
 struct EmbedGatherParams {
     uint s;
     uint d;
@@ -66,6 +73,13 @@ struct RopeParamsGpu {
     uint heads;
     uint head_dim;
     uint _pad;
+};
+
+struct QNormRopeParams {
+    uint s;
+    uint heads;
+    uint head_dim;
+    float eps;
 };
 
 struct QkvNormRopeSplitParams {
@@ -456,6 +470,65 @@ TENSA_KERNEL rmsnorm_residual_add_scaled_bf16(
     }
 }
 
+// Fused residual update and next-layer input RMSNorm. The intermediate hidden row is kept in the
+// same threadgroup so the next layer does not need a second command dispatch.
+TENSA_KERNEL rmsnorm_residual_add_scaled_next_norm_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ delta,
+    const bf16_t* __restrict__ w,
+    const bf16_t* __restrict__ next_w,
+    bf16_t* __restrict__ next_out,
+    RmsNormResidualAddScaledNextNormParams p
+) {
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    if (s >= p.s) return;
+    ulong base = static_cast<ulong>(s) * static_cast<ulong>(p.d);
+    float sq = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = bf16_to_f32(__ldg(delta + base + i));
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) sg_sums[sg] = ssum;
+    __syncthreads();
+    __shared__ float inv_delta;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_delta = rsqrtf(total / float(p.d) + p.eps);
+    }
+    __syncthreads();
+
+    float sq_hidden = 0.0f;
+    float id = inv_delta;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bf16_t norm_delta = f32_to_bf16(bf16_to_f32(__ldg(delta + base + i)) * id
+            * bf16_to_f32(__ldg(w + i)));
+        bf16_t h_new = f32_to_bf16((bf16_to_f32(hidden[base + i]) + bf16_to_f32(norm_delta)) * p.scalar);
+        hidden[base + i] = h_new;
+        float v = bf16_to_f32(h_new);
+        sq_hidden = fmaf(v, v, sq_hidden);
+    }
+    float ssum_hidden = simd_sum(sq_hidden);
+    if (lane == 0u) sg_sums[sg] = ssum_hidden;
+    __syncthreads();
+    __shared__ float inv_hidden;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_hidden = rsqrtf(total / float(p.d) + p.eps);
+    }
+    __syncthreads();
+    float ih = inv_hidden;
+    for (uint i = tid; i < p.d; i += 256u) {
+        next_out[base + i] = f32_to_bf16(bf16_to_f32(hidden[base + i]) * ih
+            * bf16_to_f32(__ldg(next_w + i)));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Scaled BF16 Embedding Gather
 // ---------------------------------------------------------------------------
@@ -556,6 +629,53 @@ TENSA_KERNEL rope_half_bf16(
     float x1 = bf16_to_f32(x[base + half_d + i]);
     x[base + i] = f32_to_bf16(x0 * c - x1 * sn);
     x[base + half_d + i] = f32_to_bf16(x1 * c + x0 * sn);
+}
+
+TENSA_KERNEL q_norm_rope_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ norm_w,
+    const uint* __restrict__ pos_ids,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    QNormRopeParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint h = tgid.x;
+    uint s = tgid.y;
+    uint tid = thread_index_in_threadgroup();
+    if (h >= p.heads || s >= p.s) return;
+    uint half_d = p.head_dim >> 1;
+    ulong base = (static_cast<ulong>(s) * p.heads + h) * p.head_dim;
+    __shared__ float vec[512];
+    float sq = 0.0f;
+    for (uint i = tid; i < p.head_dim; i += 256u) {
+        float v = bf16_to_f32(q[base + i]);
+        vec[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) sg_sums[sg] = ssum;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_rms = rsqrtf(total / float(p.head_dim) + p.eps);
+    }
+    __syncthreads();
+    uint pos = pos_ids[s];
+    float ir = inv_rms;
+    for (uint i = tid; i < half_d; i += 256u) {
+        float x0 = bf16_to_f32(f32_to_bf16(vec[i] * ir * bf16_to_f32(__ldg(norm_w + i))));
+        float x1 = bf16_to_f32(f32_to_bf16(vec[half_d + i] * ir * bf16_to_f32(__ldg(norm_w + half_d + i))));
+        float c = __ldg(cos_tbl + static_cast<ulong>(pos) * half_d + i);
+        float sn = __ldg(sin_tbl + static_cast<ulong>(pos) * half_d + i);
+        q[base + i] = f32_to_bf16(x0 * c - x1 * sn);
+        q[base + half_d + i] = f32_to_bf16(x1 * c + x0 * sn);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -12,11 +12,11 @@ use tensa_core::{
 
 use crate::params::{
     ClampParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
-    PleCombineParams, PrefixBidirSdpaParams, QkvNormRopeSplitParams, ResidualAddRmsNormParams,
-    RmsNormClampedParams, RmsNormParams, RmsNormResidualAddRmsNormParams,
-    RmsNormResidualAddScaledParams, RopeParamsGpu, ScatterRowsParams, SharedPrefixSdpaParams,
-    VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams,
-    VisionRope2dParams, VisionSdpaParams,
+    PleCombineParams, PrefixBidirSdpaParams, QNormRopeParams, QkvNormRopeSplitParams,
+    ResidualAddRmsNormParams, RmsNormClampedParams, RmsNormParams, RmsNormResidualAddRmsNormParams,
+    RmsNormResidualAddScaledNextNormParams, RmsNormResidualAddScaledParams, RopeParamsGpu,
+    ScatterRowsParams, SharedPrefixSdpaParams, VisionGegluSplitParams, VisionPoolParams,
+    VisionPosAddParams, VisionQkvSplitParams, VisionRope2dParams, VisionSdpaParams,
 };
 
 /// Backend extension loading both the Gemma 4 Decider kernel library and shared `tensa-ops`
@@ -122,9 +122,11 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     residual_add_rmsnorm_bf16: B::Kernel,
     rmsnorm_residual_add_rmsnorm_bf16: B::Kernel,
     rmsnorm_residual_add_scaled_bf16: B::Kernel,
+    rmsnorm_residual_add_scaled_next_norm_bf16: B::Kernel,
     embed_gather_scaled_bf16: B::Kernel,
     ple_combine_bf16: B::Kernel,
     rope_half_bf16: B::Kernel,
+    q_norm_rope_bf16: B::Kernel,
     qkv_norm_rope_split_bf16: B::Kernel,
     geglu_mul_bf16: B::Kernel,
     geglu_split_bf16: B::Kernel,
@@ -207,9 +209,12 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             residual_add_rmsnorm_bf16: lib.kernel("residual_add_rmsnorm_bf16")?,
             rmsnorm_residual_add_rmsnorm_bf16: lib.kernel("rmsnorm_residual_add_rmsnorm_bf16")?,
             rmsnorm_residual_add_scaled_bf16: lib.kernel("rmsnorm_residual_add_scaled_bf16")?,
+            rmsnorm_residual_add_scaled_next_norm_bf16: lib
+                .kernel("rmsnorm_residual_add_scaled_next_norm_bf16")?,
             embed_gather_scaled_bf16: lib.kernel("embed_gather_scaled_bf16")?,
             ple_combine_bf16: lib.kernel("ple_combine_bf16")?,
             rope_half_bf16: lib.kernel("rope_half_bf16")?,
+            q_norm_rope_bf16: lib.kernel("q_norm_rope_bf16")?,
             qkv_norm_rope_split_bf16: lib.kernel("qkv_norm_rope_split_bf16")?,
             geglu_mul_bf16: lib.kernel("geglu_mul_bf16")?,
             geglu_split_bf16: lib.kernel("geglu_split_bf16")?,
@@ -625,6 +630,32 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
     }
 
+    /// Encodes a fused RMSNorm delta update, residual write, and next-layer input RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_residual_add_scaled_next_norm(
+        &self,
+        batch: &mut B::Batch,
+        hidden: B::View<'_>,
+        delta: B::View<'_>,
+        weight: B::View<'_>,
+        next_weight: B::View<'_>,
+        next_out: B::View<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+        scalar: f32,
+    ) -> CoreResult<()> {
+        let params = RmsNormResidualAddScaledNextNormParams { s, d, eps, scalar };
+        batch.set_kernel(&self.rmsnorm_residual_add_scaled_next_norm_bf16)?;
+        batch.set_buffer(0, hidden)?;
+        batch.set_buffer(1, delta)?;
+        batch.set_buffer(2, weight)?;
+        batch.set_buffer(3, next_weight)?;
+        batch.set_buffer(4, next_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
     /// Encodes scaled BF16 embedding table lookup.
     #[allow(clippy::too_many_arguments)]
     pub fn embed_gather_scaled(
@@ -713,6 +744,37 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             (half_d, heads as usize, s as usize),
             (half_d.min(128), 1, 1),
         )
+    }
+
+    /// Encodes per-head RMSNorm and RoPE in one pass for KV-shared Q projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q_norm_rope(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        pos_ids: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        s: u32,
+        heads: u32,
+        head_dim: u32,
+        eps: f32,
+    ) -> CoreResult<()> {
+        let params = QNormRopeParams {
+            s,
+            heads,
+            head_dim,
+            eps,
+        };
+        batch.set_kernel(&self.q_norm_rope_bf16)?;
+        batch.set_buffer(0, q)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, pos_ids)?;
+        batch.set_buffer(3, cos_tbl)?;
+        batch.set_buffer(4, sin_tbl)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((heads as usize, s as usize, 1), (256, 1, 1))
     }
 
     /// Encodes fused QKV split + per-head `q_norm` / `k_norm` / `v_norm` + RoPE on Q & K.

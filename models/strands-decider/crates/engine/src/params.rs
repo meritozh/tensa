@@ -71,6 +71,20 @@ pub struct RmsNormResidualAddScaledParams {
     pub scalar: f32,
 }
 
+/// Parameters for fused residual update followed by the next layer's RMSNorm.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RmsNormResidualAddScaledNextNormParams {
+    /// Number of vectors `S`.
+    pub s: u32,
+    /// Vector width `D`.
+    pub d: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Scalar applied to the residual sum.
+    pub scalar: f32,
+}
+
 /// Parameters for scaled BF16 embedding gather (`out[s, d] = table[ids[s], d] * scale`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +134,20 @@ pub struct RopeParamsGpu {
     pub head_dim: u32,
     /// Unused padding for 16-byte alignment.
     pub _pad: u32,
+}
+
+/// Parameters for fused per-head Q RMSNorm plus half-rotated RoPE.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QNormRopeParams {
+    /// Number of token rows `S`.
+    pub s: u32,
+    /// Number of query heads `H`.
+    pub heads: u32,
+    /// Head dimension `D`.
+    pub head_dim: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
 }
 
 /// Parameters for fused QKV split + per-head `q_norm` / `k_norm` / `v_norm` + RoPE on Q & K.

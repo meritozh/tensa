@@ -2524,6 +2524,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 q_start % GEMMA4_SLIDING_WINDOW,
                 q_window_len,
                 width,
+                self.layers
+                    .get(l + 1)
+                    .map(|next| next.input_layernorm.view()),
             )?;
             if profile_layers {
                 batch.set_label(&format!("non_shared_{l}"))?;
@@ -2680,6 +2683,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 actual_state_start as u32,
                 q_base as u32,
                 true,
+                self.layers
+                    .get(l + 1)
+                    .map(|next| next.input_layernorm.view()),
             )?;
             if profile_layers {
                 batch.set_label(&format!("shared_{l}"))?;
@@ -3604,6 +3610,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         self.encode_post_attn_ffn_ple(
             batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, seq_len,
+            None,
         )
     }
 
@@ -3643,6 +3650,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ring_start: usize,
         ring_len: usize,
         ring_width: usize,
+        next_input_layernorm: Option<B::View<'_>>,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -3775,7 +3783,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
         self.encode_post_attn_ffn_ple(
-            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
+            batch,
+            layer,
+            hidden,
+            norm_buf,
+            attn_out,
+            o_out,
+            gate_up,
+            ff_mid,
+            ple_view,
+            1,
+            next_input_layernorm,
         )
     }
 
@@ -3882,7 +3900,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
 
         self.encode_post_attn_ffn_ple(
-            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
+            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1, None,
         )
     }
 
@@ -3914,6 +3932,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         state_start: u32,
         q_base: u32,
         causal: bool,
+        next_input_layernorm: Option<B::View<'_>>,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -3939,18 +3958,18 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
         self.encode_weight_linear(batch, norm_buf, q_proj, q_buf, 1, q_dim, d)?;
         batch.barrier()?;
-        self.kernels.rmsnorm(
+        self.kernels.q_norm_rope(
             batch,
             B::reborrow(q_buf),
-            Some(layer.q_norm.view()),
-            B::reborrow(q_buf),
+            layer.q_norm.view(),
+            pos_ids,
+            cos_tbl,
+            sin_tbl,
+            1,
             n_heads,
             hd,
             eps,
         )?;
-        batch.barrier()?;
-        self.kernels
-            .rope_half(batch, q_buf, pos_ids, cos_tbl, sin_tbl, 1, n_heads, hd)?;
         batch.barrier()?;
         self.kernels.shared_prefix_sdpa(
             batch,
@@ -3983,7 +4002,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
         self.encode_post_attn_ffn_ple(
-            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
+            batch,
+            layer,
+            hidden,
+            norm_buf,
+            attn_out,
+            o_out,
+            gate_up,
+            ff_mid,
+            ple_view,
+            1,
+            next_input_layernorm,
         )
     }
 
@@ -4132,6 +4161,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         self.encode_post_attn_ffn_ple(
             batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, total_q,
+            None,
         )
     }
 
@@ -4198,25 +4228,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             d,
         )?;
         batch.barrier()?;
-        self.kernels.rmsnorm(
+        self.kernels.q_norm_rope(
             batch,
             B::reborrow(q_buf),
-            Some(layer.q_norm.view()),
-            B::reborrow(q_buf),
-            num_q * n_heads,
-            hd,
-            eps,
-        )?;
-        batch.barrier()?;
-        self.kernels.rope_half(
-            batch,
-            B::reborrow(q_buf),
+            layer.q_norm.view(),
             last_pos_ids,
             cos_tbl,
             sin_tbl,
             num_q,
             n_heads,
             hd,
+            eps,
         )?;
         batch.barrier()?;
 
@@ -4252,7 +4274,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
 
         self.encode_post_attn_ffn_ple(
-            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, num_q,
+            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, num_q, None,
         )
     }
 
@@ -4269,6 +4291,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ff_mid: B::View<'_>,
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         seq_len: u32,
+        next_input_layernorm: Option<B::View<'_>>,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -4365,27 +4388,57 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_dim,
             )?;
             batch.barrier()?;
-            self.kernels.rmsnorm_residual_add_scaled(
-                batch,
-                B::reborrow(hidden),
-                B::reborrow(o_out),
-                lple.post_norm.view(),
-                seq_len,
-                d,
-                eps,
-                layer.layer_scalar,
-            )?;
+            if let Some(next_weight) = next_input_layernorm {
+                self.kernels.rmsnorm_residual_add_scaled_next_norm(
+                    batch,
+                    B::reborrow(hidden),
+                    B::reborrow(o_out),
+                    lple.post_norm.view(),
+                    next_weight,
+                    B::reborrow(norm_buf),
+                    seq_len,
+                    d,
+                    eps,
+                    layer.layer_scalar,
+                )?;
+            } else {
+                self.kernels.rmsnorm_residual_add_scaled(
+                    batch,
+                    B::reborrow(hidden),
+                    B::reborrow(o_out),
+                    lple.post_norm.view(),
+                    seq_len,
+                    d,
+                    eps,
+                    layer.layer_scalar,
+                )?;
+            }
         } else {
-            self.kernels.rmsnorm_residual_add_scaled(
-                batch,
-                hidden,
-                o_out,
-                layer.post_feedforward_layernorm.view(),
-                seq_len,
-                d,
-                eps,
-                layer.layer_scalar,
-            )?;
+            if let Some(next_weight) = next_input_layernorm {
+                self.kernels.rmsnorm_residual_add_scaled_next_norm(
+                    batch,
+                    hidden,
+                    o_out,
+                    layer.post_feedforward_layernorm.view(),
+                    next_weight,
+                    B::reborrow(norm_buf),
+                    seq_len,
+                    d,
+                    eps,
+                    layer.layer_scalar,
+                )?;
+            } else {
+                self.kernels.rmsnorm_residual_add_scaled(
+                    batch,
+                    hidden,
+                    o_out,
+                    layer.post_feedforward_layernorm.view(),
+                    seq_len,
+                    d,
+                    eps,
+                    layer.layer_scalar,
+                )?;
+            }
         }
         batch.barrier()?;
         Ok(())

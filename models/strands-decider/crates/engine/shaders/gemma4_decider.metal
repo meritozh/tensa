@@ -50,6 +50,13 @@ struct RmsNormResidualAddScaledParams {
     float scalar;
 };
 
+struct RmsNormResidualAddScaledNextNormParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+};
+
 struct EmbedGatherParams {
     uint s;
     uint d;
@@ -73,6 +80,13 @@ struct RopeParamsGpu {
     uint heads;
     uint head_dim;
     uint _pad;
+};
+
+struct QNormRopeParams {
+    uint s;
+    uint heads;
+    uint head_dim;
+    float eps;
 };
 
 struct QkvNormRopeSplitParams {
@@ -545,6 +559,73 @@ kernel void rmsnorm_residual_add_scaled_bf16(
     }
 }
 
+// Fused residual update and next-layer input RMSNorm. This keeps the updated hidden row in
+// threadgroup execution while producing the next layer's normalized input, removing one serial
+// dispatch from every transformer-layer transition.
+kernel void rmsnorm_residual_add_scaled_next_norm_bf16(
+    device bfloat* hidden [[buffer(0)]],
+    const device bfloat* delta [[buffer(1)]],
+    const device bfloat* w [[buffer(2)]],
+    const device bfloat* next_w [[buffer(3)]],
+    device bfloat* next_out [[buffer(4)]],
+    constant RmsNormResidualAddScaledNextNormParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint s = tgid.y;
+    if (s >= p.s) {
+        return;
+    }
+    size_t base = size_t(s) * size_t(p.d);
+    float sq = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = float(delta[base + i]);
+        sq = fma(v, v, sq);
+    }
+    threadgroup float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) {
+        sg_sums[sg] = ssum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv_delta;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_delta = rsqrt(total / float(p.d) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float id = inv_delta;
+    float sq_hidden = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bfloat norm_delta = bfloat(float(delta[base + i]) * id * float(w[i]));
+        bfloat h_new = bfloat((float(hidden[base + i]) + float(norm_delta)) * p.scalar);
+        hidden[base + i] = h_new;
+        sq_hidden = fma(float(h_new), float(h_new), sq_hidden);
+    }
+    float ssum_hidden = simd_sum(sq_hidden);
+    if (lane == 0u) {
+        sg_sums[sg] = ssum_hidden;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv_hidden;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_hidden = rsqrt(total / float(p.d) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ih = inv_hidden;
+    for (uint i = tid; i < p.d; i += 256u) {
+        next_out[base + i] = bfloat(float(hidden[base + i]) * ih * float(next_w[i]));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. Scaled BF16 Embedding Gather (64-bit indexing for 4.4 GiB PLE tables)
 // ---------------------------------------------------------------------------
@@ -648,6 +729,59 @@ kernel void rope_half_bf16(
     float x1 = float(x[base + half_d + i]);
     x[base + i] = bfloat(x0 * c - x1 * sn);
     x[base + half_d + i] = bfloat(x1 * c + x0 * sn);
+}
+
+// Fused per-head Q RMSNorm plus half-rotated RoPE for KV-shared layers.
+kernel void q_norm_rope_bf16(
+    device bfloat* q [[buffer(0)]],
+    const device bfloat* norm_w [[buffer(1)]],
+    const device uint* pos_ids [[buffer(2)]],
+    const device float* cos_tbl [[buffer(3)]],
+    const device float* sin_tbl [[buffer(4)]],
+    constant QNormRopeParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint h = tgid.x;
+    uint s = tgid.y;
+    if (h >= p.heads || s >= p.s) {
+        return;
+    }
+    uint half_d = p.head_dim >> 1;
+    size_t base = (size_t(s) * size_t(p.heads) + size_t(h)) * size_t(p.head_dim);
+    threadgroup float vec[512];
+    float sq = 0.0f;
+    for (uint i = tid; i < p.head_dim; i += 256u) {
+        float v = float(q[base + i]);
+        vec[i] = v;
+        sq = fma(v, v, sq);
+    }
+    threadgroup float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) {
+        sg_sums[sg] = ssum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv_rms;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_rms = rsqrt(total / float(p.head_dim) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pos = pos_ids[s];
+    float ir = inv_rms;
+    for (uint i = tid; i < half_d; i += 256u) {
+        float x0 = float(bfloat(vec[i] * ir * float(norm_w[i])));
+        float x1 = float(bfloat(vec[half_d + i] * ir * float(norm_w[half_d + i])));
+        float c = cos_tbl[size_t(pos) * size_t(half_d) + size_t(i)];
+        float sn = sin_tbl[size_t(pos) * size_t(half_d) + size_t(i)];
+        q[base + i] = bfloat(x0 * c - x1 * sn);
+        q[base + half_d + i] = bfloat(x1 * c + x0 * sn);
+    }
 }
 
 // ---------------------------------------------------------------------------
