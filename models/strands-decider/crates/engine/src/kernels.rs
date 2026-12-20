@@ -866,7 +866,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         out: B::View<'_>,
         params: PrefixBidirSdpaParams,
     ) -> CoreResult<()> {
-        if self.is_cuda && params.n_heads == 8 && params.kv_heads == 1 {
+        if self.is_cuda && params.causal == 0 && params.n_heads == 8 && params.kv_heads == 1 {
             let tc_kernel = match params.head_dim {
                 256 => self.prefix_bidir_sdpa_mqa8_d256_tc_bf16.as_ref(),
                 512 => self.prefix_bidir_sdpa_mqa8_d512_tc_bf16.as_ref(),
@@ -914,7 +914,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         out: B::View<'_>,
         params: SharedPrefixSdpaParams,
     ) -> CoreResult<()> {
-        if self.is_cuda && params.n_heads == 8 && params.kv_heads == 1 {
+        if self.is_cuda && params.causal == 0 && params.n_heads == 8 && params.kv_heads == 1 {
             let tc_kernel = match params.head_dim {
                 256 => self.shared_prefix_sdpa_mqa8_d256_tc_bf16.as_ref(),
                 512 => self.shared_prefix_sdpa_mqa8_d512_tc_bf16.as_ref(),

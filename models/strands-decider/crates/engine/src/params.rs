@@ -115,7 +115,7 @@ pub struct QkvNormRopeSplitParams {
     pub _pad1: u32,
 }
 
-/// Parameters for single-pass `prefix_bidir` SDPA (`scale = 1.0`, no causal mask, no window):
+/// Parameters for single-pass `prefix_bidir` SDPA.
 /// - If `split == 0`: every query `[0..q_len)` attends to every key `[0..kv_len)` (used for
 ///   state-only pass AND sliced single-question KV-shared layers where `q_len = 1`).
 /// - If `split > 0`: queries `< split` attend to keys `[0..split)`; queries `>= split` attend to
@@ -137,8 +137,12 @@ pub struct PrefixBidirSdpaParams {
     pub split: u32,
     /// Softmax attention scale (`1.0` for Gemma 4).
     pub scale: f32,
-    /// Unused padding for 16-byte alignment.
-    pub _pad: u32,
+    /// Absolute position of the first query row.
+    pub q_position_offset: u32,
+    /// `1` to apply an autoregressive causal mask.
+    pub causal: u32,
+    /// Sliding window size. `0` keeps the full key range.
+    pub sliding_window: u32,
 }
 
 /// Parameters for zero-copy multi-question shared-prefix bidirectional SDPA:
@@ -159,10 +163,52 @@ pub struct SharedPrefixSdpaParams {
     pub head_dim: u32,
     /// Softmax attention scale (`1.0` for Gemma 4).
     pub scale: f32,
-    /// Padding for 16-byte alignment.
-    pub _pad0: u32,
-    /// Padding for 16-byte alignment.
-    pub _pad1: u32,
+    /// Absolute position of the first key row in `k_state`.
+    pub state_start: u32,
+    /// Absolute position of the first key row in `k_q`.
+    pub q_base: u32,
+    /// `1` to apply an autoregressive causal mask.
+    pub causal: u32,
+    /// Sliding window size. `0` keeps the full key range.
+    pub sliding_window: u32,
+    /// `1` when each output row represents the last token of its owner question.
+    pub query_from_owner: u32,
+}
+
+/// Returns the inclusive/exclusive key bounds for a query over a contiguous key span.
+///
+/// `key_start` and `key_len` are expressed in absolute sequence positions. A zero `window`
+/// disables the sliding-window lower bound. The function is shared by the CPU reference tests
+/// and the GPU-kernel parameter construction, which keeps the mask contract explicit.
+#[must_use]
+pub fn causal_key_bounds(
+    query_position: usize,
+    key_start: usize,
+    key_len: usize,
+    causal: bool,
+    window: usize,
+) -> (usize, usize) {
+    let key_end = key_start.saturating_add(key_len);
+    let causal_end = if causal {
+        let end = query_position.saturating_add(1);
+        if end < key_end { end } else { key_end }
+    } else {
+        key_end
+    };
+    let window_start = if causal && window > 0 {
+        let start = query_position.saturating_add(1).saturating_sub(window);
+        if start > key_start { start } else { key_start }
+    } else {
+        key_start
+    };
+    (
+        if window_start < causal_end {
+            window_start
+        } else {
+            causal_end
+        },
+        causal_end,
+    )
 }
 
 /// Parameters for elementwise kernels (`geglu_mul`, `residual_add`, `scale_inplace`).
@@ -378,4 +424,67 @@ pub struct VisionPoolParams {
     pub _pad0: u32,
     /// Padding.
     pub _pad1: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::causal_key_bounds;
+
+    fn reference_attention(
+        query: &[f32],
+        keys: &[Vec<f32>],
+        values: &[Vec<f32>],
+        query_position: usize,
+        key_start: usize,
+        window: usize,
+        causal: bool,
+    ) -> Vec<f32> {
+        let (begin, end) = causal_key_bounds(query_position, key_start, keys.len(), causal, window);
+        let mut scores = Vec::new();
+        for key in begin..end {
+            let local = key - key_start;
+            let score = query
+                .iter()
+                .enumerate()
+                .map(|(idx, value)| value * keys[local][idx])
+                .sum::<f32>();
+            scores.push((score.exp(), local));
+        }
+        let normalizer = scores.iter().map(|(weight, _)| weight).sum::<f32>();
+        let mut output = vec![0.0; query.len()];
+        for (weight, local) in scores {
+            for (idx, slot) in output.iter_mut().enumerate() {
+                *slot += weight / normalizer * values[local][idx];
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn test_should_apply_causal_and_sliding_bounds_beyond_window() {
+        let keys = (0..8)
+            .map(|value| vec![value as f32, 1.0])
+            .collect::<Vec<_>>();
+        let values = keys.clone();
+        let query = vec![1.0, 0.0];
+        let full = reference_attention(&query, &keys, &values, 6, 0, 0, true);
+        let sliding = reference_attention(&query, &keys, &values, 6, 0, 3, true);
+        assert_ne!(full, sliding);
+        assert_eq!(causal_key_bounds(6, 0, 8, true, 3), (4, 7));
+        assert_eq!(causal_key_bounds(6, 0, 8, true, 0), (0, 7));
+    }
+
+    #[test]
+    fn test_should_wrap_sliding_cache_without_losing_absolute_positions() {
+        let window = 4;
+        let total = 11;
+        let retained_start = total - window;
+        let (begin, end) = causal_key_bounds(total, retained_start, window, true, window);
+        assert_eq!((begin, end), (8, 11));
+
+        let next_position = total;
+        let (begin, end) = causal_key_bounds(next_position, retained_start, window, true, window);
+        assert_eq!((begin, end), (8, 11));
+        assert!(begin >= retained_start && end <= total);
+    }
 }

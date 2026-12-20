@@ -19,7 +19,9 @@ use std::{
 
 use half::bf16;
 use safetensors::Dtype as StDtype;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, SafetensorsRepo};
+use tensa_core::{
+    Backend, CommandList, DeviceBuffer, DeviceView, Placement, QuantWeight, SafetensorsRepo,
+};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -380,12 +382,14 @@ struct StateCacheKey {
     digest: [u8; 32],
     state_len: usize,
     num_images: usize,
+    causal: bool,
 }
 
 impl StateCacheKey {
-    fn compute(state_ids: &[u32], images: &[PreparedImage]) -> Self {
+    fn compute(state_ids: &[u32], images: &[PreparedImage], causal: bool) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(b"strands-decider-state-kv-v1");
+        h.update(b"strands-decider-state-kv-v2");
+        h.update(&[u8::from(causal)]);
         h.update(&(state_ids.len() as u64).to_le_bytes());
         for &id in state_ids {
             h.update(&id.to_le_bytes());
@@ -405,6 +409,7 @@ impl StateCacheKey {
             digest: *h.finalize().as_bytes(),
             state_len: state_ids.len(),
             num_images: images.len(),
+            causal,
         }
     }
 }
@@ -415,6 +420,7 @@ struct CachedStateKv<Buf> {
     v: Vec<Buf>,
     sl_state_src: usize,
     fl_state_src: usize,
+    sl_state_start: usize,
     bytes: usize,
     last_used: u64,
 }
@@ -466,7 +472,12 @@ impl<Buf> CachedStateKv<Buf> {
         (0..first_shared)
             .map(|l| {
                 let (hd, kvh, _) = tc.layer_attn_dims(l);
-                state_len
+                let stored_len = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                    state_len.min(GEMMA4_SLIDING_WINDOW)
+                } else {
+                    state_len
+                };
+                stored_len
                     .saturating_mul(kvh)
                     .saturating_mul(hd)
                     .saturating_mul(4)
@@ -484,6 +495,7 @@ impl<Buf> CachedStateKv<Buf> {
         let mut v = Vec::with_capacity(first_shared);
         let mut sl_state_src = 0_usize;
         let mut fl_state_src = 0_usize;
+        let sl_state_start = state_len.saturating_sub(GEMMA4_SLIDING_WINDOW);
         let mut bytes = 0_usize;
         for l in 0..first_shared {
             if tc.stores_shared_kv(l) {
@@ -493,7 +505,12 @@ impl<Buf> CachedStateKv<Buf> {
                 }
             }
             let (hd, kvh, _) = tc.layer_attn_dims(l);
-            let buf_bytes = (state_len * kvh * hd * 2).max(64);
+            let stored_len = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                state_len.min(GEMMA4_SLIDING_WINDOW)
+            } else {
+                state_len
+            };
+            let buf_bytes = (stored_len * kvh * hd * 2).max(64);
             k.push(dev.alloc_buffer(buf_bytes, Placement::Device)?);
             v.push(dev.alloc_buffer(buf_bytes, Placement::Device)?);
             bytes = bytes.saturating_add(buf_bytes * 2);
@@ -503,6 +520,7 @@ impl<Buf> CachedStateKv<Buf> {
             v,
             sl_state_src,
             fl_state_src,
+            sl_state_start,
             bytes,
             last_used: 0,
         })
@@ -582,6 +600,46 @@ struct RuntimeScratch<B: Backend> {
     vision: Option<VisionScratch<B>>,
     state_kv: StateKvCache<B::Buffer>,
     decode_kv: Option<DecodeKv<B::Buffer>>,
+    decode_inputs: DecodeInputBuffers<B::Buffer>,
+    readout: ReadoutBuffers<B::Buffer>,
+}
+
+struct DecodeInputBuffers<Buf> {
+    ids: Buf,
+    position: Buf,
+    owner: Buf,
+    starts: Buf,
+    full_lens: Buf,
+    sliding_lens: Buf,
+}
+
+impl<Buf> DecodeInputBuffers<Buf> {
+    fn allocate<B: Backend<Buffer = Buf>>(dev: &B) -> Result<Self> {
+        Ok(Self {
+            ids: dev.device_buffer_from_slice(&[0_u32])?,
+            position: dev.device_buffer_from_slice(&[0_u32])?,
+            owner: dev.device_buffer_from_slice(&[0_u32])?,
+            starts: dev.device_buffer_from_slice(&[0_u32])?,
+            full_lens: dev.device_buffer_from_slice(&[0_u32])?,
+            sliding_lens: dev.device_buffer_from_slice(&[0_u32])?,
+        })
+    }
+}
+
+struct ReadoutBuffers<Buf> {
+    input: Buf,
+    logits: Buf,
+    token_id: Buf,
+}
+
+impl<Buf> ReadoutBuffers<Buf> {
+    fn allocate<B: Backend<Buffer = Buf>>(dev: &B, hidden: usize, vocab: usize) -> Result<Self> {
+        Ok(Self {
+            input: dev.alloc_buffer(hidden * 2, Placement::Device)?,
+            logits: dev.alloc_buffer(vocab * 2, Placement::Device)?,
+            token_id: dev.buffer_from_slice(&[0_u32])?,
+        })
+    }
 }
 
 /// GPU-resident Gemma 4 Strands Decider v2 model (`E2B` / `E4B` / `12B` / `31B`, text + vision).
@@ -878,6 +936,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 DEFAULT_STATE_KV_CACHE_MAX_ENTRIES,
             ),
             decode_kv: None,
+            decode_inputs: DecodeInputBuffers::allocate(dev.as_ref())?,
+            readout: ReadoutBuffers::allocate(dev.as_ref(), tc.hidden_size, tc.vocab_size)?,
         });
 
         let pad_tok = tc.pad_token_id;
@@ -898,7 +958,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         };
         // Touch every layer's GPU weight pages and warm Metal/CUDA pipeline caches during load so
         // the very first user request avoids a cold GPU page-fault spike.
-        let _ = model.forward_single(&[pad_tok], &[], &[pad_tok], false);
+        let _ = model.forward_single(&[pad_tok], &[], &[pad_tok], false, false);
         Ok(model)
     }
 
@@ -1000,7 +1060,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 "token_ids must not be empty".to_owned(),
             ));
         }
-        self.forward_single(&[], &[], token_ids, false)
+        self.forward_single(&[], &[], token_ids, false, true)
     }
 
     /// Runs one causal question sequence after a reusable state prefix and returns its last
@@ -1018,7 +1078,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 "state and question token IDs must not be empty".to_owned(),
             ));
         }
-        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], false)?;
+        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], false, true)?;
         let width = self.config.text.hidden_size;
         let last = hidden
             .len()
@@ -1044,7 +1104,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 "state and question token IDs must not be empty".to_owned(),
             ));
         }
-        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], true)?;
+        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], true, true)?;
         let width = self.config.text.hidden_size;
         let last = hidden
             .len()
@@ -1105,15 +1165,16 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )));
         }
         let vocab = self.config.text.vocab_size;
-        let input = self.dev.buffer_from_slice(hidden)?;
-        let logits = self.dev.alloc_buffer(vocab * 2, Placement::Device)?;
-        let token_id = self.dev.alloc_buffer(4, Placement::Host)?;
+        let mut rt = self.scratch.lock().map_err(|_| {
+            StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+        })?;
+        self.dev.write_device_slice(&mut rt.readout.input, hidden)?;
         let mut batch = self.dev.begin_batch()?;
         self.encode_weight_linear(
             &mut batch,
-            input.view(),
+            rt.readout.input.view(),
             &self.embed_tokens,
-            logits.view(),
+            rt.readout.logits.view(),
             1,
             u32::try_from(vocab).map_err(|_| {
                 StrandsDeciderError::InvalidRequest("vocabulary size exceeds u32".to_owned())
@@ -1125,14 +1186,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
         self.kernels.argmax_bf16(
             &mut batch,
-            logits.view(),
-            token_id.view(),
+            rt.readout.logits.view(),
+            rt.readout.token_id.view(),
             u32::try_from(vocab).map_err(|_| {
                 StrandsDeciderError::InvalidRequest("vocabulary size exceeds u32".to_owned())
             })?,
         )?;
         batch.commit_and_wait()?;
-        token_id.read_scalar::<u32>(0).map_err(Into::into)
+        rt.readout
+            .token_id
+            .read_scalar::<u32>(0)
+            .map_err(Into::into)
     }
 
     /// Evaluates a System-One [`DecideRequest`] end-to-end and returns calibrated probabilities,
@@ -1217,7 +1281,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         question_ids: &[&[u32]],
         option_counts: &[usize],
     ) -> Result<Vec<Vec<f64>>> {
-        let (final_hidden, _) = self.forward_with_cache(state_ids, images, question_ids, false)?;
+        let (final_hidden, _) =
+            self.forward_with_cache(state_ids, images, question_ids, false, false)?;
         let d = self.config.text.hidden_size;
         let mut out = Vec::with_capacity(question_ids.len());
         for (idx, &n_opts) in option_counts.iter().enumerate() {
@@ -1243,7 +1308,13 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .iter()
             .map(|q| q.question_ids.as_slice())
             .collect();
-        self.forward_with_cache(&rendered.state_ids, &rendered.images, &q_slices, false)
+        self.forward_with_cache(
+            &rendered.state_ids,
+            &rendered.images,
+            &q_slices,
+            false,
+            false,
+        )
     }
 
     fn forward_with_cache(
@@ -1252,6 +1323,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         images: &[PreparedImage],
         questions: &[&[u32]],
         incremental: bool,
+        causal: bool,
     ) -> Result<(Vec<bf16>, bool)> {
         if !images.is_empty() && self.vision.is_none() {
             return Err(StrandsDeciderError::InvalidRequest(
@@ -1259,7 +1331,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             ));
         }
 
-        let cache_key = StateCacheKey::compute(state_ids, images);
+        let cache_key = StateCacheKey::compute(state_ids, images, causal);
         if let Some(hidden) =
             self.try_forward_from_cached_state(&cache_key, state_ids.len(), questions, incremental)?
         {
@@ -1267,9 +1339,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
 
         let hidden = if questions.len() == 1 {
-            self.forward_single(state_ids, images, questions[0], true)?
+            self.forward_single(state_ids, images, questions[0], true, causal)?
         } else {
-            self.forward_shared_prefix(state_ids, images, questions, true)?
+            self.forward_shared_prefix(state_ids, images, questions, true, causal)?
         };
         Ok((hidden, false))
     }
@@ -1514,6 +1586,19 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 )),
                 _ => None,
             };
+            let cached_state_start = if layer.attn_type == LayerAttentionType::SlidingAttention {
+                cached.sl_state_start
+            } else {
+                0
+            };
+            let (cached_head_dim, cached_kv_heads, _) = tc.layer_attn_dims(l);
+            let cached_state_len = s_state.saturating_sub(cached_state_start);
+            let cached_bytes = cached_state_len
+                .saturating_mul(cached_kv_heads)
+                .saturating_mul(cached_head_dim)
+                .saturating_mul(2);
+            let cached_k = cached.k[l].slice(0, cached_bytes.max(64))?;
+            let cached_v = cached.v[l].slice(0, cached_bytes.max(64))?;
             self.encode_non_shared_layer_batched(
                 &mut batch,
                 layer,
@@ -1521,8 +1606,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ts.norm.view(),
                 ts.qkv.view(),
                 ts.q.view(),
-                cached.k[l].view(),
-                cached.v[l].view(),
+                cached_k,
+                cached_v,
                 kq_dst,
                 vq_dst,
                 None,
@@ -1537,8 +1622,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 cos_v,
                 sin_v,
                 ple_view,
-                s_state as u32,
+                cached_state_len as u32,
                 total_q as u32,
+                cached_state_start as u32,
+                s_state as u32,
+                cache_key.causal,
             )?;
             if let Some(decode) = decode.as_ref() {
                 self.kernels.scatter_rows(
@@ -1590,15 +1678,35 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
 
         for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
-            let (cos_v, sin_v, ks_src, vs_src, kq_src, vq_src) = match layer.attn_type {
-                LayerAttentionType::SlidingAttention => (
-                    rope.sl_cos.view(),
-                    rope.sl_sin.view(),
-                    cached.k[cached.sl_state_src].view(),
-                    cached.v[cached.sl_state_src].view(),
-                    ts.shared_sl_k.view(),
-                    ts.shared_sl_v.view(),
-                ),
+            let (
+                cos_v,
+                sin_v,
+                ks_src,
+                vs_src,
+                kq_src,
+                vq_src,
+                cached_state_len,
+                cached_state_start,
+            ) = match layer.attn_type {
+                LayerAttentionType::SlidingAttention => {
+                    let (head_dim, kv_heads, _) = tc.layer_attn_dims(cached.sl_state_src);
+                    let state_start = cached.sl_state_start;
+                    let state_len = s_state.saturating_sub(state_start);
+                    let bytes = state_len
+                        .saturating_mul(kv_heads)
+                        .saturating_mul(head_dim)
+                        .saturating_mul(2);
+                    (
+                        rope.sl_cos.view(),
+                        rope.sl_sin.view(),
+                        cached.k[cached.sl_state_src].slice(0, bytes.max(64))?,
+                        cached.v[cached.sl_state_src].slice(0, bytes.max(64))?,
+                        ts.shared_sl_k.view(),
+                        ts.shared_sl_v.view(),
+                        state_len,
+                        state_start,
+                    )
+                }
                 LayerAttentionType::FullAttention => (
                     rope.fl_cos.view(),
                     rope.fl_sin.view(),
@@ -1606,6 +1714,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     cached.v[cached.fl_state_src].view(),
                     ts.shared_fl_k.view(),
                     ts.shared_fl_v.view(),
+                    s_state,
+                    0,
                 ),
             };
             let ple_view = match (ts.ple_sliced.as_ref(), ts.ple_gate.as_ref()) {
@@ -1636,8 +1746,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 cos_v,
                 sin_v,
                 ple_view,
-                s_state as u32,
+                cached_state_len as u32,
                 num_q as u32,
+                cached_state_start as u32,
+                s_state as u32,
+                cache_key.causal,
             )?;
         }
 
@@ -1698,21 +1811,28 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .ensure_capacity(dev, tc, s_state.saturating_add(new_q_len))?;
         rt.text
             .ensure_capacity(dev, tc, self.vision.is_some(), 1, 1)?;
-        let ids_buf = dev.device_buffer_from_slice(&[token_id])?;
-        let pos_buf = dev.device_buffer_from_slice(&[(s_state + old_q_len) as u32])?;
-        let owner_buf = dev.device_buffer_from_slice(&[0_u32])?;
-        let starts_buf = dev.device_buffer_from_slice(&[0_u32])?;
-        let full_lens_buf = dev.device_buffer_from_slice(&[new_q_len as u32])?;
-        let (state_start, q_start, state_window_len, q_window_len) =
+        let (state_start, q_start, _state_window_len, q_window_len) =
             sliding_window_bounds(s_state, new_q_len, GEMMA4_SLIDING_WINDOW);
-        let sliding_lens_buf = dev.device_buffer_from_slice(&[q_window_len as u32])?;
 
         let RuntimeScratch {
             rope,
             text: ts,
             decode_kv,
+            decode_inputs,
             ..
         } = rt;
+        dev.write_device_slice(&mut decode_inputs.ids, &[token_id])?;
+        dev.write_device_slice(&mut decode_inputs.position, &[(s_state + old_q_len) as u32])?;
+        dev.write_device_slice(&mut decode_inputs.owner, &[0_u32])?;
+        dev.write_device_slice(&mut decode_inputs.starts, &[0_u32])?;
+        dev.write_device_slice(&mut decode_inputs.full_lens, &[new_q_len as u32])?;
+        dev.write_device_slice(&mut decode_inputs.sliding_lens, &[q_window_len as u32])?;
+        let ids_buf = &decode_inputs.ids;
+        let pos_buf = &decode_inputs.position;
+        let owner_buf = &decode_inputs.owner;
+        let starts_buf = &decode_inputs.starts;
+        let full_lens_buf = &decode_inputs.full_lens;
+        let sliding_lens_buf = &decode_inputs.sliding_lens;
         let Some(decode) = decode_kv.as_mut() else {
             return Ok(None);
         };
@@ -1778,19 +1898,25 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             let slot = old_q_len.saturating_mul(width).saturating_mul(2);
             let k_slot = decode.k[l].slice(slot, width.saturating_mul(2))?;
             let v_slot = decode.v[l].slice(slot, width.saturating_mul(2))?;
-            let (k_state, v_state, k_q_all, v_q_all, state_len, q_lens) =
+            let (k_state, v_state, k_q_all, v_q_all, state_len, q_lens, actual_state_start) =
                 if layer.attn_type == LayerAttentionType::SlidingAttention {
-                    let state_offset = state_start.saturating_mul(width).saturating_mul(2);
-                    let state_bytes = state_window_len.saturating_mul(width).saturating_mul(2);
+                    let actual_state_start = state_start.max(cached.sl_state_start);
+                    let actual_state_len = s_state.saturating_sub(actual_state_start);
+                    let state_offset = actual_state_start
+                        .saturating_sub(cached.sl_state_start)
+                        .saturating_mul(width)
+                        .saturating_mul(2);
+                    let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
                     let q_offset = q_start.saturating_mul(width).saturating_mul(2);
                     let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
                     (
-                        cached.k[l].slice(state_offset, state_bytes)?,
-                        cached.v[l].slice(state_offset, state_bytes)?,
+                        cached.k[l].slice(state_offset, state_bytes.max(64))?,
+                        cached.v[l].slice(state_offset, state_bytes.max(64))?,
                         decode.k[l].slice(q_offset, q_bytes)?,
                         decode.v[l].slice(q_offset, q_bytes)?,
-                        state_window_len as u32,
+                        actual_state_len as u32,
                         sliding_lens_buf.view(),
+                        actual_state_start,
                     )
                 } else {
                     (
@@ -1800,6 +1926,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                         decode.v[l].view(),
                         s_state as u32,
                         full_lens_buf.view(),
+                        0,
                     )
                 };
             let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
@@ -1835,41 +1962,60 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_view,
                 state_len,
                 new_q_len as u32,
+                actual_state_start as u32,
+                s_state as u32,
+                true,
             )?;
         }
 
         for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
-            let (cos_v, sin_v, ks_src, vs_src, kq_src, vq_src, state_len, q_lens) =
-                match layer.attn_type {
-                    LayerAttentionType::SlidingAttention => {
-                        let (hd, kvh, _) = tc.layer_attn_dims(cached.sl_state_src);
-                        let width = kvh.saturating_mul(hd);
-                        let state_offset = state_start.saturating_mul(width).saturating_mul(2);
-                        let state_bytes = state_window_len.saturating_mul(width).saturating_mul(2);
-                        let q_offset = q_start.saturating_mul(width).saturating_mul(2);
-                        let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
-                        (
-                            rope.sl_cos.view(),
-                            rope.sl_sin.view(),
-                            cached.k[cached.sl_state_src].slice(state_offset, state_bytes)?,
-                            cached.v[cached.sl_state_src].slice(state_offset, state_bytes)?,
-                            decode.k[cached.sl_state_src].slice(q_offset, q_bytes)?,
-                            decode.v[cached.sl_state_src].slice(q_offset, q_bytes)?,
-                            state_window_len as u32,
-                            sliding_lens_buf.view(),
-                        )
-                    }
-                    LayerAttentionType::FullAttention => (
-                        rope.fl_cos.view(),
-                        rope.fl_sin.view(),
-                        cached.k[cached.fl_state_src].view(),
-                        cached.v[cached.fl_state_src].view(),
-                        decode.k[cached.fl_state_src].view(),
-                        decode.v[cached.fl_state_src].view(),
-                        s_state as u32,
-                        full_lens_buf.view(),
-                    ),
-                };
+            let (
+                cos_v,
+                sin_v,
+                ks_src,
+                vs_src,
+                kq_src,
+                vq_src,
+                state_len,
+                q_lens,
+                actual_state_start,
+            ) = match layer.attn_type {
+                LayerAttentionType::SlidingAttention => {
+                    let (hd, kvh, _) = tc.layer_attn_dims(cached.sl_state_src);
+                    let width = kvh.saturating_mul(hd);
+                    let actual_state_start = state_start.max(cached.sl_state_start);
+                    let actual_state_len = s_state.saturating_sub(actual_state_start);
+                    let state_offset = actual_state_start
+                        .saturating_sub(cached.sl_state_start)
+                        .saturating_mul(width)
+                        .saturating_mul(2);
+                    let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
+                    let q_offset = q_start.saturating_mul(width).saturating_mul(2);
+                    let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
+                    (
+                        rope.sl_cos.view(),
+                        rope.sl_sin.view(),
+                        cached.k[cached.sl_state_src].slice(state_offset, state_bytes.max(64))?,
+                        cached.v[cached.sl_state_src].slice(state_offset, state_bytes.max(64))?,
+                        decode.k[cached.sl_state_src].slice(q_offset, q_bytes)?,
+                        decode.v[cached.sl_state_src].slice(q_offset, q_bytes)?,
+                        actual_state_len as u32,
+                        sliding_lens_buf.view(),
+                        actual_state_start,
+                    )
+                }
+                LayerAttentionType::FullAttention => (
+                    rope.fl_cos.view(),
+                    rope.fl_sin.view(),
+                    cached.k[cached.fl_state_src].view(),
+                    cached.v[cached.fl_state_src].view(),
+                    decode.k[cached.fl_state_src].view(),
+                    decode.v[cached.fl_state_src].view(),
+                    s_state as u32,
+                    full_lens_buf.view(),
+                    0,
+                ),
+            };
             let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
                 (Some(layer_ple), Some(ple_gate)) => Some((
                     layer_ple.slice(l * ple_dim * 2, ple_dim * 2)?,
@@ -1900,6 +2046,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_view,
                 state_len,
                 new_q_len as u32,
+                actual_state_start as u32,
+                s_state as u32,
+                true,
             )?;
         }
 
@@ -1934,6 +2083,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         images: &[PreparedImage],
         question_ids: &[u32],
         store_state_kv: bool,
+        causal: bool,
     ) -> Result<Vec<bf16>> {
         if !images.is_empty() && self.vision.is_none() {
             return Err(StrandsDeciderError::InvalidRequest(
@@ -2010,7 +2160,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             && state_kv.can_cache(CachedStateKv::<B::Buffer>::estimate_bytes(tc, s_state))
         {
             Some((
-                StateCacheKey::compute(state_ids, images),
+                StateCacheKey::compute(state_ids, images, causal),
                 CachedStateKv::allocate(dev, tc, s_state)?,
             ))
         } else {
@@ -2113,9 +2263,19 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 )),
                 _ => None,
             };
-            let cache_dst = pending_cache
-                .as_ref()
-                .map(|(_, c)| (c.k[l].view(), c.v[l].view(), s_state as u32));
+            let cache_dst = pending_cache.as_ref().map(|(_, c)| {
+                let source_start = if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    s_state.saturating_sub(GEMMA4_SLIDING_WINDOW)
+                } else {
+                    0
+                };
+                (
+                    c.k[l].view(),
+                    c.v[l].view(),
+                    s_state.saturating_sub(source_start) as u32,
+                    source_start as u32,
+                )
+            });
             self.encode_non_shared_layer_single(
                 &mut batch,
                 layer,
@@ -2136,6 +2296,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_view,
                 total_s as u32,
                 s_state as u32,
+                0,
+                causal,
             )?;
         }
 
@@ -2208,6 +2370,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 sin_v,
                 ple_view,
                 total_s as u32,
+                causal,
             )?;
         }
 
@@ -2255,6 +2418,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         images: &[PreparedImage],
         questions: &[&[u32]],
         store_state_kv: bool,
+        causal: bool,
     ) -> Result<Vec<bf16>> {
         if !images.is_empty() && self.vision.is_none() {
             return Err(StrandsDeciderError::InvalidRequest(
@@ -2369,7 +2533,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             && state_kv.can_cache(CachedStateKv::<B::Buffer>::estimate_bytes(tc, s_state))
         {
             Some((
-                StateCacheKey::compute(state_ids, images),
+                StateCacheKey::compute(state_ids, images, causal),
                 CachedStateKv::allocate(dev, tc, s_state)?,
             ))
         } else {
@@ -2467,9 +2631,19 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 )),
                 _ => None,
             };
-            let cache_dst = pending_cache
-                .as_ref()
-                .map(|(_, c)| (c.k[l].view(), c.v[l].view(), s_state as u32));
+            let cache_dst = pending_cache.as_ref().map(|(_, c)| {
+                let source_start = if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    s_state.saturating_sub(GEMMA4_SLIDING_WINDOW)
+                } else {
+                    0
+                };
+                (
+                    c.k[l].view(),
+                    c.v[l].view(),
+                    s_state.saturating_sub(source_start) as u32,
+                    source_start as u32,
+                )
+            });
             self.encode_non_shared_layer_batched(
                 &mut batch,
                 layer,
@@ -2495,6 +2669,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_view,
                 s_state as u32,
                 total_s as u32,
+                0,
+                0,
+                causal,
             )?;
         }
 
@@ -2574,6 +2751,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_view,
                 s_state as u32,
                 num_q as u32,
+                0,
+                0,
+                causal,
             )?;
         }
 
@@ -2613,7 +2793,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         q_buf: B::View<'_>,
         k_dst: B::View<'_>,
         v_dst: B::View<'_>,
-        cache_kv_dst: Option<(B::View<'_>, B::View<'_>, u32)>,
+        cache_kv_dst: Option<(B::View<'_>, B::View<'_>, u32, u32)>,
         attn_out: B::View<'_>,
         o_out: B::View<'_>,
         gate_up: B::View<'_>,
@@ -2624,6 +2804,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         seq_len: u32,
         split: u32,
+        q_position_offset: u32,
+        causal: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -2690,12 +2872,20 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
 
-        if let Some((ck_dst, cv_dst, n_state_rows)) = cache_kv_dst {
+        if let Some((ck_dst, cv_dst, n_state_rows, source_start)) = cache_kv_dst {
             let width = kv_heads * hd;
+            let source = k_dst.subslice(
+                source_start as usize * width as usize * 2,
+                n_state_rows as usize * width as usize * 2,
+            )?;
+            let source_v = v_dst.subslice(
+                source_start as usize * width as usize * 2,
+                n_state_rows as usize * width as usize * 2,
+            )?;
             self.kernels
-                .scatter_rows(batch, B::reborrow(k_dst), ck_dst, n_state_rows, width, 0)?;
+                .scatter_rows(batch, source, ck_dst, n_state_rows, width, 0)?;
             self.kernels
-                .scatter_rows(batch, B::reborrow(v_dst), cv_dst, n_state_rows, width, 0)?;
+                .scatter_rows(batch, source_v, cv_dst, n_state_rows, width, 0)?;
         }
 
         self.kernels.prefix_bidir_sdpa(
@@ -2712,7 +2902,13 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 head_dim: hd,
                 split,
                 scale: 1.0,
-                _pad: 0,
+                q_position_offset,
+                causal: u32::from(causal),
+                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    GEMMA4_SLIDING_WINDOW as u32
+                } else {
+                    0
+                },
             },
         )?;
         batch.barrier()?;
@@ -2750,6 +2946,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         state_len: u32,
         _q_len: u32,
+        state_start: u32,
+        q_base: u32,
+        causal: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -2822,8 +3021,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 kv_heads,
                 head_dim: hd,
                 scale: 1.0,
-                _pad0: 0,
-                _pad1: 0,
+                state_start,
+                q_base,
+                causal: u32::from(causal),
+                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    GEMMA4_SLIDING_WINDOW as u32
+                } else {
+                    0
+                },
+                query_from_owner: 0,
             },
         )?;
         batch.barrier()?;
@@ -2851,6 +3057,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         sin_tbl: B::View<'_>,
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         kv_len: u32,
+        causal: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -2922,7 +3129,13 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 head_dim: hd,
                 split: 0,
                 scale: 1.0,
-                _pad: 0,
+                q_position_offset: kv_len.saturating_sub(1),
+                causal: u32::from(causal),
+                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    GEMMA4_SLIDING_WINDOW as u32
+                } else {
+                    0
+                },
             },
         )?;
         batch.barrier()?;
@@ -2957,6 +3170,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         state_len: u32,
         _q_len: u32,
+        state_start: u32,
+        q_base: u32,
+        causal: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -3013,8 +3229,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 kv_heads,
                 head_dim: hd,
                 scale: 1.0,
-                _pad0: 0,
-                _pad1: 0,
+                state_start,
+                q_base,
+                causal: u32::from(causal),
+                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    GEMMA4_SLIDING_WINDOW as u32
+                } else {
+                    0
+                },
+                query_from_owner: 1,
             },
         )?;
         batch.barrier()?;
@@ -3036,7 +3259,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         v_state: B::View<'_>,
         kq_dst: B::View<'_>,
         vq_dst: B::View<'_>,
-        cache_kv_dst: Option<(B::View<'_>, B::View<'_>, u32)>,
+        cache_kv_dst: Option<(B::View<'_>, B::View<'_>, u32, u32)>,
         attn_out: B::View<'_>,
         o_out: B::View<'_>,
         gate_up: B::View<'_>,
@@ -3050,6 +3273,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         state_len: u32,
         total_q: u32,
+        state_start: u32,
+        q_base: u32,
+        causal: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -3116,24 +3342,20 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
 
-        if let Some((ck_dst, cv_dst, n_state_rows)) = cache_kv_dst {
+        if let Some((ck_dst, cv_dst, n_state_rows, source_start)) = cache_kv_dst {
             let width = kv_heads * hd;
-            self.kernels.scatter_rows(
-                batch,
-                B::reborrow(kq_dst),
-                ck_dst,
-                n_state_rows,
-                width,
-                0,
+            let source = kq_dst.subslice(
+                source_start as usize * width as usize * 2,
+                n_state_rows as usize * width as usize * 2,
             )?;
-            self.kernels.scatter_rows(
-                batch,
-                B::reborrow(vq_dst),
-                cv_dst,
-                n_state_rows,
-                width,
-                0,
+            let source_v = vq_dst.subslice(
+                source_start as usize * width as usize * 2,
+                n_state_rows as usize * width as usize * 2,
             )?;
+            self.kernels
+                .scatter_rows(batch, source, ck_dst, n_state_rows, width, 0)?;
+            self.kernels
+                .scatter_rows(batch, source_v, cv_dst, n_state_rows, width, 0)?;
         }
 
         self.kernels.shared_prefix_sdpa(
@@ -3154,8 +3376,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 kv_heads,
                 head_dim: hd,
                 scale: 1.0,
-                _pad0: 0,
-                _pad1: 0,
+                state_start,
+                q_base,
+                causal: u32::from(causal),
+                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    GEMMA4_SLIDING_WINDOW as u32
+                } else {
+                    0
+                },
+                query_from_owner: 0,
             },
         )?;
         batch.barrier()?;
@@ -3190,6 +3419,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
         state_len: u32,
         num_q: u32,
+        state_start: u32,
+        q_base: u32,
+        causal: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -3265,8 +3497,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 kv_heads,
                 head_dim: hd,
                 scale: 1.0,
-                _pad0: 0,
-                _pad1: 0,
+                state_start,
+                q_base,
+                causal: u32::from(causal),
+                sliding_window: if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    GEMMA4_SLIDING_WINDOW as u32
+                } else {
+                    0
+                },
+                query_from_owner: 1,
             },
         )?;
         batch.barrier()?;
@@ -3829,6 +4068,7 @@ mod tests {
             v: Vec::new(),
             sl_state_src: 0,
             fl_state_src: 0,
+            sl_state_start: 0,
             bytes,
             last_used: 0,
         }
@@ -3836,9 +4076,9 @@ mod tests {
 
     #[test]
     fn test_should_distinguish_state_cache_keys_by_tokens_and_images() {
-        let k1 = StateCacheKey::compute(&[1, 2, 3], &[]);
-        let k1_dup = StateCacheKey::compute(&[1, 2, 3], &[]);
-        let k2 = StateCacheKey::compute(&[1, 2, 4], &[]);
+        let k1 = StateCacheKey::compute(&[1, 2, 3], &[], false);
+        let k1_dup = StateCacheKey::compute(&[1, 2, 3], &[], false);
+        let k2 = StateCacheKey::compute(&[1, 2, 4], &[], false);
         assert_eq!(k1, k1_dup);
         assert_ne!(k1, k2);
 
@@ -3852,22 +4092,22 @@ mod tests {
         let mut img_b = img_a.clone();
         img_b.patches_bf16[3] = bf16::from_f32(-0.5);
         assert_ne!(
-            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_a)),
-            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_b))
+            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_a), false),
+            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_b), false)
         );
         assert_ne!(
-            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_a)),
-            StateCacheKey::compute(&[1, 2, 3], &[])
+            StateCacheKey::compute(&[1, 2, 3], std::slice::from_ref(&img_a), false),
+            StateCacheKey::compute(&[1, 2, 3], &[], false)
         );
     }
 
     #[test]
     fn test_should_evict_lru_entries_within_byte_and_count_budgets() {
         let mut cache = StateKvCache::<()>::new(200, 2);
-        let ka = StateCacheKey::compute(&[1], &[]);
-        let kb = StateCacheKey::compute(&[2], &[]);
-        let kc = StateCacheKey::compute(&[3], &[]);
-        let k_big = StateCacheKey::compute(&[4], &[]);
+        let ka = StateCacheKey::compute(&[1], &[], false);
+        let kb = StateCacheKey::compute(&[2], &[], false);
+        let kc = StateCacheKey::compute(&[3], &[], false);
+        let k_big = StateCacheKey::compute(&[4], &[], false);
 
         // Oversized entry is rejected cleanly without disturbing existing entries.
         cache.insert(k_big.clone(), dummy_entry(500));
@@ -3918,6 +4158,24 @@ mod tests {
                 .map(|col| read_packed_quant(&raw, packed_cols, col, bits).unwrap_or(0))
                 .collect();
             assert_eq!(actual, expected, "bits={bits}");
+            if bits == 6 {
+                let input = (0..in_dim)
+                    .map(|index| (index as f32).mul_add(0.03125, -0.5))
+                    .collect::<Vec<_>>();
+                let scales = 0.125_f32;
+                let biases = -0.375_f32;
+                let expected_dot = expected
+                    .iter()
+                    .zip(&input)
+                    .map(|(&value, &x)| ((value as f32).mul_add(scales, biases)) * x)
+                    .sum::<f32>();
+                let actual_dot = actual
+                    .iter()
+                    .zip(&input)
+                    .map(|(&value, &x)| ((value as f32).mul_add(scales, biases)) * x)
+                    .sum::<f32>();
+                assert!((expected_dot - actual_dot).abs() < f32::EPSILON);
+            }
             if bits == 5 {
                 assert_eq!(
                     repack_affine_5_to_8(&raw, 1, packed_cols, in_dim).ok(),

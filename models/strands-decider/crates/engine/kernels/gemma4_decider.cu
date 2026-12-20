@@ -71,7 +71,9 @@ struct PrefixBidirSdpaParams {
     uint head_dim;
     uint split;
     float scale;
-    uint _pad;
+    uint q_position_offset;
+    uint causal;
+    uint sliding_window;
 };
 
 struct SharedPrefixSdpaParams {
@@ -81,8 +83,11 @@ struct SharedPrefixSdpaParams {
     uint kv_heads;
     uint head_dim;
     float scale;
-    uint _pad0;
-    uint _pad1;
+    uint state_start;
+    uint q_base;
+    uint causal;
+    uint sliding_window;
+    uint query_from_owner;
 };
 
 struct ElemParams {
@@ -667,11 +672,22 @@ TENSA_KERNEL prefix_bidir_sdpa_bf16(
         acc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    uint k_end = (p.split > 0u && q_idx < p.split) ? p.split : p.kv_len;
+    uint query_position = p.q_position_offset + q_idx;
+    uint k_begin = 0u;
+    uint k_end = p.kv_len;
+    if (p.causal != 0u) {
+        k_end = min(k_end, query_position + 1u);
+        if (p.sliding_window > 0u && query_position + 1u > p.sliding_window) {
+            k_begin = query_position + 1u - p.sliding_window;
+        }
+    } else if (p.split > 0u && q_idx < p.split) {
+        k_end = p.split;
+    }
+    k_begin = min(k_begin, k_end);
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
-    for (uint ki = 0u; ki < k_end; ++ki) {
+    for (uint ki = k_begin; ki < k_end; ++ki) {
         ulong kv_off = (static_cast<ulong>(ki) * p.kv_heads + kvh) * p.head_dim;
         const bf16_t* k_ptr = k + kv_off;
         const bf16_t* v_ptr = v + kv_off;
@@ -686,8 +702,8 @@ TENSA_KERNEL prefix_bidir_sdpa_bf16(
         }
         float score = simd_sum(dot_val) * p.scale;
 
-        float m_new = (ki == 0u) ? score : fmaxf(m_max, score);
-        float alpha = (ki == 0u) ? 0.0f : expf(m_max - m_new);
+        float m_new = (ki == k_begin) ? score : fmaxf(m_max, score);
+        float alpha = (ki == k_begin) ? 0.0f : expf(m_max - m_new);
         float w = expf(score - m_new);
         l_sum = fmaf(l_sum, alpha, w);
         m_max = m_new;
@@ -753,7 +769,24 @@ TENSA_KERNEL shared_prefix_sdpa_bf16(
     float l_sum = 0.0f;
     bool has_any = false;
 
-    for (uint ki = 0u; ki < p.state_len; ++ki) {
+    uint owner = q_owner[q_idx];
+    uint query_position = p.q_base + q_idx;
+    if (p.query_from_owner != 0u) {
+        query_position = p.q_base + q_starts[owner] + q_lens[owner] - 1u;
+    }
+    uint state_begin = 0u;
+    uint state_end = p.state_len;
+    if (p.causal != 0u) {
+        uint state_absolute_end = min(p.state_start + p.state_len, query_position + 1u);
+        state_end = state_absolute_end > p.state_start ? state_absolute_end - p.state_start : 0u;
+        if (p.sliding_window > 0u && query_position + 1u > p.sliding_window) {
+            uint absolute_begin = query_position + 1u - p.sliding_window;
+            state_begin = absolute_begin > p.state_start ? absolute_begin - p.state_start : 0u;
+        }
+        state_begin = min(state_begin, state_end);
+    }
+    for (uint state_index = state_begin; state_index < state_end; ++state_index) {
+        uint ki = state_index;
         ulong kv_off = (static_cast<ulong>(ki) * p.kv_heads + kvh) * p.head_dim;
         const bf16_t* k_ptr = k_state + kv_off;
         const bf16_t* v_ptr = v_state + kv_off;
@@ -784,10 +817,24 @@ TENSA_KERNEL shared_prefix_sdpa_bf16(
         }
     }
 
-    uint owner = q_owner[q_idx];
     uint q_start = q_starts[owner];
     uint q_end = q_start + q_lens[owner];
-    for (uint ki = q_start; ki < q_end; ++ki) {
+    uint q_key_begin = q_start;
+    uint q_key_end = q_end;
+    if (p.causal != 0u) {
+        uint absolute_q_begin = p.q_base + q_key_begin;
+        uint absolute_begin = 0u;
+        if (p.sliding_window > 0u && query_position + 1u > p.sliding_window) {
+            absolute_begin = query_position + 1u - p.sliding_window;
+        }
+        uint absolute_end = query_position + 1u;
+        q_key_begin = absolute_begin > absolute_q_begin
+            ? q_key_begin + absolute_begin - absolute_q_begin
+            : q_key_begin;
+        q_key_end = min(q_key_end, absolute_end > p.q_base ? absolute_end - p.q_base : 0u);
+        q_key_begin = min(q_key_begin, q_key_end);
+    }
+    for (uint ki = q_key_begin; ki < q_key_end; ++ki) {
         ulong kv_off = (static_cast<ulong>(ki) * p.kv_heads + kvh) * p.head_dim;
         const bf16_t* k_ptr = k_q + kv_off;
         const bf16_t* v_ptr = v_q + kv_off;
