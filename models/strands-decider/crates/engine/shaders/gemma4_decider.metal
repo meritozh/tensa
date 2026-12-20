@@ -1116,8 +1116,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     uint3 tgid [[threadgroup_position_in_grid]])
 {
     constexpr uint SG_COUNT = 4u;
-    constexpr uint TILE_KEYS = 16u;
-    constexpr uint MAX_TILE_ELEMS = 8192u;
+    constexpr uint TILE_KEYS = 24u;
+    constexpr uint MAX_TILE_ELEMS = 12288u;
     if (sg_id >= SG_COUNT || p.n_heads != 8u || p.kv_heads != 2u
         || (p.head_dim != 256u && p.head_dim != 512u)) {
         return;
