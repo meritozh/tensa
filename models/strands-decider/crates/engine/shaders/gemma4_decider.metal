@@ -462,8 +462,9 @@ kernel void rmsnorm_residual_add_rmsnorm_bf16(
     threadgroup float sg_sums[8];
     uint lane = tid & 31u;
     uint sg = tid >> 5;
+    float ssum_delta = simd_sum(sq_delta);
     if (lane == 0u) {
-        sg_sums[sg] = simd_sum(sq_delta);
+        sg_sums[sg] = ssum_delta;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float inv_delta;
@@ -483,8 +484,9 @@ kernel void rmsnorm_residual_add_rmsnorm_bf16(
         hidden[base + i] = h_new;
         sq_hidden = fma(float(h_new), float(h_new), sq_hidden);
     }
+    float ssum_hidden = simd_sum(sq_hidden);
     if (lane == 0u) {
-        sg_sums[sg] = simd_sum(sq_hidden);
+        sg_sums[sg] = ssum_hidden;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float inv_hidden;
@@ -523,8 +525,9 @@ kernel void rmsnorm_residual_add_scaled_bf16(
     threadgroup float sg_sums[8];
     uint lane = tid & 31u;
     uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
     if (lane == 0u) {
-        sg_sums[sg] = simd_sum(sq);
+        sg_sums[sg] = ssum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float inv_rms;

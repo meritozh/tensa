@@ -388,7 +388,8 @@ TENSA_KERNEL rmsnorm_residual_add_rmsnorm_bf16(
     __shared__ float sg_sums[8];
     uint lane = tid & 31u;
     uint sg = tid >> 5;
-    if (lane == 0u) sg_sums[sg] = simd_sum(sq_delta);
+    float ssum_delta = simd_sum(sq_delta);
+    if (lane == 0u) sg_sums[sg] = ssum_delta;
     __syncthreads();
     __shared__ float inv_delta;
     if (sg == 0u) {
@@ -405,7 +406,8 @@ TENSA_KERNEL rmsnorm_residual_add_rmsnorm_bf16(
         hidden[base + i] = h_new;
         sq_hidden = fmaf(bf16_to_f32(h_new), bf16_to_f32(h_new), sq_hidden);
     }
-    if (lane == 0u) sg_sums[sg] = simd_sum(sq_hidden);
+    float ssum_hidden = simd_sum(sq_hidden);
+    if (lane == 0u) sg_sums[sg] = ssum_hidden;
     __syncthreads();
     __shared__ float inv_hidden;
     if (sg == 0u) {
@@ -438,7 +440,8 @@ TENSA_KERNEL rmsnorm_residual_add_scaled_bf16(
     __shared__ float sg_sums[8];
     uint lane = tid & 31u;
     uint sg = tid >> 5;
-    if (lane == 0u) sg_sums[sg] = simd_sum(sq);
+    float ssum = simd_sum(sq);
+    if (lane == 0u) sg_sums[sg] = ssum;
     __syncthreads();
     __shared__ float inv_rms;
     if (sg == 0u) {
