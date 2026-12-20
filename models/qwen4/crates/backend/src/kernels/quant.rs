@@ -500,7 +500,7 @@ impl<B: Backend> QuantKernels<B> {
         {
             batch.set_kernel(&kernels[slot])?;
             Self::bind(batch, x, w, y, &params)?;
-            let num_sgs = (w.out_dim as usize).div_ceil(8);
+            let num_sgs = (w.out_dim as usize).div_ceil(4);
             let grid_y = num_sgs
                 .div_ceil(8)
                 .checked_mul(8)
