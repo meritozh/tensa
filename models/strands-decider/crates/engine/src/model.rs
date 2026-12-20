@@ -1220,6 +1220,150 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         Ok(())
     }
 
+    fn materialize_state_cache(
+        &self,
+        rt: &mut RuntimeScratch<B>,
+        prefix_key: &StateCacheKey,
+        full_key: &StateCacheKey,
+        prefix_len: usize,
+        state_len: usize,
+    ) -> Result<()> {
+        let prefix = rt.state_kv.entries.remove(prefix_key).ok_or_else(|| {
+            StrandsDeciderError::Config("chunked state prefix cache is missing".to_owned())
+        })?;
+        rt.state_kv.total_bytes = rt.state_kv.total_bytes.saturating_sub(prefix.bytes);
+        let decode = rt.decode_kv.take().ok_or_else(|| {
+            StrandsDeciderError::Config("chunked state decode cache is missing".to_owned())
+        })?;
+        let rest_len = state_len.saturating_sub(prefix_len);
+        if decode.q_len != rest_len {
+            return Err(StrandsDeciderError::Config(
+                "chunked state decode cache length mismatch".to_owned(),
+            ));
+        }
+
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        let full = CachedStateKv::allocate(dev, tc, state_len)?;
+        let mut batch = dev.begin_batch()?;
+        for l in 0..tc.first_kv_shared_layer() {
+            let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+            let width = kv_heads.saturating_mul(head_dim);
+            let row_bytes = width.saturating_mul(2);
+            if tc.layer_types[l] == LayerAttentionType::FullAttention {
+                if prefix_len > 0 {
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        prefix.k[l].slice(0, prefix_len.saturating_mul(row_bytes).max(64))?,
+                        full.k[l].view(),
+                        prefix_len as u32,
+                        width as u32,
+                        0,
+                    )?;
+                }
+                if rest_len > 0 {
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        decode.k[l].slice(0, rest_len.saturating_mul(row_bytes).max(64))?,
+                        full.k[l].view(),
+                        rest_len as u32,
+                        width as u32,
+                        prefix_len as u32,
+                    )?;
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        decode.v[l].slice(0, rest_len.saturating_mul(row_bytes).max(64))?,
+                        full.v[l].view(),
+                        rest_len as u32,
+                        width as u32,
+                        prefix_len as u32,
+                    )?;
+                }
+                if prefix_len > 0 {
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        prefix.v[l].slice(0, prefix_len.saturating_mul(row_bytes).max(64))?,
+                        full.v[l].view(),
+                        prefix_len as u32,
+                        width as u32,
+                        0,
+                    )?;
+                }
+                continue;
+            }
+
+            let keep = state_len.min(GEMMA4_SLIDING_WINDOW);
+            let target_start = state_len.saturating_sub(keep);
+            let prefix_count = prefix_len.saturating_sub(target_start).min(keep);
+            if prefix_count > 0 {
+                let source_start = target_start.saturating_sub(prefix.sl_state_start);
+                let bytes = prefix_count.saturating_mul(row_bytes);
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    prefix.k[l].slice(source_start.saturating_mul(row_bytes), bytes.max(64))?,
+                    full.k[l].view(),
+                    prefix_count as u32,
+                    width as u32,
+                    0,
+                )?;
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    prefix.v[l].slice(source_start.saturating_mul(row_bytes), bytes.max(64))?,
+                    full.v[l].view(),
+                    prefix_count as u32,
+                    width as u32,
+                    0,
+                )?;
+            }
+            let rest_count = keep.saturating_sub(prefix_count);
+            if rest_count > 0 {
+                let relative_start = target_start.max(prefix_len).saturating_sub(prefix_len);
+                let ring_start = relative_start % GEMMA4_SLIDING_WINDOW;
+                let first = rest_count.min(GEMMA4_SLIDING_WINDOW - ring_start);
+                let first_bytes = first.saturating_mul(row_bytes);
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    decode.k[l].slice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
+                    full.k[l].view(),
+                    first as u32,
+                    width as u32,
+                    prefix_count as u32,
+                )?;
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    decode.v[l].slice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
+                    full.v[l].view(),
+                    first as u32,
+                    width as u32,
+                    prefix_count as u32,
+                )?;
+                if first < rest_count {
+                    let second = rest_count - first;
+                    let second_bytes = second.saturating_mul(row_bytes);
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        decode.k[l].slice(0, second_bytes.max(64))?,
+                        full.k[l].view(),
+                        second as u32,
+                        width as u32,
+                        (prefix_count + first) as u32,
+                    )?;
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        decode.v[l].slice(0, second_bytes.max(64))?,
+                        full.v[l].view(),
+                        second as u32,
+                        width as u32,
+                        (prefix_count + first) as u32,
+                    )?;
+                }
+            }
+        }
+        batch.commit_and_wait()?;
+        rt.state_kv.insert(full_key.clone(), full);
+        Ok(())
+    }
+
     /// Runs one causal question sequence after a reusable state prefix and returns its last
     /// hidden row. The state prefix KV tensors are retained by the model's GPU cache.
     ///
@@ -1235,7 +1379,62 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 "state and question token IDs must not be empty".to_owned(),
             ));
         }
+        if state_ids.len() > PREFILL_CHUNK_SIZE {
+            return self.forward_hidden_with_state_prefix_chunked(state_ids, question_ids);
+        }
         let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], false, true)?;
+        let width = self.config.text.hidden_size;
+        let last = hidden
+            .len()
+            .checked_sub(width)
+            .ok_or_else(|| StrandsDeciderError::InvalidRequest("empty hidden output".to_owned()))?;
+        Ok(hidden[last..].to_vec())
+    }
+
+    fn forward_hidden_with_state_prefix_chunked(
+        &self,
+        state_ids: &[u32],
+        question_ids: &[u32],
+    ) -> Result<Vec<bf16>> {
+        let prefix_len = PREFILL_CHUNK_SIZE.min(state_ids.len().saturating_sub(1));
+        let prefix = state_ids.get(..prefix_len).ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("state prefix chunk is out of bounds".to_owned())
+        })?;
+        {
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+            })?;
+            rt.decode_kv = None;
+            rt.state_kv.clear();
+        }
+        // The first chunk becomes the reusable state-prefix cache. Later state chunks are
+        // appended through DecodeKv, which keeps full-attention rows contiguous and sliding rows
+        // in the existing 512-row ring.
+        self.forward_single(prefix, &[], &[], true, true)?;
+        let mut processed_len = prefix_len;
+        while processed_len < state_ids.len() {
+            let chunk_end = state_ids.len().min(processed_len + PREFILL_CHUNK_SIZE);
+            let chunk = state_ids.get(processed_len..chunk_end).ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest("state chunk is out of bounds".to_owned())
+            })?;
+            let old_state = state_ids.get(..processed_len).ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest(
+                    "processed state prefix is out of bounds".to_owned(),
+                )
+            })?;
+            self.forward_with_cache(old_state, &[], &[chunk], true, true)?;
+            let old_key = StateCacheKey::compute(old_state, &[], true);
+            let new_state = state_ids.get(..chunk_end).ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest("new state prefix is out of bounds".to_owned())
+            })?;
+            let new_key = StateCacheKey::compute(new_state, &[], true);
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+            })?;
+            self.materialize_state_cache(&mut rt, &old_key, &new_key, processed_len, chunk_end)?;
+            processed_len = chunk_end;
+        }
+        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], true, true)?;
         let width = self.config.text.hidden_size;
         let last = hidden
             .len()
