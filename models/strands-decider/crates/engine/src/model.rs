@@ -1898,7 +1898,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             let slot = old_q_len.saturating_mul(width).saturating_mul(2);
             let k_slot = decode.k[l].slice(slot, width.saturating_mul(2))?;
             let v_slot = decode.v[l].slice(slot, width.saturating_mul(2))?;
-            let (k_state, v_state, k_q_all, v_q_all, state_len, q_lens, actual_state_start) =
+            let (k_state, v_state, k_q_all, v_q_all, state_len, q_lens, actual_state_start, q_base) =
                 if layer.attn_type == LayerAttentionType::SlidingAttention {
                     let actual_state_start = state_start.max(cached.sl_state_start);
                     let actual_state_len = s_state.saturating_sub(actual_state_start);
@@ -1917,6 +1917,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                         actual_state_len as u32,
                         sliding_lens_buf.view(),
                         actual_state_start,
+                        s_state.saturating_add(q_start),
                     )
                 } else {
                     (
@@ -1927,6 +1928,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                         s_state as u32,
                         full_lens_buf.view(),
                         0,
+                        s_state,
                     )
                 };
             let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
@@ -1963,7 +1965,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 state_len,
                 new_q_len as u32,
                 actual_state_start as u32,
-                s_state as u32,
+                q_base as u32,
                 true,
             )?;
         }
@@ -1979,6 +1981,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 state_len,
                 q_lens,
                 actual_state_start,
+                q_base,
             ) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => {
                     let (hd, kvh, _) = tc.layer_attn_dims(cached.sl_state_src);
@@ -2002,6 +2005,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                         actual_state_len as u32,
                         sliding_lens_buf.view(),
                         actual_state_start,
+                        s_state.saturating_add(q_start),
                     )
                 }
                 LayerAttentionType::FullAttention => (
@@ -2014,6 +2018,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     s_state as u32,
                     full_lens_buf.view(),
                     0,
+                    s_state,
                 ),
             };
             let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
@@ -2047,7 +2052,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 state_len,
                 new_q_len as u32,
                 actual_state_start as u32,
-                s_state as u32,
+                q_base as u32,
                 true,
             )?;
         }
@@ -3029,7 +3034,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 } else {
                     0
                 },
-                query_from_owner: 0,
+                query_from_owner: 1,
             },
         )?;
         batch.barrier()?;
