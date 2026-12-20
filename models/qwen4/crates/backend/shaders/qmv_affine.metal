@@ -223,7 +223,7 @@ DEFINE_QMV_KERNELS(3)
         constant QuantParams& p [[buffer(5)]],                                   \
         uint lane [[thread_index_in_simdgroup]],                                 \
         uint2 gid [[thread_position_in_grid]]) {                                 \
-        qmv_affine_impl<BITS, 2>(x, w_q, scales, biases, y, p, lane, gid.y);      \
+        qmv_affine_impl<BITS, 4>(x, w_q, scales, biases, y, p, lane, gid.y);      \
     }
 
 DEFINE_QMV_MID_KERNELS(8)
