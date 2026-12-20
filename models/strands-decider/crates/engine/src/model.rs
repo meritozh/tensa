@@ -2357,7 +2357,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             return Ok(None);
         };
         let profile_stages = std::env::var_os("TENSA_PROFILE_STAGES").is_some();
-        let mut batch = dev.begin_batch()?;
+        let mut batch = dev.begin_unretained_batch()?;
         self.encode_weight_embedding(
             &mut batch,
             ids_buf.view(),
@@ -2412,7 +2412,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         if profile_stages {
             batch.set_label("embed_ple")?;
             batch.commit_and_wait()?;
-            batch = dev.begin_batch()?;
+            batch = dev.begin_unretained_batch()?;
         }
 
         for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
@@ -2529,7 +2529,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         if profile_stages {
             batch.set_label("non_shared_layers")?;
             batch.commit_and_wait()?;
-            batch = dev.begin_batch()?;
+            batch = dev.begin_unretained_batch()?;
         }
 
         if q_window_len > 0 {
@@ -2583,7 +2583,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         if profile_stages {
             batch.set_label("sliding_ring_scatter")?;
             batch.commit_and_wait()?;
-            batch = dev.begin_batch()?;
+            batch = dev.begin_unretained_batch()?;
         }
 
         for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
@@ -2680,7 +2680,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         if profile_stages {
             batch.set_label("shared_layers")?;
             batch.commit_and_wait()?;
-            batch = dev.begin_batch()?;
+            batch = dev.begin_unretained_batch()?;
         }
 
         if fused_greedy {
