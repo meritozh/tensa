@@ -163,19 +163,8 @@ inline void qmv_affine_impl(
                 float wv[8];
                 load_8_weights<BITS>(w_rows[r], k_idx, wv);
                 float dot = dot8_ilp(wv, xv);
-                // One affine pair serves every lane covering the same quantization group.
-                // Load it once from the group leader and broadcast within the SIMD group.
-                uint lanes_per_group = p.G >> 3;
-                uint group_lane = lane & (lanes_per_group - 1u);
-                uint group_leader = lane - group_lane;
-                float sc = 0.0f;
-                float bi = 0.0f;
-                if (group_lane == 0u) {
-                    sc = float(s_rows[r][g_idx]);
-                    bi = float(b_rows[r][g_idx]);
-                }
-                sc = simd_shuffle(sc, group_leader);
-                bi = simd_shuffle(bi, group_leader);
+                float sc = float(s_rows[r][g_idx]);
+                float bi = float(b_rows[r][g_idx]);
                 acc[r] = fma(dot, sc, fma(x_sum, bi, acc[r]));
             }
         }
