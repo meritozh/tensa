@@ -314,6 +314,11 @@ impl PendingWork for CommittedBatch {
     fn wait(self) -> Result<()> {
         autoreleasepool(|_| {
             self.cmd_buf.waitUntilCompleted();
+            if std::env::var_os("TENSA_GPU_TIMING").is_some()
+                && let Some(seconds) = self.gpu_elapsed_secs()
+            {
+                tracing::info!(gpu_ms = seconds * 1_000.0, "metal command buffer completed");
+            }
             if self.cmd_buf.status() == MTLCommandBufferStatus::Error {
                 let reason = self.cmd_buf.error().map_or_else(
                     || "unknown GPU error".to_owned(),
