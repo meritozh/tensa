@@ -329,6 +329,76 @@ DEFINE_QMV_GEGLU_KERNEL(5)
 DEFINE_QMV_GEGLU_KERNEL(4)
 DEFINE_QMV_GEGLU_KERNEL(3)
 
+// Fused PLE input-gate QMV + GeGLU multiplication. `ple_in` is the already materialized
+// `[I]` per-layer input vector and `y` aliases the gate scratch buffer.
+template <int BITS>
+inline void qmv_ple_geglu_impl(
+    const device bfloat* x,
+    const device uchar* w_q,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    const device bfloat* ple_in,
+    device bfloat* y,
+    constant QuantParams& p,
+    uint lane,
+    uint sg_id
+) {
+    uint row = sg_id;
+    if (row >= p.N) {
+        return;
+    }
+    uint g_shift = ctz(p.G);
+    uint n_groups = p.K >> g_shift;
+    size_t row_stride_bytes = (size_t(p.K) * size_t(BITS)) >> 3;
+    const device uchar* w_row = w_q + size_t(row) * row_stride_bytes;
+    const device bfloat* s_row = scales + size_t(row) * size_t(n_groups);
+    const device bfloat* b_row = biases + size_t(row) * size_t(n_groups);
+    float acc = 0.0f;
+    for (uint k_base = 0; k_base < p.K; k_base += 256) {
+        uint k_idx = k_base + lane * 8;
+        if (k_idx < p.K) {
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x + k_idx);
+            bfloat4 x0 = xp[0], x1 = xp[1];
+            float xv[8] = {
+                float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+            };
+            float x_sum = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                        + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+            float wv[8];
+            load_8_weights<BITS>(w_row, k_idx, wv);
+            uint g_idx = k_idx >> g_shift;
+            acc = fma(dot8_ilp(wv, xv), float(s_row[g_idx]),
+                      fma(x_sum, float(b_row[g_idx]), acc));
+        }
+    }
+    bfloat gate_bf = bfloat(simd_sum(acc));
+    if (lane == 0) {
+        y[row] = bfloat(qmv_geglu_activation(float(gate_bf)) * float(ple_in[row]));
+    }
+}
+
+#define DEFINE_QMV_PLE_GEGLU_KERNEL(BITS)                                         \
+    kernel void qmv_ple_geglu_##BITS##b(                                          \
+        const device bfloat* x [[buffer(0)]],                                     \
+        const device uchar* w_q [[buffer(1)]],                                    \
+        const device bfloat* scales [[buffer(2)]],                                \
+        const device bfloat* biases [[buffer(3)]],                                \
+        const device bfloat* ple_in [[buffer(4)]],                                \
+        device bfloat* y [[buffer(5)]],                                           \
+        constant QuantParams& p [[buffer(6)]],                                    \
+        uint lane [[thread_index_in_simdgroup]],                                  \
+        uint2 gid [[thread_position_in_grid]]                                     \
+    ) {                                                                           \
+        qmv_ple_geglu_impl<BITS>(x, w_q, scales, biases, ple_in, y, p, lane, gid.y); \
+    }
+
+DEFINE_QMV_PLE_GEGLU_KERNEL(8)
+DEFINE_QMV_PLE_GEGLU_KERNEL(6)
+DEFINE_QMV_PLE_GEGLU_KERNEL(5)
+DEFINE_QMV_PLE_GEGLU_KERNEL(4)
+DEFINE_QMV_PLE_GEGLU_KERNEL(3)
+
 #define DEFINE_QMV_MID_KERNELS(BITS)                                             \
     kernel void qmv_mid_##BITS##b(                                               \
         const device bfloat* x [[buffer(0)]],                                    \

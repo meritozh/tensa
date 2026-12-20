@@ -1073,6 +1073,26 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .map_err(Into::into)
     }
 
+    fn encode_ple_gate_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        weight: &WeightMatrix<B>,
+        ple_in: B::View<'_>,
+        out: B::View<'_>,
+        rows: u32,
+    ) -> Result<bool> {
+        if rows != 1 {
+            return Ok(false);
+        }
+        let WeightMatrix::AffineQuant(weight) = weight else {
+            return Ok(false);
+        };
+        self.kernels
+            .linear_quantized_ple_geglu(batch, x, weight.as_view(), ple_in, out)
+            .map_err(Into::into)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_weight_embedding(
         &self,
@@ -4388,23 +4408,33 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 1.0,
             )?;
 
-            self.encode_weight_linear(
+            let fused_ple_geglu = self.encode_ple_gate_geglu(
                 batch,
                 B::reborrow(hidden),
                 &lple.input_gate,
-                B::reborrow(ple_gate),
-                seq_len,
-                ple_dim,
-                d,
-            )?;
-            batch.barrier()?;
-            self.kernels.geglu_mul(
-                batch,
-                B::reborrow(ple_gate),
                 ple_in,
                 B::reborrow(ple_gate),
-                seq_len * ple_dim,
+                seq_len,
             )?;
+            if !fused_ple_geglu {
+                self.encode_weight_linear(
+                    batch,
+                    B::reborrow(hidden),
+                    &lple.input_gate,
+                    B::reborrow(ple_gate),
+                    seq_len,
+                    ple_dim,
+                    d,
+                )?;
+                batch.barrier()?;
+                self.kernels.geglu_mul(
+                    batch,
+                    B::reborrow(ple_gate),
+                    ple_in,
+                    B::reborrow(ple_gate),
+                    seq_len * ple_dim,
+                )?;
+            }
             batch.barrier()?;
             self.encode_weight_linear(
                 batch,

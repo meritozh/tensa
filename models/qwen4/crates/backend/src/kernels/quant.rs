@@ -68,6 +68,8 @@ pub(crate) struct QuantKernels<B: Backend> {
     qmv_narrow: [B::Kernel; 5],
     /// Optional Metal decode kernels that fuse the two gate/up rows with GeGLU.
     qmv_geglu: Option<[B::Kernel; 5]>,
+    /// Optional Metal decode kernels that fuse PLE input-gate QMV with GeGLU multiplication.
+    qmv_ple_geglu: Option<[B::Kernel; 5]>,
     qmv_mid: Option<[B::Kernel; 5]>,
     split_k_long: Option<[B::Kernel; 5]>,
     qmm_m2: [B::Kernel; 5],
@@ -135,6 +137,16 @@ impl<B: Backend> QuantKernels<B> {
                     lib.kernel("qmv_geglu_5b")?,
                     lib.kernel("qmv_geglu_4b")?,
                     lib.kernel("qmv_geglu_3b")?,
+                ]),
+                Err(_) => None,
+            },
+            qmv_ple_geglu: match lib.kernel("qmv_ple_geglu_8b") {
+                Ok(first) => Some([
+                    first,
+                    lib.kernel("qmv_ple_geglu_6b")?,
+                    lib.kernel("qmv_ple_geglu_5b")?,
+                    lib.kernel("qmv_ple_geglu_4b")?,
+                    lib.kernel("qmv_ple_geglu_3b")?,
                 ]),
                 Err(_) => None,
             },
@@ -613,6 +625,61 @@ impl<B: Backend> QuantKernels<B> {
                     kernel: NAME,
                     reason: "dispatch size overflow".to_owned(),
                 })?;
+        batch.dispatch_threads((32, grid_y, 1), (32, 8, 1))?;
+        Ok(true)
+    }
+
+    /// Encodes a single-token PLE input-gate projection and GeGLU multiplication directly into
+    /// `y`, using the already materialized PLE input vector.
+    pub(crate) fn qmv_ple_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        ple_in: B::View<'_>,
+        y: B::View<'_>,
+    ) -> Result<bool> {
+        const NAME: &str = "qmv_ple_geglu";
+        let Some(kernels) = &self.qmv_ple_geglu else {
+            return Ok(false);
+        };
+        if w.out_dim == 0
+            || w.in_dim == 0
+            || w.group_size == 0
+            || !matches!(w.group_size, 64 | 128)
+            || !w.in_dim.is_multiple_of(w.group_size)
+            || !matches!(w.bits, 3 | 4 | 5 | 6 | 8)
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "invalid dims/spec: N={}, K={}, bits={}, G={}",
+                    w.out_dim, w.in_dim, w.bits, w.group_size
+                ),
+            });
+        }
+        let params = QuantParams {
+            m: 1,
+            n: w.out_dim,
+            k: w.in_dim,
+            g: w.group_size,
+        };
+        let slot = Self::bits_slot(w.bits)?;
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w.w_q)?;
+        batch.set_buffer(2, w.scales)?;
+        batch.set_buffer(3, w.biases)?;
+        batch.set_buffer(4, ple_in)?;
+        batch.set_buffer(5, y)?;
+        batch.set_bytes(6, &params)?;
+        let grid_y = (w.out_dim as usize)
+            .div_ceil(8)
+            .checked_mul(8)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: NAME,
+                reason: "dispatch size overflow".to_owned(),
+            })?;
         batch.dispatch_threads((32, grid_y, 1), (32, 8, 1))?;
         Ok(true)
     }
