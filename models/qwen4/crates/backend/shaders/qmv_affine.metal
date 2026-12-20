@@ -433,7 +433,7 @@ inline void qmv_splitk_long_impl(
     uint tile_id,
     threadgroup float* partial
 ) {
-    constexpr uint SPLITS = 8u;
+    constexpr uint SPLITS = 16u;
     constexpr uint NR = 4u;
     uint row0 = tile_id * NR;
     if (row0 >= p.N || sg_id >= SPLITS) {
@@ -514,7 +514,7 @@ inline void qmv_splitk_long_impl(
         uint lane [[thread_index_in_simdgroup]],                                 \
         uint sg_id [[simdgroup_index_in_threadgroup]],                           \
         uint3 tgid [[threadgroup_position_in_grid]]) {                           \
-        threadgroup float partial[32];                                           \
+        threadgroup float partial[64];                                           \
         qmv_splitk_long_impl<BITS>(x, w_q, scales, biases, y, p, lane, sg_id,    \
                                    tgid.x, partial);                              \
     }
