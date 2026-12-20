@@ -1400,7 +1400,7 @@ kernel void shared_prefix_sdpa_split_bf16(
     uint lane [[thread_index_in_simdgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    constexpr uint SPLITS = 8u;
+    constexpr uint SPLITS = 4u;
     uint q_idx = tgid.x;
     uint h = tgid.y;
     uint split = tgid.z;
@@ -1525,7 +1525,7 @@ kernel void shared_prefix_sdpa_split_reduce_bf16(
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    constexpr uint SPLITS = 8u;
+    constexpr uint SPLITS = 4u;
     constexpr uint STRIDE = 2u + 512u;
     uint h = tgid.x;
     if (h >= p.n_heads) {

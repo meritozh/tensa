@@ -1188,7 +1188,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_buffer(7, q_lens)?;
         batch.set_buffer(8, partial)?;
         batch.set_bytes(9, &params)?;
-        batch.dispatch_threadgroups((1, 8, 8), (32, 1, 1))?;
+        batch.dispatch_threadgroups((1, 8, 4), (32, 1, 1))?;
 
         batch.set_kernel(reduce_kernel)?;
         batch.set_buffer(0, partial)?;
