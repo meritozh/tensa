@@ -458,7 +458,12 @@ impl<Buf> DecodeKv<Buf> {
         let mut v = Vec::with_capacity(first_shared);
         for l in 0..first_shared {
             let (hd, kvh, _) = tc.layer_attn_dims(l);
-            let bytes = capacity
+            let rows = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                GEMMA4_SLIDING_WINDOW
+            } else {
+                capacity
+            };
+            let bytes = rows
                 .saturating_mul(kvh)
                 .saturating_mul(hd)
                 .saturating_mul(2);
@@ -1711,22 +1716,78 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 cache_key.causal,
             )?;
             if let Some(decode) = decode.as_ref() {
-                self.kernels.scatter_rows(
-                    &mut batch,
-                    kq_dst,
-                    decode.k[l].view(),
-                    total_q as u32,
-                    (layer.kv_heads * layer.head_dim) as u32,
-                    0,
-                )?;
-                self.kernels.scatter_rows(
-                    &mut batch,
-                    vq_dst,
-                    decode.v[l].view(),
-                    total_q as u32,
-                    (layer.kv_heads * layer.head_dim) as u32,
-                    0,
-                )?;
+                let width = layer.kv_heads * layer.head_dim;
+                if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    let keep = total_q.min(GEMMA4_SLIDING_WINDOW);
+                    let source_start = total_q - keep;
+                    let destination_start = source_start % GEMMA4_SLIDING_WINDOW;
+                    let first = keep.min(GEMMA4_SLIDING_WINDOW - destination_start);
+                    let row_bytes = width.saturating_mul(2);
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        kq_dst.subslice(
+                            source_start.saturating_mul(row_bytes),
+                            first.saturating_mul(row_bytes).max(64),
+                        )?,
+                        decode.k[l].view(),
+                        first as u32,
+                        width as u32,
+                        destination_start as u32,
+                    )?;
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        vq_dst.subslice(
+                            source_start.saturating_mul(row_bytes),
+                            first.saturating_mul(row_bytes).max(64),
+                        )?,
+                        decode.v[l].view(),
+                        first as u32,
+                        width as u32,
+                        destination_start as u32,
+                    )?;
+                    if first < keep {
+                        let second = keep - first;
+                        self.kernels.scatter_rows(
+                            &mut batch,
+                            kq_dst.subslice(
+                                (source_start + first).saturating_mul(row_bytes),
+                                second.saturating_mul(row_bytes).max(64),
+                            )?,
+                            decode.k[l].view(),
+                            second as u32,
+                            width as u32,
+                            0,
+                        )?;
+                        self.kernels.scatter_rows(
+                            &mut batch,
+                            vq_dst.subslice(
+                                (source_start + first).saturating_mul(row_bytes),
+                                second.saturating_mul(row_bytes).max(64),
+                            )?,
+                            decode.v[l].view(),
+                            second as u32,
+                            width as u32,
+                            0,
+                        )?;
+                    }
+                } else {
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        kq_dst,
+                        decode.k[l].view(),
+                        total_q as u32,
+                        width as u32,
+                        0,
+                    )?;
+                    self.kernels.scatter_rows(
+                        &mut batch,
+                        vq_dst,
+                        decode.v[l].view(),
+                        total_q as u32,
+                        width as u32,
+                        0,
+                    )?;
+                }
             }
         }
 
@@ -1982,42 +2043,59 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
             };
             let width = layer.kv_heads * layer.head_dim;
-            let slot = old_q_len.saturating_mul(width).saturating_mul(2);
+            let slot_row = if layer.attn_type == LayerAttentionType::SlidingAttention {
+                old_q_len % GEMMA4_SLIDING_WINDOW
+            } else {
+                old_q_len
+            };
+            let slot = slot_row.saturating_mul(width).saturating_mul(2);
             let k_slot = decode.k[l].slice(slot, width.saturating_mul(2))?;
             let v_slot = decode.v[l].slice(slot, width.saturating_mul(2))?;
-            let (k_state, v_state, k_q_all, v_q_all, state_len, q_lens, actual_state_start, q_base) =
-                if layer.attn_type == LayerAttentionType::SlidingAttention {
-                    let actual_state_start = state_start.max(cached.sl_state_start);
-                    let actual_state_len = s_state.saturating_sub(actual_state_start);
-                    let state_offset = actual_state_start
-                        .saturating_sub(cached.sl_state_start)
-                        .saturating_mul(width)
-                        .saturating_mul(2);
-                    let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
-                    let q_offset = q_start.saturating_mul(width).saturating_mul(2);
-                    let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
-                    (
-                        cached.k[l].slice(state_offset, state_bytes.max(64))?,
-                        cached.v[l].slice(state_offset, state_bytes.max(64))?,
-                        decode.k[l].slice(q_offset, q_bytes)?,
-                        decode.v[l].slice(q_offset, q_bytes)?,
-                        actual_state_len as u32,
-                        sliding_lens_buf.view(),
-                        actual_state_start,
-                        s_state.saturating_add(q_start),
-                    )
-                } else {
-                    (
-                        cached.k[l].view(),
-                        cached.v[l].view(),
-                        decode.k[l].view(),
-                        decode.v[l].view(),
-                        s_state as u32,
-                        full_lens_buf.view(),
-                        0,
-                        s_state,
-                    )
-                };
+            let (
+                k_state,
+                v_state,
+                k_q_all,
+                v_q_all,
+                state_len,
+                q_lens,
+                actual_state_start,
+                q_base,
+                ring_src_k,
+                ring_src_v,
+            ) = if layer.attn_type == LayerAttentionType::SlidingAttention {
+                let actual_state_start = state_start.max(cached.sl_state_start);
+                let actual_state_len = s_state.saturating_sub(actual_state_start);
+                let state_offset = actual_state_start
+                    .saturating_sub(cached.sl_state_start)
+                    .saturating_mul(width)
+                    .saturating_mul(2);
+                let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
+                (
+                    cached.k[l].slice(state_offset, state_bytes.max(64))?,
+                    cached.v[l].slice(state_offset, state_bytes.max(64))?,
+                    ts.shared_sl_k.view(),
+                    ts.shared_sl_v.view(),
+                    actual_state_len as u32,
+                    sliding_lens_buf.view(),
+                    actual_state_start,
+                    s_state.saturating_add(q_start),
+                    Some(decode.k[l].view()),
+                    Some(decode.v[l].view()),
+                )
+            } else {
+                (
+                    cached.k[l].view(),
+                    cached.v[l].view(),
+                    decode.k[l].view(),
+                    decode.v[l].view(),
+                    s_state as u32,
+                    full_lens_buf.view(),
+                    0,
+                    s_state,
+                    None,
+                    None,
+                )
+            };
             let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
                 (Some(layer_ple), Some(ple_gate)) => Some((
                     layer_ple.slice(l * ple_dim * 2, ple_dim * 2)?,
@@ -2054,7 +2132,60 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 actual_state_start as u32,
                 q_base as u32,
                 true,
+                ring_src_k,
+                ring_src_v,
+                q_start % GEMMA4_SLIDING_WINDOW,
+                q_window_len,
+                width,
             )?;
+        }
+
+        if q_window_len > 0 {
+            let (hd, kvh, _) = tc.layer_attn_dims(cached.sl_state_src);
+            let width = kvh.saturating_mul(hd);
+            let ring_start = q_start % GEMMA4_SLIDING_WINDOW;
+            let row_bytes = width.saturating_mul(2);
+            let first_len = q_window_len.min(GEMMA4_SLIDING_WINDOW.saturating_sub(ring_start));
+            let first_bytes = first_len.saturating_mul(row_bytes);
+            self.kernels.scatter_rows(
+                &mut batch,
+                decode.k[cached.sl_state_src]
+                    .slice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
+                ts.shared_sl_k.view(),
+                first_len as u32,
+                width as u32,
+                0,
+            )?;
+            self.kernels.scatter_rows(
+                &mut batch,
+                decode.v[cached.sl_state_src]
+                    .slice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
+                ts.shared_sl_v.view(),
+                first_len as u32,
+                width as u32,
+                0,
+            )?;
+            if first_len < q_window_len {
+                let second_len = q_window_len - first_len;
+                let second_bytes = second_len.saturating_mul(row_bytes);
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    decode.k[cached.sl_state_src].slice(0, second_bytes.max(64))?,
+                    ts.shared_sl_k.view(),
+                    second_len as u32,
+                    width as u32,
+                    first_len as u32,
+                )?;
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    decode.v[cached.sl_state_src].slice(0, second_bytes.max(64))?,
+                    ts.shared_sl_v.view(),
+                    second_len as u32,
+                    width as u32,
+                    first_len as u32,
+                )?;
+            }
+            batch.barrier()?;
         }
 
         for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
@@ -2080,15 +2211,13 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                         .saturating_mul(width)
                         .saturating_mul(2);
                     let state_bytes = actual_state_len.saturating_mul(width).saturating_mul(2);
-                    let q_offset = q_start.saturating_mul(width).saturating_mul(2);
-                    let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
                     (
                         rope.sl_cos.view(),
                         rope.sl_sin.view(),
                         cached.k[cached.sl_state_src].slice(state_offset, state_bytes.max(64))?,
                         cached.v[cached.sl_state_src].slice(state_offset, state_bytes.max(64))?,
-                        decode.k[cached.sl_state_src].slice(q_offset, q_bytes)?,
-                        decode.v[cached.sl_state_src].slice(q_offset, q_bytes)?,
+                        ts.shared_sl_k.view(),
+                        ts.shared_sl_v.view(),
                         actual_state_len as u32,
                         sliding_lens_buf.view(),
                         actual_state_start,
@@ -3082,6 +3211,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         state_start: u32,
         q_base: u32,
         causal: bool,
+        ring_src_k: Option<B::View<'_>>,
+        ring_src_v: Option<B::View<'_>>,
+        ring_start: usize,
+        ring_len: usize,
+        ring_width: usize,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -3136,13 +3270,60 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             },
         )?;
         batch.barrier()?;
+        let (attention_k, attention_v) =
+            if let (Some(src_k), Some(src_v)) = (ring_src_k, ring_src_v) {
+                let row_bytes = ring_width.saturating_mul(2);
+                let first_len = ring_len.min(GEMMA4_SLIDING_WINDOW.saturating_sub(ring_start));
+                let first_bytes = first_len.saturating_mul(row_bytes);
+                self.kernels.scatter_rows(
+                    batch,
+                    src_k.subslice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
+                    B::reborrow(k_q_all),
+                    first_len as u32,
+                    ring_width as u32,
+                    0,
+                )?;
+                self.kernels.scatter_rows(
+                    batch,
+                    src_v.subslice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
+                    B::reborrow(v_q_all),
+                    first_len as u32,
+                    ring_width as u32,
+                    0,
+                )?;
+                if first_len < ring_len {
+                    let second_len = ring_len - first_len;
+                    let second_bytes = second_len.saturating_mul(row_bytes);
+                    self.kernels.scatter_rows(
+                        batch,
+                        src_k.subslice(0, second_bytes.max(64))?,
+                        B::reborrow(k_q_all),
+                        second_len as u32,
+                        ring_width as u32,
+                        first_len as u32,
+                    )?;
+                    self.kernels.scatter_rows(
+                        batch,
+                        src_v.subslice(0, second_bytes.max(64))?,
+                        B::reborrow(v_q_all),
+                        second_len as u32,
+                        ring_width as u32,
+                        first_len as u32,
+                    )?;
+                }
+                batch.barrier()?;
+                (k_q_all, v_q_all)
+            } else {
+                (k_q_all, v_q_all)
+            };
+
         self.kernels.shared_prefix_sdpa(
             batch,
             q_buf,
             k_state,
             v_state,
-            k_q_all,
-            v_q_all,
+            attention_k,
+            attention_v,
             q_owner,
             q_starts,
             q_lens,
