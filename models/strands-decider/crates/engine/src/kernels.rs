@@ -1091,7 +1091,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             }
         }
         if params.n_heads == 8
-            && params.kv_heads == 2
+            && matches!(params.kv_heads, 1 | 2)
             && matches!(params.head_dim, 256 | 512)
             && let Some(kernel) = &self.shared_prefix_sdpa_gqa4_bf16
         {
@@ -1106,7 +1106,15 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             batch.set_buffer(7, q_lens)?;
             batch.set_buffer(8, out)?;
             batch.set_bytes(9, &params)?;
-            return batch.dispatch_threadgroups((1, params.total_q_tokens as usize, 2), (32, 4, 1));
+            let (kv_grid, simdgroups) = if params.kv_heads == 1 {
+                (1_usize, 8_usize)
+            } else {
+                (2_usize, 4_usize)
+            };
+            return batch.dispatch_threadgroups(
+                (1, params.total_q_tokens as usize, kv_grid),
+                (32, simdgroups, 1),
+            );
         }
         batch.set_kernel(&self.shared_prefix_sdpa_bf16)?;
         batch.set_buffer(0, q)?;

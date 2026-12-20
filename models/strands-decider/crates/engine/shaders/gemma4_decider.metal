@@ -1230,8 +1230,8 @@ kernel void shared_prefix_sdpa_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 10b. GQA4 decode SDPA. One threadgroup owns all eight query heads for two KV heads,
-// staging each K/V tile once in threadgroup memory and reusing it across four query heads.
+// 10b. GQA4/MQA8 decode SDPA. One threadgroup owns all eight query heads for two or one KV
+// heads, staging each K/V tile once in threadgroup memory and reusing it across the query heads.
 // ---------------------------------------------------------------------------
 
 kernel void shared_prefix_sdpa_gqa4_bf16(
@@ -1249,10 +1249,10 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    constexpr uint SG_COUNT = 4u;
     constexpr uint TILE_KEYS = 16u;
     constexpr uint MAX_TILE_ELEMS = 8192u;
-    if (sg_id >= SG_COUNT || p.n_heads != 8u || p.kv_heads != 2u
+    uint sg_count = p.kv_heads == 1u ? 8u : 4u;
+    if (sg_id >= sg_count || p.n_heads != 8u || (p.kv_heads != 1u && p.kv_heads != 2u)
         || (p.head_dim != 256u && p.head_dim != 512u)) {
         return;
     }
@@ -1260,8 +1260,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     if (q_idx >= p.total_q_tokens) {
         return;
     }
-    uint kvh = tgid.z;
-    uint h = kvh * 4u + sg_id;
+    uint kvh = p.kv_heads == 1u ? 0u : tgid.z;
+    uint h = p.kv_heads == 1u ? sg_id : kvh * 4u + sg_id;
     uint d4 = p.head_dim >> 2;
     uint v4_per_lane = d4 >> 5;
     const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
