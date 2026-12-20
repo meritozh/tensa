@@ -89,12 +89,11 @@ inline void load_8_weights<3>(const device uchar* row_bytes, uint k_idx, thread 
 template <>
 inline void load_8_weights<5>(const device uchar* row_bytes, uint k_idx, thread float (&w)[8]) {
     const device uchar* p = row_bytes + (k_idx >> 3) * 5u;
-    uchar4 packed = *reinterpret_cast<const device uchar4*>(p);
-    ulong bits = ulong(packed.x)
-        | (ulong(packed.y) << 8u)
-        | (ulong(packed.z) << 16u)
-        | (ulong(packed.w) << 24u)
-        | (ulong(p[4]) << 32u);
+    ulong bits = 0ul;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 5; ++i) {
+        bits |= ulong(p[i]) << (8u * i);
+    }
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 8; ++i) {
         w[i] = float((bits >> (5u * i)) & 0x1Ful);
