@@ -1416,7 +1416,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 .as_ref()
                 .is_some_and(|decode| decode.key == *cache_key && decode.q_len == total_q);
         if seed_decode {
-            let capacity = total_q.saturating_add(256).next_power_of_two().max(512);
+            let capacity = total_q.saturating_add(256).next_power_of_two().max(1024);
             rt.decode_kv = Some(DecodeKv::allocate(dev, tc, cache_key.clone(), capacity)?);
         }
 
