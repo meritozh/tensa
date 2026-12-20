@@ -1116,8 +1116,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     uint3 tgid [[threadgroup_position_in_grid]])
 {
     constexpr uint SG_COUNT = 4u;
-    constexpr uint TILE_KEYS = 16u;
-    constexpr uint MAX_TILE_ELEMS = 8192u;
+    constexpr uint TILE_KEYS = 32u;
+    constexpr uint MAX_TILE_ELEMS = 16384u;
     if (sg_id >= SG_COUNT || p.n_heads != 8u || p.kv_heads != 2u
         || (p.head_dim != 256u && p.head_dim != 512u)) {
         return;
@@ -1185,8 +1185,7 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
         return;
     }
 
-    threadgroup bfloat k_tile[MAX_TILE_ELEMS];
-    threadgroup bfloat v_tile[MAX_TILE_ELEMS];
+    threadgroup bfloat kv_tile[MAX_TILE_ELEMS];
     float m_max = -1e30f;
     float l_sum = 0.0f;
     bool has_any = false;
@@ -1204,16 +1203,16 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
                 : q_key_begin + logical - state_count;
             size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh))
                 * size_t(p.head_dim) + size_t(dim);
-            k_tile[idx] = from_state ? k_state[kv_off] : k_q[kv_off];
-            v_tile[idx] = from_state ? v_state[kv_off] : v_q[kv_off];
+            kv_tile[idx] = from_state ? k_state[kv_off] : k_q[kv_off];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float scores[TILE_KEYS];
+        float weights[TILE_KEYS];
+        float tile_max = -1e30f;
         for (uint key_rel = 0u; key_rel < tile_count; ++key_rel) {
             const threadgroup bfloat4* k_ptr = reinterpret_cast<const threadgroup bfloat4*>(
-                k_tile + size_t(key_rel) * size_t(p.head_dim)
-            );
-            const threadgroup bfloat4* v_ptr = reinterpret_cast<const threadgroup bfloat4*>(
-                v_tile + size_t(key_rel) * size_t(p.head_dim)
+                kv_tile + size_t(key_rel) * size_t(p.head_dim)
             );
             float dot_val = 0.0f;
             for (uint j = 0u; j < v4_per_lane; ++j) {
@@ -1223,19 +1222,50 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
                 dot_val = fma(q_reg[j].z, kv.z, dot_val);
                 dot_val = fma(q_reg[j].w, kv.w, dot_val);
             }
-            float score = simd_sum(dot_val) * p.scale;
-            float m_new = has_any ? max(m_max, score) : score;
-            float alpha = has_any ? fast::exp(m_max - m_new) : 0.0f;
-            float weight = fast::exp(score - m_new);
-            l_sum = fma(l_sum, alpha, weight);
-            m_max = m_new;
-            has_any = true;
-            for (uint j = 0u; j < v4_per_lane; ++j) {
-                float4 vv = float4(v_ptr[lane + j * 32u]);
-                acc[j] = fma(acc[j], alpha, weight * vv);
-            }
+            scores[key_rel] = simd_sum(dot_val) * p.scale;
+            tile_max = max(tile_max, scores[key_rel]);
+        }
+        float tile_sum = 0.0f;
+        for (uint key_rel = 0u; key_rel < tile_count; ++key_rel) {
+            weights[key_rel] = fast::exp(scores[key_rel] - tile_max);
+            tile_sum += weights[key_rel];
+        }
+        float m_new = has_any ? max(m_max, tile_max) : tile_max;
+        float alpha = has_any ? fast::exp(m_max - m_new) : 0.0f;
+        float tile_scale = fast::exp(tile_max - m_new);
+        l_sum = fma(l_sum, alpha, tile_sum * tile_scale);
+        m_max = m_new;
+        has_any = true;
+
+        for (uint idx = loader_tid; idx < elems; idx += 128u) {
+            uint key_rel = idx / p.head_dim;
+            uint dim = idx - key_rel * p.head_dim;
+            uint logical = tile_base + key_rel;
+            bool from_state = logical < state_count;
+            uint ki = from_state
+                ? state_begin + logical
+                : q_key_begin + logical - state_count;
+            size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh))
+                * size_t(p.head_dim) + size_t(dim);
+            kv_tile[idx] = from_state ? v_state[kv_off] : v_q[kv_off];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            acc[j] *= alpha;
+        }
+        for (uint key_rel = 0u; key_rel < tile_count; ++key_rel) {
+            const threadgroup bfloat4* v_ptr = reinterpret_cast<const threadgroup bfloat4*>(
+                kv_tile + size_t(key_rel) * size_t(p.head_dim)
+            );
+            float weighted = weights[key_rel] * tile_scale;
+            for (uint j = 0u; j < v4_per_lane; ++j) {
+                float4 vv = float4(v_ptr[lane + j * 32u]);
+                acc[j] = fma(weighted, vv, acc[j]);
+            }
+        }
+        if (tile_base + tile_count < total_keys) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     float inv_l = l_sum > 0.0f ? 1.0f / l_sum : 0.0f;
