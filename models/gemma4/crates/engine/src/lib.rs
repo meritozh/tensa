@@ -116,7 +116,7 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
     /// Returns an error when config, tokenizer, safetensors, shaders, or GPU allocations fail.
     pub fn load(backend: Arc<B>, model_dir: &Path) -> Result<Self> {
         Ok(Self {
-            inner: Arc::new(StrandsDeciderModel::load(backend, model_dir)?),
+            inner: Arc::new(StrandsDeciderModel::load_text_only(backend, model_dir)?),
         })
     }
 
@@ -279,6 +279,22 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                 break;
             }
             generated_ids.push(next);
+            if stop_sequences.is_empty() {
+                // Gemma's tokenizer is append-only when no stop sequence is active. Decode only
+                // the new token so streaming stays O(1) per token instead of rebuilding the whole
+                // completion on every iteration.
+                let piece = self
+                    .tokenizer()
+                    .decode(std::slice::from_ref(&next), false)
+                    .map_err(|e| Error::Tokenizer(e.to_string()))?;
+                if !piece.is_empty() {
+                    on_token(&piece)?;
+                    emitted.push_str(&piece);
+                    first_token_at.get_or_insert_with(Instant::now);
+                }
+                question_ids.push(next);
+                continue;
+            }
             question_ids.push(next);
             let decoded = self
                 .tokenizer()

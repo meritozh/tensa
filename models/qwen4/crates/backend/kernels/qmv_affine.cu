@@ -1,7 +1,7 @@
 #include "common.cuh"
 
 // CUDA port of crates/metal-runtime/shaders/qmv_affine.metal: affine (MLX layout) quantized
-// matrix-vector / small-M matrix-matrix products y = x @ dequant(W)^T, BITS in {3, 4, 6, 8},
+// matrix-vector / small-M matrix-matrix products y = x @ dequant(W)^T, BITS in {3, 4, 5, 6, 8},
 // group size G in {64, 128}.
 //
 //   - qmv_affine_{8,6,4,3}b / qmv_narrow_{8,6,4,3}b: M == 1, NR = 4 / NR = 1 rows per warp.
@@ -72,6 +72,19 @@ template <> __device__ __forceinline__ void load_8_weights<6>(const uchar* row_b
     w[5] = static_cast<float>(((w1 >> 14) | (w2 << 2)) & 0x3Fu);
     w[6] = static_cast<float>((w2 >> 4) & 0x3Fu);
     w[7] = static_cast<float>((w2 >> 10) & 0x3Fu);
+}
+
+template <> __device__ __forceinline__ void load_8_weights<5>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
+    const uchar* p = row_bytes + (k_idx >> 3) * 5u;
+    unsigned long long bits = static_cast<unsigned long long>(p[0])
+                            | (static_cast<unsigned long long>(p[1]) << 8u)
+                            | (static_cast<unsigned long long>(p[2]) << 16u)
+                            | (static_cast<unsigned long long>(p[3]) << 24u)
+                            | (static_cast<unsigned long long>(p[4]) << 32u);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        w[i] = static_cast<float>((bits >> (5u * i)) & 0x1Fu);
+    }
 }
 
 template <> __device__ __forceinline__ void load_8_weights<3>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
@@ -1559,6 +1572,7 @@ __device__ __forceinline__ void qmm_tiled_impl(const bfloat* __restrict__ x, con
 
 QMV_AFFINE_DEFINE_KERNELS(8)
 QMV_AFFINE_DEFINE_KERNELS(6)
+QMV_AFFINE_DEFINE_KERNELS(5)
 QMV_AFFINE_DEFINE_KERNELS(4)
 QMV_AFFINE_DEFINE_KERNELS(3)
 

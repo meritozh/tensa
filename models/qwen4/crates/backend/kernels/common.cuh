@@ -212,13 +212,13 @@ namespace q4q {
 
 template <int BITS, uint CW> struct ChunkSpec {
     static constexpr uint BYTES = CW * BITS / 8;
-    static_assert(BYTES == 8 || BYTES == 12 || BYTES == 16, "chunk must be 8, 12 or 16 bytes");
+    static_assert(BYTES == 8 || BYTES == 12 || BYTES == 16 || BYTES == 20, "chunk must be 8, 12, 16 or 20 bytes");
 };
 
-// Up to 16 raw bytes of one chunk; w[3] is zero for 12-byte chunks so 6/3-bit extraction can
-// read one word past the last field.
+// Up to 20 raw bytes of one chunk. The fifth word is used by the native 5-bit path, while the
+// extra zero words for 12-byte chunks let 6/3-bit extraction read one word past the last field.
 struct Raw {
-    uint w[4];
+    uint w[5];
 };
 
 __device__ __forceinline__ uint ldg_u32(const uchar* p) { return __ldg(reinterpret_cast<const uint*>(p)); }
@@ -246,9 +246,9 @@ template <int BITS, uint CW> __device__ __forceinline__ Raw load_raw(const uchar
     if constexpr (BYTES == 16) {
         if ((addr & 15u) == 0) {
             const uint4 v = __ldg(reinterpret_cast<const uint4*>(p));
-            r.w[0] = v.x; r.w[1] = v.y; r.w[2] = v.z; r.w[3] = v.w;
+            r.w[0] = v.x; r.w[1] = v.y; r.w[2] = v.z; r.w[3] = v.w; r.w[4] = 0u;
         } else {
-            r.w[0] = ldg_u32(p); r.w[1] = ldg_u32(p + 4); r.w[2] = ldg_u32(p + 8); r.w[3] = ldg_u32(p + 12);
+            r.w[0] = ldg_u32(p); r.w[1] = ldg_u32(p + 4); r.w[2] = ldg_u32(p + 8); r.w[3] = ldg_u32(p + 12); r.w[4] = 0u;
         }
     } else if constexpr (BYTES == 8) {
         if ((addr & 7u) == 0) {
@@ -257,9 +257,12 @@ template <int BITS, uint CW> __device__ __forceinline__ Raw load_raw(const uchar
         } else {
             r.w[0] = ldg_u32(p); r.w[1] = ldg_u32(p + 4);
         }
-        r.w[2] = 0u; r.w[3] = 0u;
+        r.w[2] = 0u; r.w[3] = 0u; r.w[4] = 0u;
+    } else if constexpr (BYTES == 20) {
+        r.w[0] = ldg_u32(p); r.w[1] = ldg_u32(p + 4); r.w[2] = ldg_u32(p + 8);
+        r.w[3] = ldg_u32(p + 12); r.w[4] = ldg_u32(p + 16);
     } else {
-        r.w[0] = ldg_u32(p); r.w[1] = ldg_u32(p + 4); r.w[2] = ldg_u32(p + 8); r.w[3] = 0u;
+        r.w[0] = ldg_u32(p); r.w[1] = ldg_u32(p + 4); r.w[2] = ldg_u32(p + 8); r.w[3] = 0u; r.w[4] = 0u;
     }
     return r;
 }

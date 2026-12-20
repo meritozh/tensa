@@ -44,10 +44,10 @@ const TC_SPLIT_K_MAX_TILES: usize = 128;
 /// SM80+ continuous-batching Tensor Core QMM kernels and Split-K reduction workspace.
 #[derive(Debug)]
 struct TcCbKernels<B: Backend> {
-    k16: [B::Kernel; 4],
-    k32: [B::Kernel; 4],
-    wide16: [B::Kernel; 4],
-    wide32: [B::Kernel; 4],
+    k16: [B::Kernel; 5],
+    k32: [B::Kernel; 5],
+    wide16: [B::Kernel; 5],
+    wide32: [B::Kernel; 5],
     partial: B::Buffer,
     done: B::Buffer,
 }
@@ -55,28 +55,28 @@ struct TcCbKernels<B: Backend> {
 /// Metal 4 NAX tight-M continuous-batching QMM kernels (`BM=8/16`, wide `BN=64` & narrow `BN=16`).
 #[derive(Debug)]
 struct NaxCbKernels<B: Backend> {
-    wide8: [B::Kernel; 4],
-    wide16: [B::Kernel; 4],
-    narrow8: [B::Kernel; 4],
-    narrow16: [B::Kernel; 4],
+    wide8: [B::Kernel; 5],
+    wide16: [B::Kernel; 5],
+    narrow8: [B::Kernel; 5],
+    narrow16: [B::Kernel; 5],
 }
 
-/// Kernels for every affine quantized matmul regime (`3/4/6/8-bit`).
+/// Kernels for every affine quantized matmul regime (`3/4/5/6/8-bit`).
 #[derive(Debug)]
 pub(crate) struct QuantKernels<B: Backend> {
-    qmv: [B::Kernel; 4],
-    qmv_narrow: [B::Kernel; 4],
-    qmm_m2: [B::Kernel; 4],
-    qmm_m3: [B::Kernel; 4],
-    qmm_m4: [B::Kernel; 4],
-    small_m: [B::Kernel; 4],
-    tiled: [B::Kernel; 4],
+    qmv: [B::Kernel; 5],
+    qmv_narrow: [B::Kernel; 5],
+    qmm_m2: [B::Kernel; 5],
+    qmm_m3: [B::Kernel; 5],
+    qmm_m4: [B::Kernel; 5],
+    small_m: [B::Kernel; 5],
+    tiled: [B::Kernel; 5],
     /// Split-K kernels indexed by `M - 1` for `M = 1..=4`; present when
     /// [`LaunchTuning::qmv_split_k_warps`] is above 1.
-    split_k: Option<[[B::Kernel; 4]; 4]>,
+    split_k: Option<[[B::Kernel; 5]; 4]>,
     /// General Split-K kernel for `M >= 5` on ultra-narrow `N <= splitk_small_m_max_n` shapes
     /// (e.g. `hc.up` N=20, `shared_gate` N=1 on wide CUDA GPUs).
-    split_k_small_m: Option<[B::Kernel; 4]>,
+    split_k_small_m: Option<[B::Kernel; 5]>,
     /// SM80+ continuous-batching Tensor Core QMM (`BM=16` for `5 <= M <= 16`, `BM=32` for
     /// `17 <= M <= 32`, `BN=16`, `BK=128`, 2-stage SMEM, optional Split-K).
     tc_cb: Option<TcCbKernels<B>>,
@@ -93,19 +93,20 @@ impl<B: Backend> QuantKernels<B> {
     ///
     /// Propagates [`BackendError::Pipeline`] if any kernel is absent.
     pub(crate) fn load(dev: &B, lib: &B::Library, tuning: LaunchTuning) -> Result<Self> {
-        let load4 = |prefix: &str| -> Result<[B::Kernel; 4]> {
+        let load5 = |prefix: &str| -> Result<[B::Kernel; 5]> {
             Ok([
                 lib.kernel(&format!("{prefix}_8b"))?,
                 lib.kernel(&format!("{prefix}_6b"))?,
+                lib.kernel(&format!("{prefix}_5b"))?,
                 lib.kernel(&format!("{prefix}_4b"))?,
                 lib.kernel(&format!("{prefix}_3b"))?,
             ])
         };
         let tc_cb = if tuning.tc_cb_qmm {
-            let k16 = load4("qmm_tc16")?;
-            let k32 = load4("qmm_tc32")?;
-            let wide16 = load4("qmm_tc_wide16")?;
-            let wide32 = load4("qmm_tc_wide32")?;
+            let k16 = load5("qmm_tc16")?;
+            let k32 = load5("qmm_tc32")?;
+            let wide16 = load5("qmm_tc_wide16")?;
+            let wide32 = load5("qmm_tc_wide32")?;
             let partial = dev
                 .alloc_zeroed_buffer(TC_SPLIT_K_MAX_TILE_SPLITS * 32 * 16 * 4, Placement::Device)?;
             let done = dev.alloc_zeroed_buffer(TC_SPLIT_K_MAX_TILES * 4, Placement::Device)?;
@@ -121,35 +122,35 @@ impl<B: Backend> QuantKernels<B> {
             None
         };
         Ok(Self {
-            qmv: load4("qmv_affine")?,
-            qmv_narrow: load4("qmv_narrow")?,
-            qmm_m2: load4("qmm_m2")?,
-            qmm_m3: load4("qmm_m3")?,
-            qmm_m4: load4("qmm_m4")?,
-            small_m: load4("qmm_small_m")?,
-            tiled: load4("qmm_tiled")?,
+            qmv: load5("qmv_affine")?,
+            qmv_narrow: load5("qmv_narrow")?,
+            qmm_m2: load5("qmm_m2")?,
+            qmm_m3: load5("qmm_m3")?,
+            qmm_m4: load5("qmm_m4")?,
+            small_m: load5("qmm_small_m")?,
+            tiled: load5("qmm_tiled")?,
             split_k: if tuning.qmv_split_k_warps > 1 {
                 Some([
-                    load4("qmv_splitk")?,
-                    load4("qmm_splitk_m2")?,
-                    load4("qmm_splitk_m3")?,
-                    load4("qmm_splitk_m4")?,
+                    load5("qmv_splitk")?,
+                    load5("qmm_splitk_m2")?,
+                    load5("qmm_splitk_m3")?,
+                    load5("qmm_splitk_m4")?,
                 ])
             } else {
                 None
             },
             split_k_small_m: if tuning.splitk_small_m_max_n > 0 && tuning.qmv_split_k_warps > 1 {
-                Some(load4("qmm_splitk_small_m")?)
+                Some(load5("qmm_splitk_small_m")?)
             } else {
                 None
             },
             tc_cb,
             nax_cb: if tuning.nax_cb_qmm {
                 Some(NaxCbKernels {
-                    wide8: load4("qmm_nax8")?,
-                    wide16: load4("qmm_nax16")?,
-                    narrow8: load4("qmm_nax8_narrow")?,
-                    narrow16: load4("qmm_nax16_narrow")?,
+                    wide8: load5("qmm_nax8")?,
+                    wide16: load5("qmm_nax16")?,
+                    narrow8: load5("qmm_nax8_narrow")?,
+                    narrow16: load5("qmm_nax16_narrow")?,
                 })
             } else {
                 None
@@ -183,8 +184,9 @@ impl<B: Backend> QuantKernels<B> {
         match bits {
             8 => Ok(0),
             6 => Ok(1),
-            4 => Ok(2),
-            3 => Ok(3),
+            5 => Ok(2),
+            4 => Ok(3),
+            3 => Ok(4),
             _ => Err(BackendError::InvalidArgs {
                 kernel: "QuantKernels",
                 reason: format!("unsupported quantization bit-width {bits}"),
@@ -217,7 +219,7 @@ impl<B: Backend> QuantKernels<B> {
             || w.group_size == 0
             || !matches!(w.group_size, 64 | 128)
             || !w.in_dim.is_multiple_of(w.group_size)
-            || !matches!(w.bits, 3 | 4 | 6 | 8)
+            || !matches!(w.bits, 3 | 4 | 5 | 6 | 8)
         {
             return Err(BackendError::InvalidArgs {
                 kernel: NAME,

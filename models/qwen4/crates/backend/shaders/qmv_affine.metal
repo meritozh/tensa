@@ -24,7 +24,7 @@ struct QuantParams {
 };
 
 // ---------------------------------------------------------------------------
-// Bit-exact vectorized MLX affine dequantizers (`k_idx % 8 == 0`, `BITS in {3, 4, 6, 8}`).
+// Bit-exact vectorized MLX affine dequantizers (`k_idx % 8 == 0`, `BITS in {3, 4, 5, 6, 8}`).
 // ---------------------------------------------------------------------------
 
 template <int BITS>
@@ -84,6 +84,20 @@ inline void load_8_weights<3>(const device uchar* row_bytes, uint k_idx, thread 
     w[5] = float((bits24 >> 15) & 0x7u);
     w[6] = float((bits24 >> 18) & 0x7u);
     w[7] = float((bits24 >> 21) & 0x7u);
+}
+
+template <>
+inline void load_8_weights<5>(const device uchar* row_bytes, uint k_idx, thread float (&w)[8]) {
+    const device uchar* p = row_bytes + (k_idx >> 3) * 5u;
+    ulong bits = 0ul;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 5; ++i) {
+        bits |= ulong(p[i]) << (8u * i);
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 8; ++i) {
+        w[i] = float((bits >> (5u * i)) & 0x1Ful);
+    }
 }
 
 // 2-way ILP dot-product helper breaking serial 7-FMA chains on Apple Silicon GPU.
@@ -193,6 +207,7 @@ inline void qmv_affine_impl(
 
 DEFINE_QMV_KERNELS(8)
 DEFINE_QMV_KERNELS(6)
+DEFINE_QMV_KERNELS(5)
 DEFINE_QMV_KERNELS(4)
 DEFINE_QMV_KERNELS(3)
 
@@ -434,6 +449,7 @@ inline void qmm_small_m_impl(
 
 DEFINE_SMALL_M_KERNELS(8)
 DEFINE_SMALL_M_KERNELS(6)
+DEFINE_SMALL_M_KERNELS(5)
 DEFINE_SMALL_M_KERNELS(4)
 DEFINE_SMALL_M_KERNELS(3)
 
@@ -583,6 +599,47 @@ inline void dequant_b_32_fast<3>(
             bfloat(fma(float((v >> 15) & 7u), sc, bi)),
             bfloat(fma(float((v >> 18) & 7u), sc, bi)),
             bfloat(fma(float((v >> 21) & 7u), sc, bi))
+        );
+    }
+}
+
+template <>
+inline void dequant_b_32_fast<5>(
+    const device uchar* wr,
+    uint gk0,
+    float sc,
+    float bi,
+    threadgroup bfloat4* dst4
+) {
+    // 32 weights * 5 bits = 20 bytes. gk0 is always a 32-weight tile boundary.
+    const device uchar* p = wr + (gk0 >> 3) * 5u;
+    uint words[5] = {0u, 0u, 0u, 0u, 0u};
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 5; ++i) {
+        words[i] = uint(p[i * 4u])
+                 | (uint(p[i * 4u + 1u]) << 8u)
+                 | (uint(p[i * 4u + 2u]) << 16u)
+                 | (uint(p[i * 4u + 3u]) << 24u);
+    }
+    uint q[32];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        uint bit = i * 5u;
+        uint word = bit >> 5u;
+        uint shift = bit & 31u;
+        uint value = words[word] >> shift;
+        if (shift > 27u) {
+            value |= words[word + 1u] << (32u - shift);
+        }
+        q[i] = value & 0x1Fu;
+    }
+    #pragma clang loop unroll(full)
+    for (uint ch = 0; ch < 8; ++ch) {
+        dst4[ch] = bfloat4(
+            bfloat(fma(float(q[ch * 4u]), sc, bi)),
+            bfloat(fma(float(q[ch * 4u + 1u]), sc, bi)),
+            bfloat(fma(float(q[ch * 4u + 2u]), sc, bi)),
+            bfloat(fma(float(q[ch * 4u + 3u]), sc, bi))
         );
     }
 }
@@ -958,6 +1015,7 @@ inline void qmm_nax_impl(
 
 DEFINE_QMM_NAX_KERNEL(8)
 DEFINE_QMM_NAX_KERNEL(6)
+DEFINE_QMM_NAX_KERNEL(5)
 DEFINE_QMM_NAX_KERNEL(4)
 DEFINE_QMM_NAX_KERNEL(3)
 
@@ -1126,5 +1184,6 @@ inline void qmm_nax_narrow_impl(
 
 DEFINE_QMM_NAX_NARROW_KERNEL(8)
 DEFINE_QMM_NAX_NARROW_KERNEL(6)
+DEFINE_QMM_NAX_NARROW_KERNEL(5)
 DEFINE_QMM_NAX_NARROW_KERNEL(4)
 DEFINE_QMM_NAX_NARROW_KERNEL(3)

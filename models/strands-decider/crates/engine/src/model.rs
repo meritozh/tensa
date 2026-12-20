@@ -42,6 +42,7 @@ const DEFAULT_STATE_KV_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of cached state prefix KV entries kept in LRU order.
 const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
 const GEMMA4_SLIDING_WINDOW: usize = 512;
+const PREFILL_CHUNK_SIZE: usize = 512;
 
 const fn sliding_window_bounds(
     state_len: usize,
@@ -706,6 +707,25 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
     /// Returns [`StrandsDeciderError`] if config, tokenizer, weights, or GPU kernels fail to load.
     #[allow(clippy::disallowed_methods)]
     pub fn load(dev: Arc<B>, model_dir: &Path) -> Result<Self> {
+        Self::load_with_vision(dev, model_dir, true)
+    }
+
+    /// Loads only the text backbone from a checkpoint, leaving optional vision weights unloaded.
+    ///
+    /// This is the appropriate entry point for text-only Gemma 4 chat. It keeps the public
+    /// [`Self::load`] behavior used by the multimodal Strands Decider unchanged while avoiding
+    /// residency for the unused `vision_tower` and `embed_vision` tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrandsDeciderError`] if config, tokenizer, weights, or GPU kernels fail to load.
+    #[allow(clippy::disallowed_methods)]
+    pub fn load_text_only(dev: Arc<B>, model_dir: &Path) -> Result<Self> {
+        Self::load_with_vision(dev, model_dir, false)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn load_with_vision(dev: Arc<B>, model_dir: &Path, load_vision: bool) -> Result<Self> {
         let config = StrandsDeciderConfig::load_from_dir(model_dir)?;
         let kernels = Gemma4DeciderKernels::load(dev.as_ref())?;
         let repo = SafetensorsRepo::open(model_dir)?;
@@ -766,7 +786,8 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             None
         };
 
-        let vision = if let Some(vcfg) = &config.vision
+        let vision = if load_vision
+            && let Some(vcfg) = &config.vision
             && (repo.contains("model.vision_tower.patch_embedder.input_proj.weight")
                 || repo.contains("vision_tower.patch_embedder.input_proj.weight"))
         {
@@ -1084,7 +1105,119 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 "token_ids must not be empty".to_owned(),
             ));
         }
+        if token_ids.len() > PREFILL_CHUNK_SIZE {
+            return self.forward_hidden_token_ids_chunked(token_ids);
+        }
         self.forward_single(&[], &[], token_ids, false, true)
+    }
+
+    fn forward_hidden_token_ids_chunked(&self, token_ids: &[u32]) -> Result<Vec<bf16>> {
+        let first_len = PREFILL_CHUNK_SIZE.min(token_ids.len().saturating_sub(1));
+        let prefix = token_ids.get(..first_len).ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest(
+                "token sequence is too short for chunked prefill".to_owned(),
+            )
+        })?;
+        let rest = token_ids.get(first_len..).ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("token sequence slice is out of bounds".to_owned())
+        })?;
+        // Seed a bounded state-prefix cache. Subsequent chunks append into DecodeKv, whose full
+        // attention rows grow contiguously and whose sliding rows use the existing 512-row ring.
+        self.forward_single(prefix, &[], &[], true, true)?;
+        let first_chunk_len = PREFILL_CHUNK_SIZE.min(rest.len());
+        let first_chunk = rest.get(..first_chunk_len).ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("first prefill chunk is out of bounds".to_owned())
+        })?;
+        let (mut hidden, _) = self.forward_with_cache(prefix, &[], &[first_chunk], true, true)?;
+        let d = self.config.text.hidden_size;
+        let mut output = hidden.split_off(hidden.len().saturating_sub(d));
+        let key = StateCacheKey::compute(prefix, &[], true);
+        let remaining = rest.get(first_chunk_len..).ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest(
+                "remaining prefill chunk is out of bounds".to_owned(),
+            )
+        })?;
+        if !remaining.is_empty() {
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+            })?;
+            self.grow_decode_kv(&mut rt, rest.len())?;
+        }
+        for &token_id in remaining {
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+            })?;
+            let result = self.forward_incremental_from_cached_state_inner(
+                &mut rt,
+                &key,
+                prefix.len(),
+                token_id,
+                false,
+            )?;
+            if let Some(IncrementalReadout::Hidden(next)) = result {
+                output = next;
+            } else {
+                return Err(StrandsDeciderError::InvalidRequest(
+                    "chunked prefill did not produce a hidden state".to_owned(),
+                ));
+            }
+        }
+        if let Ok(mut rt) = self.scratch.lock() {
+            rt.decode_kv = None;
+            rt.state_kv.clear();
+        }
+        Ok(output)
+    }
+
+    /// Grows the full-attention portion of the append-only question KV cache without touching
+    /// the bounded text scratch arena. Sliding-attention rows remain a fixed-size ring buffer.
+    fn grow_decode_kv(&self, rt: &mut RuntimeScratch<B>, capacity: usize) -> Result<()> {
+        let Some(old) = rt.decode_kv.take() else {
+            return Ok(());
+        };
+        if old.capacity >= capacity {
+            rt.decode_kv = Some(old);
+            return Ok(());
+        }
+
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        let old_q_len = old.q_len;
+        let mut grown = DecodeKv::allocate(dev, tc, old.key.clone(), capacity)?;
+        let mut batch = dev.begin_batch()?;
+        for l in 0..tc.first_kv_shared_layer() {
+            let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+            let width = kv_heads.saturating_mul(head_dim);
+            let rows = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                GEMMA4_SLIDING_WINDOW
+            } else {
+                old_q_len
+            };
+            if rows == 0 {
+                continue;
+            }
+            let bytes = rows.saturating_mul(width).saturating_mul(2);
+            self.kernels.scatter_rows(
+                &mut batch,
+                old.k[l].slice(0, bytes.max(64))?,
+                grown.k[l].view(),
+                rows as u32,
+                width as u32,
+                0,
+            )?;
+            self.kernels.scatter_rows(
+                &mut batch,
+                old.v[l].slice(0, bytes.max(64))?,
+                grown.v[l].view(),
+                rows as u32,
+                width as u32,
+                0,
+            )?;
+        }
+        batch.commit_and_wait()?;
+        grown.q_len = old_q_len;
+        rt.decode_kv = Some(grown);
+        Ok(())
     }
 
     /// Runs one causal question sequence after a reusable state prefix and returns its last
@@ -1155,6 +1288,37 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             return Err(StrandsDeciderError::InvalidRequest(
                 "state and question token IDs must not be empty".to_owned(),
             ));
+        }
+        // Once the append-only decode cache is seeded, its key is already the exact state used by
+        // this generation session. Reusing it avoids hashing a long prompt for every token. The
+        // non-incremental entry point clears this cache before starting a new session.
+        if question_ids.len() > 1 {
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+            })?;
+            let fast_key = rt.decode_kv.as_ref().and_then(|decode| {
+                (decode.q_len.saturating_add(1) == question_ids.len()
+                    && decode.key.state_len == state_ids.len()
+                    && rt.state_kv.entries.contains_key(&decode.key))
+                .then(|| decode.key.clone())
+            });
+            if let Some(key) = fast_key {
+                let token_id = *question_ids.last().ok_or_else(|| {
+                    StrandsDeciderError::InvalidRequest(
+                        "question token IDs must not be empty".to_owned(),
+                    )
+                })?;
+                let result = self.forward_incremental_from_cached_state_inner(
+                    &mut rt,
+                    &key,
+                    state_ids.len(),
+                    token_id,
+                    true,
+                )?;
+                if let Some(IncrementalReadout::Greedy(token)) = result {
+                    return Ok(token);
+                }
+            }
         }
         let key = StateCacheKey::compute(state_ids, &[], true);
         if let Some(token) =
@@ -1415,6 +1579,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
 
         let cache_key = StateCacheKey::compute(state_ids, images, causal);
+        if !incremental {
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+            })?;
+            // A non-incremental request starts a new generation session. Dropping the previous
+            // decode rows lets the hot append-only path below trust its resident key without
+            // hashing the complete state prefix on every token.
+            rt.decode_kv = None;
+        }
         if let Some(hidden) =
             self.try_forward_from_cached_state(&cache_key, state_ids.len(), questions, incremental)?
         {
@@ -4118,15 +4291,9 @@ fn load_affine_quant<B: Backend>(
         });
     }
     let (_, raw) = repo.read_vec(name)?;
-    let (weight_bytes, stored_bits) = if bits == 5 {
-        (
-            repack_affine_5_to_8(&raw, rows, packed_cols, in_dim)?,
-            8_u32,
-        )
-    } else {
-        (raw, bits as u32)
-    };
-    let w_q = dev.buffer_from_slice(&weight_bytes)?;
+    // Keep MLX's native bitstream on device. In particular, 5-bit MLP tensors must not be
+    // expanded to 8-bit bytes because that adds roughly 60% to their residency and bandwidth.
+    let w_q = dev.buffer_from_slice(&raw)?;
     let scales = load_bf16_buf(dev, repo, &scale_name)?;
     let biases = load_bf16_buf(dev, repo, &bias_name)?;
     let expected_groups =
@@ -4153,11 +4320,12 @@ fn load_affine_quant<B: Backend>(
             name: name.to_owned(),
             reason: "input width exceeds u32".to_owned(),
         })?,
-        bits: stored_bits,
+        bits: bits as u32,
         group_size: u32::try_from(group_size).unwrap_or(64),
     })
 }
 
+#[cfg(test)]
 fn repack_affine_5_to_8(
     raw: &[u8],
     rows: usize,
@@ -4187,6 +4355,7 @@ fn repack_affine_5_to_8(
     Ok(out)
 }
 
+#[cfg(test)]
 fn read_packed_quant(raw: &[u8], packed_cols: usize, col: usize, bits: usize) -> Result<u8> {
     if !matches!(bits, 4 | 5 | 6 | 8) {
         return Err(StrandsDeciderError::Weight {
