@@ -1113,7 +1113,6 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     constant SharedPrefixSdpaParams& p [[buffer(9)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
-    uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
     constexpr uint SG_COUNT = 8u;
@@ -1195,7 +1194,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     for (uint tile_base = 0u; tile_base < total_keys; tile_base += TILE_KEYS) {
         uint tile_count = min(TILE_KEYS, total_keys - tile_base);
         uint elems = tile_count * p.head_dim;
-        for (uint idx = tid; idx < elems; idx += 256u) {
+        uint loader_tid = (sg_id & 3u) * 32u + lane;
+        for (uint idx = loader_tid; idx < elems; idx += 128u) {
             uint key_rel = idx / p.head_dim;
             uint dim = idx - key_rel * p.head_dim;
             uint logical = tile_base + key_rel;
