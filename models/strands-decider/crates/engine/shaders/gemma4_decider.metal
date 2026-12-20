@@ -1096,6 +1096,158 @@ kernel void shared_prefix_sdpa_bf16(
 }
 
 // ---------------------------------------------------------------------------
+// 10b. GQA4 decode SDPA. One threadgroup owns all eight query heads for two KV heads,
+// staging each K/V tile once in threadgroup memory and reusing it across four query heads.
+// ---------------------------------------------------------------------------
+
+kernel void shared_prefix_sdpa_gqa4_bf16(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k_state [[buffer(1)]],
+    const device bfloat* v_state [[buffer(2)]],
+    const device bfloat* k_q [[buffer(3)]],
+    const device bfloat* v_q [[buffer(4)]],
+    const device uint* q_owner [[buffer(5)]],
+    const device uint* q_starts [[buffer(6)]],
+    const device uint* q_lens [[buffer(7)]],
+    device bfloat* out [[buffer(8)]],
+    constant SharedPrefixSdpaParams& p [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]])
+{
+    constexpr uint SG_COUNT = 8u;
+    constexpr uint TILE_KEYS = 8u;
+    constexpr uint MAX_TILE_ELEMS = 4096u;
+    if (sg_id >= SG_COUNT || p.n_heads != 8u || p.kv_heads != 2u
+        || (p.head_dim != 256u && p.head_dim != 512u)) {
+        return;
+    }
+    uint q_idx = tgid.y;
+    if (q_idx >= p.total_q_tokens) {
+        return;
+    }
+    uint h = sg_id;
+    uint kvh = h >> 2;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+    const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
+        q + (size_t(q_idx) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim)
+    );
+    float4 q_reg[4];
+    float4 acc[4];
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        q_reg[j] = float4(q_ptr[lane + j * 32u]);
+        acc[j] = float4(0.0f);
+    }
+
+    uint owner = q_owner[q_idx];
+    uint query_position = p.q_base + q_idx;
+    if (p.query_from_owner != 0u) {
+        query_position = p.q_base + q_starts[owner] + q_lens[owner] - 1u;
+    }
+    uint state_begin = 0u;
+    uint state_end = p.state_len;
+    if (p.causal != 0u) {
+        uint state_absolute_end = min(p.state_start + p.state_len, query_position + 1u);
+        state_end = state_absolute_end > p.state_start
+            ? state_absolute_end - p.state_start
+            : 0u;
+        if (p.sliding_window > 0u && query_position + 1u > p.sliding_window) {
+            uint absolute_begin = query_position + 1u - p.sliding_window;
+            state_begin = absolute_begin > p.state_start
+                ? absolute_begin - p.state_start
+                : 0u;
+        }
+        state_begin = min(state_begin, state_end);
+    }
+    uint q_start = q_starts[owner];
+    uint q_end = q_start + q_lens[owner];
+    uint q_key_begin = q_start;
+    uint q_key_end = q_end;
+    if (p.causal != 0u) {
+        uint absolute_q_begin = p.q_base + q_key_begin;
+        uint absolute_q_end = p.q_base + q_key_end;
+        uint absolute_begin = 0u;
+        if (p.sliding_window > 0u && query_position + 1u > p.sliding_window) {
+            absolute_begin = query_position + 1u - p.sliding_window;
+        }
+        uint absolute_end = query_position + 1u;
+        q_key_begin = absolute_begin > absolute_q_begin
+            ? q_key_begin + (absolute_begin - absolute_q_begin)
+            : q_key_begin;
+        q_key_end = min(q_key_end, absolute_end > p.q_base ? absolute_end - p.q_base : 0u);
+        q_key_begin = min(q_key_begin, q_key_end);
+    }
+    uint state_count = state_end - state_begin;
+    uint q_count = q_key_end - q_key_begin;
+    uint total_keys = state_count + q_count;
+    if (total_keys == 0u || size_t(TILE_KEYS) * size_t(p.head_dim) > size_t(MAX_TILE_ELEMS)) {
+        return;
+    }
+
+    threadgroup bfloat k_tile[MAX_TILE_ELEMS];
+    threadgroup bfloat v_tile[MAX_TILE_ELEMS];
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    bool has_any = false;
+    for (uint tile_base = 0u; tile_base < total_keys; tile_base += TILE_KEYS) {
+        uint tile_count = min(TILE_KEYS, total_keys - tile_base);
+        uint elems = tile_count * p.head_dim;
+        for (uint idx = tid; idx < elems; idx += 256u) {
+            uint key_rel = idx / p.head_dim;
+            uint dim = idx - key_rel * p.head_dim;
+            uint logical = tile_base + key_rel;
+            bool from_state = logical < state_count;
+            uint ki = from_state
+                ? state_begin + logical
+                : q_key_begin + logical - state_count;
+            size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh))
+                * size_t(p.head_dim) + size_t(dim);
+            k_tile[idx] = from_state ? k_state[kv_off] : k_q[kv_off];
+            v_tile[idx] = from_state ? v_state[kv_off] : v_q[kv_off];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint key_rel = 0u; key_rel < tile_count; ++key_rel) {
+            const threadgroup bfloat4* k_ptr = reinterpret_cast<const threadgroup bfloat4*>(
+                k_tile + size_t(key_rel) * size_t(p.head_dim)
+            );
+            const threadgroup bfloat4* v_ptr = reinterpret_cast<const threadgroup bfloat4*>(
+                v_tile + size_t(key_rel) * size_t(p.head_dim)
+            );
+            float dot_val = 0.0f;
+            for (uint j = 0u; j < v4_per_lane; ++j) {
+                float4 kv = float4(k_ptr[lane + j * 32u]);
+                dot_val = fma(q_reg[j].x, kv.x, dot_val);
+                dot_val = fma(q_reg[j].y, kv.y, dot_val);
+                dot_val = fma(q_reg[j].z, kv.z, dot_val);
+                dot_val = fma(q_reg[j].w, kv.w, dot_val);
+            }
+            float score = simd_sum(dot_val) * p.scale;
+            float m_new = has_any ? max(m_max, score) : score;
+            float alpha = has_any ? exp(m_max - m_new) : 0.0f;
+            float weight = exp(score - m_new);
+            l_sum = fma(l_sum, alpha, weight);
+            m_max = m_new;
+            has_any = true;
+            for (uint j = 0u; j < v4_per_lane; ++j) {
+                float4 vv = float4(v_ptr[lane + j * 32u]);
+                acc[j] = fma(acc[j], alpha, weight * vv);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = l_sum > 0.0f ? 1.0f / l_sum : 0.0f;
+    device bfloat4* o_ptr = reinterpret_cast<device bfloat4*>(
+        out + (size_t(q_idx) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim)
+    );
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        o_ptr[lane + j * 32u] = bfloat4(acc[j] * inv_l);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 11. Gemma 4 Vision Tower Fused Kernels + Metal 4 NAX FlashAttention-2
 // ---------------------------------------------------------------------------
 

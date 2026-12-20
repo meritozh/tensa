@@ -137,6 +137,7 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     prefix_bidir_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
     prefix_bidir_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_bf16: B::Kernel,
+    shared_prefix_sdpa_gqa4_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     // Gemma 4 Vision Tower kernels
@@ -225,6 +226,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
                 .then(|| lib.kernel("prefix_bidir_sdpa_mqa8_d512_tc_bf16").ok())
                 .flatten(),
             shared_prefix_sdpa_bf16: lib.kernel("shared_prefix_sdpa_bf16")?,
+            shared_prefix_sdpa_gqa4_bf16: lib.kernel("shared_prefix_sdpa_gqa4_bf16").ok(),
             shared_prefix_sdpa_mqa8_d256_tc_bf16: has_matrix_units
                 .then(|| lib.kernel("shared_prefix_sdpa_mqa8_d256_tc_bf16").ok())
                 .flatten(),
@@ -996,6 +998,27 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
                 return batch
                     .dispatch_threadgroups((1, params.total_q_tokens as usize, 1), (128, 1, 1));
             }
+        }
+        if params.n_heads == 8
+            && params.kv_heads == 2
+            && matches!(params.head_dim, 256 | 512)
+            && let Some(kernel) = &self.shared_prefix_sdpa_gqa4_bf16
+        {
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, q)?;
+            batch.set_buffer(1, k_state)?;
+            batch.set_buffer(2, v_state)?;
+            batch.set_buffer(3, k_q)?;
+            batch.set_buffer(4, v_q)?;
+            batch.set_buffer(5, q_owner)?;
+            batch.set_buffer(6, q_starts)?;
+            batch.set_buffer(7, q_lens)?;
+            batch.set_buffer(8, out)?;
+            batch.set_bytes(9, &params)?;
+            return batch.dispatch_threadgroups(
+                (1, params.total_q_tokens as usize, 1),
+                (32, 8, 1),
+            );
         }
         batch.set_kernel(&self.shared_prefix_sdpa_bf16)?;
         batch.set_buffer(0, q)?;
