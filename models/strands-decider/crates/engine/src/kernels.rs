@@ -1093,7 +1093,6 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         if params.n_heads == 8
             && matches!(params.kv_heads, 1 | 2)
             && matches!(params.head_dim, 256 | 512)
-            && self.is_cuda
             && let Some(kernel) = &self.shared_prefix_sdpa_gqa4_bf16
         {
             batch.set_kernel(kernel)?;
