@@ -213,6 +213,25 @@ DEFINE_QMV_KERNELS(5)
 DEFINE_QMV_KERNELS(4)
 DEFINE_QMV_KERNELS(3)
 
+#define DEFINE_QMV_MID_KERNELS(BITS)                                             \
+    kernel void qmv_mid_##BITS##b(                                               \
+        const device bfloat* x [[buffer(0)]],                                    \
+        const device uchar* w_q [[buffer(1)]],                                   \
+        const device bfloat* scales [[buffer(2)]],                               \
+        const device bfloat* biases [[buffer(3)]],                               \
+        device bfloat* y [[buffer(4)]],                                          \
+        constant QuantParams& p [[buffer(5)]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                 \
+        uint2 gid [[thread_position_in_grid]]) {                                 \
+        qmv_affine_impl<BITS, 2>(x, w_q, scales, biases, y, p, lane, gid.y);      \
+    }
+
+DEFINE_QMV_MID_KERNELS(8)
+DEFINE_QMV_MID_KERNELS(6)
+DEFINE_QMV_MID_KERNELS(5)
+DEFINE_QMV_MID_KERNELS(4)
+DEFINE_QMV_MID_KERNELS(3)
+
 // Long-K Split-K QMV for decode projections. Eight SIMD groups cooperate on four output rows,
 // reducing per-row latency for deep `[2560, 10240]` projections.
 template <int BITS>

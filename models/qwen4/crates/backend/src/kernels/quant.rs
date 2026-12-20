@@ -66,6 +66,7 @@ struct NaxCbKernels<B: Backend> {
 pub(crate) struct QuantKernels<B: Backend> {
     qmv: [B::Kernel; 5],
     qmv_narrow: [B::Kernel; 5],
+    qmv_mid: Option<[B::Kernel; 5]>,
     split_k_long: Option<[B::Kernel; 5]>,
     qmm_m2: [B::Kernel; 5],
     qmm_m3: [B::Kernel; 5],
@@ -125,6 +126,16 @@ impl<B: Backend> QuantKernels<B> {
         Ok(Self {
             qmv: load5("qmv_affine")?,
             qmv_narrow: load5("qmv_narrow")?,
+            qmv_mid: match lib.kernel("qmv_mid_8b") {
+                Ok(first) => Some([
+                    first,
+                    lib.kernel("qmv_mid_6b")?,
+                    lib.kernel("qmv_mid_5b")?,
+                    lib.kernel("qmv_mid_4b")?,
+                    lib.kernel("qmv_mid_3b")?,
+                ]),
+                Err(_) => None,
+            },
             split_k_long: match lib.kernel("qmv_splitk_long_8b") {
                 Ok(first) => Some([
                     first,
@@ -456,6 +467,18 @@ impl<B: Backend> QuantKernels<B> {
             Self::bind(batch, x, w, y, &params)?;
             let tiles = (w.out_dim as usize).div_ceil(4);
             batch.dispatch_threadgroups((tiles, 1, 1), (32, 8, 1))?;
+        } else if m == 1
+            && w.in_dim >= 2_048
+            && w.in_dim <= 4_096
+            && w.out_dim >= 1_024
+            && w.out_dim <= 4_096
+            && let Some(kernels) = &self.qmv_mid
+        {
+            batch.set_kernel(&kernels[slot])?;
+            Self::bind(batch, x, w, y, &params)?;
+            let num_sgs = (w.out_dim as usize).div_ceil(2);
+            let grid_y = num_sgs.div_ceil(8).checked_mul(8).ok_or_else(overflow_err)?;
+            batch.dispatch_threads((32, grid_y, 1), (32, 8, 1))?;
         } else if m == 1 {
             let (pipe, nr) = if use_narrow {
                 (&self.qmv_narrow[slot], 1_usize)
