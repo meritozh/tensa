@@ -564,7 +564,7 @@ impl<B: Backend> QuantKernels<B> {
             return Ok(false);
         };
         if w.out_dim == 0
-            || w.out_dim % 2 != 0
+            || !w.out_dim.is_multiple_of(2)
             || w.in_dim == 0
             || w.group_size == 0
             || !matches!(w.group_size, 64 | 128)
