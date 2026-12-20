@@ -109,22 +109,6 @@ inline float dot8_ilp(const thread float (&w)[8], const thread float (&x)[8]) {
     return dot(w0, x0) + dot(w1, x1);
 }
 
-// One scale/bias pair is shared by every lane covering the same affine group.  The decode
-// kernels process eight values per lane, so group_size 64/128 maps to 8/16 consecutive lanes.
-// Loading from the group leader and broadcasting within the SIMD group removes 8x/16x redundant
-// metadata reads without changing the accumulation order or BF16 rounding contract.
-inline float broadcast_affine_group_value(
-    const device bfloat* row,
-    uint group_index,
-    uint lane,
-    uint group_shift
-) {
-    uint lanes_per_group = 1u << (group_shift - 3u);
-    uint leader = lane - (lane % lanes_per_group);
-    float leader_value = lane % lanes_per_group == 0u ? float(row[group_index]) : 0.0f;
-    return simd_shuffle(leader_value, leader);
-}
-
 // ---------------------------------------------------------------------------
 // 1. S == 1 High-Bandwidth QMV (templated on NR = 1 or 4 rows/simdgroup)
 // ---------------------------------------------------------------------------
@@ -181,8 +165,8 @@ inline void qmv_affine_impl(
                 float wv[8];
                 load_8_weights<BITS>(w_rows[r], k_idx, wv);
                 float dot = dot8_ilp(wv, xv);
-                float sc = broadcast_affine_group_value(s_rows[r], g_idx, lane, g_shift);
-                float bi = broadcast_affine_group_value(b_rows[r], g_idx, lane, g_shift);
+                float sc = float(s_rows[r][g_idx]);
+                float bi = float(b_rows[r][g_idx]);
                 acc[r] = fma(dot, sc, fma(x_sum, bi, acc[r]));
             }
         }
@@ -302,14 +286,10 @@ inline void qmv_geglu_impl(
                 load_8_weights<BITS>(up_rows[r], k_idx, up_w);
                 float gate_dot = dot8_ilp(gate_w, xv);
                 float up_dot = dot8_ilp(up_w, xv);
-                float gate_sc = broadcast_affine_group_value(
-                    gate_scales[r], g_idx, lane, g_shift);
-                float gate_bi = broadcast_affine_group_value(
-                    gate_biases[r], g_idx, lane, g_shift);
-                float up_sc = broadcast_affine_group_value(
-                    up_scales[r], g_idx, lane, g_shift);
-                float up_bi = broadcast_affine_group_value(
-                    up_biases[r], g_idx, lane, g_shift);
+                float gate_sc = float(gate_scales[r][g_idx]);
+                float gate_bi = float(gate_biases[r][g_idx]);
+                float up_sc = float(up_scales[r][g_idx]);
+                float up_bi = float(up_biases[r][g_idx]);
                 gate_acc[r] = fma(gate_dot, gate_sc, fma(x_sum, gate_bi, gate_acc[r]));
                 up_acc[r] = fma(up_dot, up_sc, fma(x_sum, up_bi, up_acc[r]));
             }
@@ -388,9 +368,8 @@ inline void qmv_ple_geglu_impl(
             float wv[8];
             load_8_weights<BITS>(w_row, k_idx, wv);
             uint g_idx = k_idx >> g_shift;
-            float sc = broadcast_affine_group_value(s_row, g_idx, lane, g_shift);
-            float bi = broadcast_affine_group_value(b_row, g_idx, lane, g_shift);
-            acc = fma(dot8_ilp(wv, xv), sc, fma(x_sum, bi, acc));
+            acc = fma(dot8_ilp(wv, xv), float(s_row[g_idx]),
+                      fma(x_sum, float(b_row[g_idx]), acc));
         }
     }
     bfloat gate_bf = bfloat(simd_sum(acc));
@@ -496,8 +475,8 @@ inline void qmv_splitk_long_impl(
                 float wv[8];
                 load_8_weights<BITS>(w_rows[r], k_idx, wv);
                 float dot = dot8_ilp(wv, xv);
-                float sc = broadcast_affine_group_value(s_rows[r], g_idx, lane, g_shift);
-                float bi = broadcast_affine_group_value(b_rows[r], g_idx, lane, g_shift);
+                float sc = float(s_rows[r][g_idx]);
+                float bi = float(b_rows[r][g_idx]);
                 acc[r] = fma(dot, sc, fma(x_sum, bi, acc[r]));
             }
         }
