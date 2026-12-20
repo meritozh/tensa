@@ -219,9 +219,10 @@ DEFINE_QMV_KERNELS(3)
 // ---------------------------------------------------------------------------
 
 inline float qmv_geglu_activation(float x) {
-    constexpr float kSqrtTwoOverPi = 0.7978845608028654f;
-    constexpr float kCoeff = 0.044715f;
-    return 0.5f * x * (1.0f + tanh(kSqrtTwoOverPi * (x + kCoeff * x * x * x)));
+    float x3 = x * x * x;
+    float inner = fma(0.044715f, x3, x) * 0.7978845608028654f;
+    inner = clamp(inner, -15.0f, 15.0f);
+    return 0.5f * x * (1.0f + tanh(inner));
 }
 
 template <int BITS, uint NR>
