@@ -490,7 +490,7 @@ impl<B: Backend> QuantKernels<B> {
             batch.set_kernel(&kernels[slot])?;
             Self::bind(batch, x, w, y, &params)?;
             let tiles = (w.out_dim as usize).div_ceil(4);
-            batch.dispatch_threadgroups((tiles, 1, 1), (32, 16, 1))?;
+            batch.dispatch_threadgroups((tiles, 1, 1), (32, 8, 1))?;
         } else if m == 1
             && w.in_dim >= 2_048
             && w.in_dim <= 4_096
