@@ -635,7 +635,7 @@ struct ReadoutBuffers<Buf> {
 impl<Buf> ReadoutBuffers<Buf> {
     fn allocate<B: Backend<Buffer = Buf>>(dev: &B, hidden: usize, vocab: usize) -> Result<Self> {
         Ok(Self {
-            input: dev.alloc_buffer(hidden * 2, Placement::Device)?,
+            input: dev.alloc_buffer(hidden * 2, Placement::Host)?,
             logits: dev.alloc_buffer(vocab * 2, Placement::Device)?,
             token_id: dev.buffer_from_slice(&[0_u32])?,
         })
