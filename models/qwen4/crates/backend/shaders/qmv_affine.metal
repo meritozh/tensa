@@ -102,9 +102,11 @@ inline void load_8_weights<5>(const device uchar* row_bytes, uint k_idx, thread 
 
 // 2-way ILP dot-product helper breaking serial 7-FMA chains on Apple Silicon GPU.
 inline float dot8_ilp(const thread float (&w)[8], const thread float (&x)[8]) {
-    float d0 = fma(w[0], x[0], fma(w[2], x[2], fma(w[4], x[4], w[6] * x[6])));
-    float d1 = fma(w[1], x[1], fma(w[3], x[3], fma(w[5], x[5], w[7] * x[7])));
-    return d0 + d1;
+    float4 w0 = float4(w[0], w[1], w[2], w[3]);
+    float4 w1 = float4(w[4], w[5], w[6], w[7]);
+    float4 x0 = float4(x[0], x[1], x[2], x[3]);
+    float4 x1 = float4(x[4], x[5], x[6], x[7]);
+    return dot(w0, x0) + dot(w1, x1);
 }
 
 // ---------------------------------------------------------------------------
