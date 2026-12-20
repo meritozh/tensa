@@ -2357,6 +2357,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             return Ok(None);
         };
         let profile_stages = std::env::var_os("TENSA_PROFILE_STAGES").is_some();
+        let profile_layers = std::env::var_os("TENSA_PROFILE_LAYERS").is_some();
         let mut batch = dev.begin_unretained_batch()?;
         self.encode_weight_embedding(
             &mut batch,
@@ -2524,6 +2525,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 q_window_len,
                 width,
             )?;
+            if profile_layers {
+                batch.set_label(&format!("non_shared_{l}"))?;
+                batch.commit_and_wait()?;
+                batch = dev.begin_unretained_batch()?;
+            }
         }
 
         if profile_stages {
@@ -2675,6 +2681,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 q_base as u32,
                 true,
             )?;
+            if profile_layers {
+                batch.set_label(&format!("shared_{l}"))?;
+                batch.commit_and_wait()?;
+                batch = dev.begin_unretained_batch()?;
+            }
         }
 
         if profile_stages {
