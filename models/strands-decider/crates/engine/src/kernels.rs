@@ -13,7 +13,8 @@ use tensa_core::{
 use crate::params::{
     ClampParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
     PleCombineParams, PrefixBidirSdpaParams, QkvNormRopeSplitParams, ResidualAddRmsNormParams,
-    RmsNormClampedParams, RmsNormParams, RopeParamsGpu, ScatterRowsParams, SharedPrefixSdpaParams,
+    RmsNormClampedParams, RmsNormParams, RmsNormResidualAddRmsNormParams,
+    RmsNormResidualAddScaledParams, RopeParamsGpu, ScatterRowsParams, SharedPrefixSdpaParams,
     VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams,
     VisionRope2dParams, VisionSdpaParams,
 };
@@ -119,6 +120,8 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     rmsnorm_bf16: B::Kernel,
     rmsnorm_clamped_bf16: B::Kernel,
     residual_add_rmsnorm_bf16: B::Kernel,
+    rmsnorm_residual_add_rmsnorm_bf16: B::Kernel,
+    rmsnorm_residual_add_scaled_bf16: B::Kernel,
     embed_gather_scaled_bf16: B::Kernel,
     ple_combine_bf16: B::Kernel,
     rope_half_bf16: B::Kernel,
@@ -201,6 +204,8 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
             rmsnorm_clamped_bf16: lib.kernel("rmsnorm_clamped_bf16")?,
             residual_add_rmsnorm_bf16: lib.kernel("residual_add_rmsnorm_bf16")?,
+            rmsnorm_residual_add_rmsnorm_bf16: lib.kernel("rmsnorm_residual_add_rmsnorm_bf16")?,
+            rmsnorm_residual_add_scaled_bf16: lib.kernel("rmsnorm_residual_add_scaled_bf16")?,
             embed_gather_scaled_bf16: lib.kernel("embed_gather_scaled_bf16")?,
             ple_combine_bf16: lib.kernel("ple_combine_bf16")?,
             rope_half_bf16: lib.kernel("rope_half_bf16")?,
@@ -559,6 +564,62 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_buffer(2, w)?;
         batch.set_buffer(3, out)?;
         batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused post-attention normalization, residual addition, and pre-feedforward
+    /// normalization. The intermediate post-attention normalized row is kept in registers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_residual_add_rmsnorm(
+        &self,
+        batch: &mut B::Batch,
+        hidden: B::View<'_>,
+        delta: B::View<'_>,
+        post_weight: B::View<'_>,
+        pre_weight: B::View<'_>,
+        out: B::View<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+        scalar: f32,
+    ) -> CoreResult<()> {
+        let params = RmsNormResidualAddRmsNormParams {
+            s,
+            d,
+            eps,
+            scalar,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_kernel(&self.rmsnorm_residual_add_rmsnorm_bf16)?;
+        batch.set_buffer(0, hidden)?;
+        batch.set_buffer(1, delta)?;
+        batch.set_buffer(2, post_weight)?;
+        batch.set_buffer(3, pre_weight)?;
+        batch.set_buffer(4, out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused RMSNorm of a delta row followed by an in-place scaled residual addition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_residual_add_scaled(
+        &self,
+        batch: &mut B::Batch,
+        hidden: B::View<'_>,
+        delta: B::View<'_>,
+        weight: B::View<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+        scalar: f32,
+    ) -> CoreResult<()> {
+        let params = RmsNormResidualAddScaledParams { s, d, eps, scalar };
+        batch.set_kernel(&self.rmsnorm_residual_add_scaled_bf16)?;
+        batch.set_buffer(0, hidden)?;
+        batch.set_buffer(1, delta)?;
+        batch.set_buffer(2, weight)?;
+        batch.set_bytes(3, &params)?;
         batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
     }
 

@@ -4036,9 +4036,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let inter = layer.inter_dim as u32;
         let ple_dim = tc.hidden_size_per_layer_input as u32;
         let eps = tc.rms_norm_eps;
-        let total_d = seq_len * d;
-
-        // Post-attention projection + post_attn_layernorm + fused residual_add + pre_ff_layernorm
+        // Post-attention projection + both normalizations and the residual update in one pass.
         self.encode_weight_linear(
             batch,
             attn_out,
@@ -4049,20 +4047,11 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             q_dim,
         )?;
         batch.barrier()?;
-        self.kernels.rmsnorm(
-            batch,
-            B::reborrow(o_out),
-            Some(layer.post_attention_layernorm.view()),
-            B::reborrow(o_out),
-            seq_len,
-            d,
-            eps,
-        )?;
-        batch.barrier()?;
-        self.kernels.residual_add_rmsnorm(
+        self.kernels.rmsnorm_residual_add_rmsnorm(
             batch,
             B::reborrow(hidden),
             B::reborrow(o_out),
+            layer.post_attention_layernorm.view(),
             layer.pre_feedforward_layernorm.view(),
             B::reborrow(norm_buf),
             seq_len,
@@ -4096,26 +4085,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             inter,
         )?;
         batch.barrier()?;
-        self.kernels.rmsnorm(
-            batch,
-            B::reborrow(o_out),
-            Some(layer.post_feedforward_layernorm.view()),
-            B::reborrow(o_out),
-            seq_len,
-            d,
-            eps,
-        )?;
-        batch.barrier()?;
-
         if let (Some(lple), Some((ple_in, ple_gate))) = (&layer.ple, ple_view) {
-            self.kernels.residual_add_scaled(
+            self.kernels.rmsnorm_residual_add_scaled(
                 batch,
                 B::reborrow(hidden),
                 B::reborrow(o_out),
-                total_d,
+                layer.post_feedforward_layernorm.view(),
+                seq_len,
+                d,
+                eps,
                 1.0,
             )?;
-            batch.barrier()?;
 
             self.encode_weight_linear(
                 batch,
@@ -4145,21 +4125,27 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_dim,
             )?;
             batch.barrier()?;
-            self.kernels.rmsnorm(
+            self.kernels.rmsnorm_residual_add_scaled(
                 batch,
+                B::reborrow(hidden),
                 B::reborrow(o_out),
-                Some(lple.post_norm.view()),
-                B::reborrow(o_out),
+                lple.post_norm.view(),
                 seq_len,
                 d,
                 eps,
+                layer.layer_scalar,
             )?;
-            batch.barrier()?;
-            self.kernels
-                .residual_add_scaled(batch, hidden, o_out, total_d, layer.layer_scalar)?;
         } else {
-            self.kernels
-                .residual_add_scaled(batch, hidden, o_out, total_d, layer.layer_scalar)?;
+            self.kernels.rmsnorm_residual_add_scaled(
+                batch,
+                hidden,
+                o_out,
+                layer.post_feedforward_layernorm.view(),
+                seq_len,
+                d,
+                eps,
+                layer.layer_scalar,
+            )?;
         }
         batch.barrier()?;
         Ok(())

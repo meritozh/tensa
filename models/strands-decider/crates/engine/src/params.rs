@@ -38,6 +38,39 @@ pub struct ResidualAddRmsNormParams {
     pub _pad1: u32,
 }
 
+/// Parameters for the fused post-attention sequence
+/// `rmsnorm(delta, post_weight)`, `hidden += delta`, and `rmsnorm(hidden, pre_weight)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RmsNormResidualAddRmsNormParams {
+    /// Number of vectors `S`.
+    pub s: u32,
+    /// Vector width `D`.
+    pub d: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Scalar applied to the residual sum.
+    pub scalar: f32,
+    /// Padding for 16-byte alignment.
+    pub _pad0: u32,
+    /// Padding for 16-byte alignment.
+    pub _pad1: u32,
+}
+
+/// Parameters for fused `rmsnorm(delta, w)` followed by an in-place residual add.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RmsNormResidualAddScaledParams {
+    /// Number of vectors `S`.
+    pub s: u32,
+    /// Vector width `D`.
+    pub d: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Scalar applied to the residual sum.
+    pub scalar: f32,
+}
+
 /// Parameters for scaled BF16 embedding gather (`out[s, d] = table[ids[s], d] * scale`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

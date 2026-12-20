@@ -27,6 +27,22 @@ struct ResidualAddRmsNormParams {
     uint _pad1;
 };
 
+struct RmsNormResidualAddRmsNormParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct RmsNormResidualAddScaledParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+};
+
 struct EmbedGatherParams {
     uint s;
     uint d;
@@ -347,7 +363,98 @@ TENSA_KERNEL residual_add_rmsnorm_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Scaled BF16 Embedding Gather
+// 3. Fused post-attention norm + residual + pre-feedforward norm
+// ---------------------------------------------------------------------------
+
+TENSA_KERNEL rmsnorm_residual_add_rmsnorm_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ delta,
+    const bf16_t* __restrict__ post_w,
+    const bf16_t* __restrict__ pre_w,
+    bf16_t* __restrict__ out,
+    RmsNormResidualAddRmsNormParams p
+) {
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    if (s >= p.s) return;
+    ulong base = static_cast<ulong>(s) * static_cast<ulong>(p.d);
+
+    float sq_delta = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = bf16_to_f32(__ldg(delta + base + i));
+        sq_delta = fmaf(v, v, sq_delta);
+    }
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    if (lane == 0u) sg_sums[sg] = simd_sum(sq_delta);
+    __syncthreads();
+    __shared__ float inv_delta;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_delta = rsqrtf(total / float(p.d) + p.eps);
+    }
+    __syncthreads();
+
+    float sq_hidden = 0.0f;
+    float id = inv_delta;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bf16_t norm_delta = f32_to_bf16(bf16_to_f32(__ldg(delta + base + i)) * id * bf16_to_f32(__ldg(post_w + i)));
+        bf16_t h_new = f32_to_bf16((bf16_to_f32(hidden[base + i]) + bf16_to_f32(norm_delta)) * p.scalar);
+        hidden[base + i] = h_new;
+        sq_hidden = fmaf(bf16_to_f32(h_new), bf16_to_f32(h_new), sq_hidden);
+    }
+    if (lane == 0u) sg_sums[sg] = simd_sum(sq_hidden);
+    __syncthreads();
+    __shared__ float inv_hidden;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_hidden = rsqrtf(total / float(p.d) + p.eps);
+    }
+    __syncthreads();
+    float ih = inv_hidden;
+    for (uint i = tid; i < p.d; i += 256u) {
+        out[base + i] = f32_to_bf16(bf16_to_f32(hidden[base + i]) * ih * bf16_to_f32(__ldg(pre_w + i)));
+    }
+}
+
+TENSA_KERNEL rmsnorm_residual_add_scaled_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ delta,
+    const bf16_t* __restrict__ w,
+    RmsNormResidualAddScaledParams p
+) {
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    if (s >= p.s) return;
+    ulong base = static_cast<ulong>(s) * static_cast<ulong>(p.d);
+    float sq = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = bf16_to_f32(__ldg(delta + base + i));
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    if (lane == 0u) sg_sums[sg] = simd_sum(sq);
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_rms = rsqrtf(total / float(p.d) + p.eps);
+    }
+    __syncthreads();
+    float ir = inv_rms;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bf16_t norm_delta = f32_to_bf16(bf16_to_f32(__ldg(delta + base + i)) * ir * bf16_to_f32(__ldg(w + i)));
+        hidden[base + i] = f32_to_bf16((bf16_to_f32(hidden[base + i]) + bf16_to_f32(norm_delta)) * p.scalar);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Scaled BF16 Embedding Gather
 // ---------------------------------------------------------------------------
 
 TENSA_KERNEL embed_gather_scaled_bf16(

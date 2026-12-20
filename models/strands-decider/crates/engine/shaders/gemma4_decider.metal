@@ -34,6 +34,22 @@ struct ResidualAddRmsNormParams {
     uint _pad1;
 };
 
+struct RmsNormResidualAddRmsNormParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct RmsNormResidualAddScaledParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+};
+
 struct EmbedGatherParams {
     uint s;
     uint d;
@@ -419,7 +435,115 @@ kernel void residual_add_rmsnorm_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Scaled BF16 Embedding Gather (64-bit indexing for 4.4 GiB PLE tables)
+// 3. Fused post-attention norm + residual + pre-feedforward norm
+// ---------------------------------------------------------------------------
+
+kernel void rmsnorm_residual_add_rmsnorm_bf16(
+    device bfloat* hidden [[buffer(0)]],
+    const device bfloat* delta [[buffer(1)]],
+    const device bfloat* post_w [[buffer(2)]],
+    const device bfloat* pre_w [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant RmsNormResidualAddRmsNormParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint s = tgid.y;
+    if (s >= p.s) {
+        return;
+    }
+    size_t base = size_t(s) * size_t(p.d);
+
+    float sq_delta = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = float(delta[base + i]);
+        sq_delta = fma(v, v, sq_delta);
+    }
+    threadgroup float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    if (lane == 0u) {
+        sg_sums[sg] = simd_sum(sq_delta);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv_delta;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_delta = rsqrt(total / float(p.d) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sq_hidden = 0.0f;
+    float id = inv_delta;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bfloat norm_delta = bfloat(float(delta[base + i]) * id * float(post_w[i]));
+        bfloat h_new = bfloat((float(hidden[base + i]) + float(norm_delta)) * p.scalar);
+        hidden[base + i] = h_new;
+        sq_hidden = fma(float(h_new), float(h_new), sq_hidden);
+    }
+    if (lane == 0u) {
+        sg_sums[sg] = simd_sum(sq_hidden);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv_hidden;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_hidden = rsqrt(total / float(p.d) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ih = inv_hidden;
+    for (uint i = tid; i < p.d; i += 256u) {
+        out[base + i] = bfloat(float(hidden[base + i]) * ih * float(pre_w[i]));
+    }
+}
+
+// Fused RMSNorm of a delta row and scaled in-place residual addition.
+kernel void rmsnorm_residual_add_scaled_bf16(
+    device bfloat* hidden [[buffer(0)]],
+    const device bfloat* delta [[buffer(1)]],
+    const device bfloat* w [[buffer(2)]],
+    constant RmsNormResidualAddScaledParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint s = tgid.y;
+    if (s >= p.s) {
+        return;
+    }
+    size_t base = size_t(s) * size_t(p.d);
+    float sq = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = float(delta[base + i]);
+        sq = fma(v, v, sq);
+    }
+    threadgroup float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    if (lane == 0u) {
+        sg_sums[sg] = simd_sum(sq);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv_rms;
+    if (sg == 0u) {
+        float total = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_rms = rsqrt(total / float(p.d) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ir = inv_rms;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bfloat norm_delta = bfloat(float(delta[base + i]) * ir * float(w[i]));
+        hidden[base + i] = bfloat((float(hidden[base + i]) + float(norm_delta)) * p.scalar);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Scaled BF16 Embedding Gather (64-bit indexing for 4.4 GiB PLE tables)
 // ---------------------------------------------------------------------------
 
 kernel void embed_gather_scaled_bf16(
