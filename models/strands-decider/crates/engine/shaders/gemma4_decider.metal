@@ -1119,6 +1119,7 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     constexpr uint SG_COUNT = 8u;
     constexpr uint TILE_KEYS = 8u;
     constexpr uint MAX_TILE_ELEMS = 4096u;
+    constexpr uint KV_HEAD_STRIDE = MAX_TILE_ELEMS;
     if (sg_id >= SG_COUNT || p.n_heads != 8u || p.kv_heads != 2u
         || (p.head_dim != 256u && p.head_dim != 512u)) {
         return;
@@ -1186,8 +1187,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
         return;
     }
 
-    threadgroup bfloat k_tile[MAX_TILE_ELEMS];
-    threadgroup bfloat v_tile[MAX_TILE_ELEMS];
+    threadgroup bfloat k_tile[MAX_TILE_ELEMS * 2u];
+    threadgroup bfloat v_tile[MAX_TILE_ELEMS * 2u];
     float m_max = -1e30f;
     float l_sum = 0.0f;
     bool has_any = false;
@@ -1204,16 +1205,19 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
                 : q_key_begin + logical - state_count;
             size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh))
                 * size_t(p.head_dim) + size_t(dim);
-            k_tile[idx] = from_state ? k_state[kv_off] : k_q[kv_off];
-            v_tile[idx] = from_state ? v_state[kv_off] : v_q[kv_off];
+            uint tile_offset = kvh * KV_HEAD_STRIDE + idx;
+            k_tile[tile_offset] = from_state ? k_state[kv_off] : k_q[kv_off];
+            v_tile[tile_offset] = from_state ? v_state[kv_off] : v_q[kv_off];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint key_rel = 0u; key_rel < tile_count; ++key_rel) {
             const threadgroup bfloat4* k_ptr = reinterpret_cast<const threadgroup bfloat4*>(
-                k_tile + size_t(key_rel) * size_t(p.head_dim)
+                k_tile + size_t(kvh) * size_t(KV_HEAD_STRIDE)
+                    + size_t(key_rel) * size_t(p.head_dim)
             );
             const threadgroup bfloat4* v_ptr = reinterpret_cast<const threadgroup bfloat4*>(
-                v_tile + size_t(key_rel) * size_t(p.head_dim)
+                v_tile + size_t(kvh) * size_t(KV_HEAD_STRIDE)
+                    + size_t(key_rel) * size_t(p.head_dim)
             );
             float dot_val = 0.0f;
             for (uint j = 0u; j < v4_per_lane; ++j) {
