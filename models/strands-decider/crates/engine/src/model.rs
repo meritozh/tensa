@@ -2356,7 +2356,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let Some(decode) = decode_kv.as_mut() else {
             return Ok(None);
         };
-        let mut batch = dev.begin_batch()?;
+        let mut batch = dev.begin_concurrent_batch(false)?;
         self.encode_weight_embedding(
             &mut batch,
             ids_buf.view(),
