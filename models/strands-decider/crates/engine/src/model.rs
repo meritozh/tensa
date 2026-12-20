@@ -374,6 +374,18 @@ impl<B: Backend> TextScratch<B> {
         *self = Self::allocate(dev, tc, has_vision, next_seq, next_q)?;
         Ok(())
     }
+
+    fn compact_after_prefill(
+        &mut self,
+        dev: &B,
+        tc: &Gemma4DeciderTextConfig,
+        has_vision: bool,
+    ) -> Result<()> {
+        if self.cap_seq > 1024 {
+            *self = Self::allocate(dev, tc, has_vision, 512, 32)?;
+        }
+        Ok(())
+    }
 }
 
 /// Collision-resistant key identifying an exact tokenized state + prepared image batch.
@@ -632,10 +644,17 @@ struct ReadoutBuffers<Buf> {
     token_id: Buf,
 }
 
+enum IncrementalReadout {
+    Hidden(Vec<bf16>),
+    Greedy(u32),
+}
+
 impl<Buf> ReadoutBuffers<Buf> {
     fn allocate<B: Backend<Buffer = Buf>>(dev: &B, hidden: usize, vocab: usize) -> Result<Self> {
         Ok(Self {
-            input: dev.alloc_buffer(hidden * 2, Placement::Host)?,
+            // Keep the fused decode readout on the device.  The same buffer is also used as the
+            // upload staging area by the public hidden-state readout API.
+            input: dev.alloc_buffer(hidden * 2, Placement::Device)?,
             logits: dev.alloc_buffer(vocab * 2, Placement::Device)?,
             token_id: dev.buffer_from_slice(&[0_u32])?,
         })
@@ -1113,6 +1132,35 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         Ok(hidden[last..].to_vec())
     }
 
+    /// Computes one append-only greedy decode token with a single GPU submission after the
+    /// question KV cache has been seeded.
+    ///
+    /// The first call seeds the cache and falls back to the public hidden-state path.  Later
+    /// calls fuse the final RMSNorm, tied vocabulary GEMV, and GPU argmax into the transformer
+    /// command buffer, copying only the resulting four-byte token ID to the host.
+    ///
+    /// # Errors
+    /// Returns [`StrandsDeciderError`] when either sequence is empty or GPU execution fails.
+    pub fn greedy_token_with_state_prefix_incremental(
+        &self,
+        state_ids: &[u32],
+        question_ids: &[u32],
+    ) -> Result<u32> {
+        if state_ids.is_empty() || question_ids.is_empty() {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "state and question token IDs must not be empty".to_owned(),
+            ));
+        }
+        let key = StateCacheKey::compute(state_ids, &[], true);
+        if let Some(token) =
+            self.try_greedy_from_cached_state(&key, state_ids.len(), question_ids)?
+        {
+            return Ok(token);
+        }
+        let hidden = self.forward_hidden_with_state_prefix_incremental(state_ids, question_ids)?;
+        self.greedy_token_from_hidden(&hidden)
+    }
+
     /// Computes tied `embed_tokens` vocabulary logits from one final hidden state on the GPU.
     ///
     /// # Errors
@@ -1317,6 +1365,36 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )
     }
 
+    fn try_greedy_from_cached_state(
+        &self,
+        cache_key: &StateCacheKey,
+        s_state: usize,
+        question_ids: &[u32],
+    ) -> Result<Option<u32>> {
+        let Some(&token_id) = question_ids.last() else {
+            return Ok(None);
+        };
+        let mut rt = self.scratch.lock().map_err(|_| {
+            StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+        })?;
+        let Some(decode) = rt.decode_kv.as_ref() else {
+            return Ok(None);
+        };
+        if decode.key != *cache_key
+            || decode.q_len.saturating_add(1) != question_ids.len()
+            || !rt.state_kv.entries.contains_key(cache_key)
+        {
+            return Ok(None);
+        }
+        self.forward_incremental_from_cached_state_inner(
+            &mut rt, cache_key, s_state, token_id, true,
+        )
+        .map(|result| match result {
+            Some(IncrementalReadout::Greedy(token)) => Some(token),
+            Some(IncrementalReadout::Hidden(_)) | None => None,
+        })
+    }
+
     fn forward_with_cache(
         &self,
         state_ids: &[u32],
@@ -1432,12 +1510,16 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             && num_q == 1
             && let Some(old_q_len) = incremental_q_len
         {
-            return self.forward_incremental_from_cached_state(
+            return match self.forward_incremental_from_cached_state_inner(
                 &mut rt,
                 cache_key,
                 s_state,
                 questions[0][old_q_len],
-            );
+                false,
+            )? {
+                Some(IncrementalReadout::Hidden(hidden)) => Ok(Some(hidden)),
+                Some(IncrementalReadout::Greedy(_)) | None => Ok(None),
+            };
         }
 
         let mut q_all_ids = Vec::with_capacity(total_q);
@@ -1770,24 +1852,28 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
 
         let bytes = &ts.out_host.as_bytes()?[..num_q * d * 2];
-        Ok(Some(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| bf16::from_le_bytes(b))
-                .collect(),
-        ))
+        let output = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b))
+            .collect();
+        if total_q > 1024 {
+            rt.text
+                .compact_after_prefill(dev, tc, self.vision.is_some())?;
+        }
+        Ok(Some(output))
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-    fn forward_incremental_from_cached_state(
+    fn forward_incremental_from_cached_state_inner(
         &self,
         rt: &mut RuntimeScratch<B>,
         cache_key: &StateCacheKey,
         s_state: usize,
         token_id: u32,
-    ) -> Result<Option<Vec<bf16>>> {
+        fused_greedy: bool,
+    ) -> Result<Option<IncrementalReadout>> {
         let tc = &self.config.text;
         let d = tc.hidden_size;
         let num_layers = tc.num_hidden_layers;
@@ -1819,6 +1905,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             text: ts,
             decode_kv,
             decode_inputs,
+            readout,
             ..
         } = rt;
         dev.write_device_slice(&mut decode_inputs.ids, &[token_id])?;
@@ -2057,6 +2144,43 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
         }
 
+        if fused_greedy {
+            self.kernels.rmsnorm(
+                &mut batch,
+                ts.hidden.view(),
+                Some(self.final_norm.view()),
+                readout.input.view(),
+                1,
+                d as u32,
+                eps,
+            )?;
+            batch.barrier()?;
+            let vocab = u32::try_from(tc.vocab_size).map_err(|_| {
+                StrandsDeciderError::InvalidRequest("vocabulary size exceeds u32".to_owned())
+            })?;
+            self.encode_weight_linear(
+                &mut batch,
+                readout.input.view(),
+                &self.embed_tokens,
+                readout.logits.view(),
+                1,
+                vocab,
+                d as u32,
+            )?;
+            batch.barrier()?;
+            self.kernels.argmax_bf16(
+                &mut batch,
+                readout.logits.view(),
+                readout.token_id.view(),
+                vocab,
+            )?;
+            batch.commit_and_wait()?;
+            decode.q_len = new_q_len;
+            return Ok(Some(IncrementalReadout::Greedy(
+                readout.token_id.read_scalar::<u32>(0)?,
+            )));
+        }
+
         self.kernels.rmsnorm(
             &mut batch,
             ts.hidden.view(),
@@ -2069,14 +2193,14 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.commit_and_wait()?;
         decode.q_len = new_q_len;
         let bytes = &ts.out_host.as_bytes()?[..d * 2];
-        Ok(Some(
+        Ok(Some(IncrementalReadout::Hidden(
             bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&b| bf16::from_le_bytes(b))
                 .collect(),
-        ))
+        )))
     }
 
     /// Single-question fast path: one `StateSplit` pass over layers `0..first_kv_shared`, then
@@ -2395,13 +2519,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             state_kv.insert(key, entry);
         }
 
-        let bytes = &ts.out_host.as_bytes()?[..d * 2];
-        Ok(bytes
+        let output = ts.out_host.as_bytes()?[..d * 2]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&b| bf16::from_le_bytes(b))
-            .collect())
+            .collect();
+        if total_s > 1024 {
+            rt.text
+                .compact_after_prefill(dev, tc, self.vision.is_some())?;
+        }
+        Ok(output)
     }
 
     /// Multi-question single-pass fused shared-prefix fast path:

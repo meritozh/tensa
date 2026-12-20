@@ -150,6 +150,17 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
             .map_err(Error::from)
     }
 
+    /// Computes one incremental greedy token with the transformer and tied readout fused on GPU.
+    pub fn greedy_token_with_state_prefix_incremental(
+        &self,
+        state_ids: &[u32],
+        question_ids: &[u32],
+    ) -> Result<u32> {
+        self.inner
+            .greedy_token_with_state_prefix_incremental(state_ids, question_ids)
+            .map_err(Error::from)
+    }
+
     /// Projects one hidden state through the tied vocabulary embedding.
     pub fn logits_from_hidden(&self, hidden: &[half::bf16]) -> Result<Vec<f32>> {
         self.inner.logits_from_hidden(hidden).map_err(Error::from)
@@ -239,24 +250,29 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         let mut first_token_at = None;
         let mut finish_reason = "length".to_owned();
         for _ in 0..max_tokens {
-            let hidden = if generated_ids.is_empty() {
+            let next = if temperature == 0.0 && !generated_ids.is_empty() {
                 self.inner
-                    .forward_hidden_with_state_prefix(state_ids, &question_ids)?
+                    .greedy_token_with_state_prefix_incremental(state_ids, &question_ids)?
             } else {
-                self.inner
-                    .forward_hidden_with_state_prefix_incremental(state_ids, &question_ids)?
-            };
-            let next = if temperature == 0.0 {
-                self.inner.greedy_token_from_hidden(&hidden)?
-            } else {
-                let logits = self.inner.logits_from_hidden(&hidden)?;
-                sample_token(
-                    &logits,
-                    temperature,
-                    top_p,
-                    options.top_k,
-                    self.inner.config().text.final_logit_softcapping,
-                )?
+                let hidden = if generated_ids.is_empty() {
+                    self.inner
+                        .forward_hidden_with_state_prefix(state_ids, &question_ids)?
+                } else {
+                    self.inner
+                        .forward_hidden_with_state_prefix_incremental(state_ids, &question_ids)?
+                };
+                if temperature == 0.0 {
+                    self.inner.greedy_token_from_hidden(&hidden)?
+                } else {
+                    let logits = self.inner.logits_from_hidden(&hidden)?;
+                    sample_token(
+                        &logits,
+                        temperature,
+                        top_p,
+                        options.top_k,
+                        self.inner.config().text.final_logit_softcapping,
+                    )?
+                }
             };
             if is_stop_token(next) {
                 finish_reason = "stop".to_owned();
