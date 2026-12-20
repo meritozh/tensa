@@ -132,7 +132,7 @@ mod metal_impl {
         let narrow_qmv_max_n = if profile.is_ultra {
             2048
         } else if profile.is_max {
-            1024
+            4096
         } else {
             512
         };
