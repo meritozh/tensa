@@ -1,8 +1,7 @@
 //! Native Rust Gemma 4 chat generation over the shared Tensa Metal/CUDA backend.
 //!
-//! The transformer, PLE, KV sharing, RoPE, and attention kernels are provided by the
-//! `strands-decider` Gemma 4 implementation. MLX affine tensors are decoded to BF16 in Rust at
-//! load time, including the 4, 5, 6, and 8 bit formats used by Gemma 4 checkpoints.
+//! The transformer, PLE, KV sharing, RoPE, attention, quantized affine kernels, and GPU vocabulary
+//! reduction are provided by the `strands-decider` Gemma 4 implementation.
 #![forbid(unsafe_code)]
 
 use std::{path::Path, sync::Arc, time::Instant};
@@ -133,6 +132,36 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         self.inner.tokenizer()
     }
 
+    /// Returns the final hidden state for pre-tokenized text.
+    pub fn forward_hidden_token_ids(&self, token_ids: &[u32]) -> Result<Vec<half::bf16>> {
+        self.inner
+            .forward_hidden_token_ids(token_ids)
+            .map_err(Error::from)
+    }
+
+    /// Runs one append-only decode step after the reusable state prefix.
+    pub fn forward_hidden_with_state_prefix_incremental(
+        &self,
+        state_ids: &[u32],
+        question_ids: &[u32],
+    ) -> Result<Vec<half::bf16>> {
+        self.inner
+            .forward_hidden_with_state_prefix_incremental(state_ids, question_ids)
+            .map_err(Error::from)
+    }
+
+    /// Projects one hidden state through the tied vocabulary embedding.
+    pub fn logits_from_hidden(&self, hidden: &[half::bf16]) -> Result<Vec<f32>> {
+        self.inner.logits_from_hidden(hidden).map_err(Error::from)
+    }
+
+    /// Computes a greedy token ID with GPU-side vocabulary argmax.
+    pub fn greedy_token_from_hidden(&self, hidden: &[half::bf16]) -> Result<u32> {
+        self.inner
+            .greedy_token_from_hidden(hidden)
+            .map_err(Error::from)
+    }
+
     /// Formats and tokenizes Gemma 4's turn-based chat prompt.
     ///
     /// # Errors
@@ -210,11 +239,25 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         let mut first_token_at = None;
         let mut finish_reason = "length".to_owned();
         for _ in 0..max_tokens {
-            let hidden = self
-                .inner
-                .forward_hidden_with_state_prefix(state_ids, &question_ids)?;
-            let logits = self.inner.logits_from_hidden(&hidden)?;
-            let next = sample_token(&logits, temperature, top_p, options.top_k)?;
+            let hidden = if generated_ids.is_empty() {
+                self.inner
+                    .forward_hidden_with_state_prefix(state_ids, &question_ids)?
+            } else {
+                self.inner
+                    .forward_hidden_with_state_prefix_incremental(state_ids, &question_ids)?
+            };
+            let next = if temperature == 0.0 {
+                self.inner.greedy_token_from_hidden(&hidden)?
+            } else {
+                let logits = self.inner.logits_from_hidden(&hidden)?;
+                sample_token(
+                    &logits,
+                    temperature,
+                    top_p,
+                    options.top_k,
+                    self.inner.config().text.final_logit_softcapping,
+                )?
+            };
             if is_stop_token(next) {
                 finish_reason = "stop".to_owned();
                 break;
@@ -286,28 +329,81 @@ fn is_stop_token(token: u32) -> bool {
     matches!(token, 1 | 50 | 106)
 }
 
-fn sample_token(logits: &[f32], temperature: f32, top_p: f32, top_k: usize) -> Result<u32> {
+fn sample_token(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    softcap: f32,
+) -> Result<u32> {
     if logits.is_empty() {
         return Err(Error::InvalidInput("model returned no logits".to_owned()));
     }
+    if temperature == 0.0 {
+        return logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, _)| idx)
+            .and_then(|idx| u32::try_from(idx).ok())
+            .ok_or_else(|| Error::InvalidInput("token id exceeds u32".to_owned()));
+    }
+    let softcap = if softcap.is_finite() && softcap > 0.0 {
+        softcap
+    } else {
+        30.0
+    };
+    let transform = |logit: f32| (logit / softcap).tanh() * softcap;
+
+    // With no nucleus cutoff, categorical sampling needs only a max, a sum, and one scan.
+    // This avoids materializing or sorting the full 262k vocabulary on every decode step.
+    if top_k == 0 && top_p >= 1.0 {
+        let max_logit = logits
+            .iter()
+            .copied()
+            .map(transform)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let inv_temp = 1.0 / temperature.max(f32::EPSILON);
+        let sum: f32 = logits
+            .iter()
+            .copied()
+            .map(|logit| ((transform(logit) - max_logit) * inv_temp).exp())
+            .sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(idx, _)| idx)
+                .and_then(|idx| u32::try_from(idx).ok())
+                .ok_or_else(|| Error::InvalidInput("token id exceeds u32".to_owned()));
+        }
+        let draw = rand::rng().random::<f32>() * sum;
+        let mut cumulative = 0.0_f32;
+        for (idx, &logit) in logits.iter().enumerate() {
+            cumulative += ((transform(logit) - max_logit) * inv_temp).exp();
+            if cumulative >= draw {
+                return u32::try_from(idx)
+                    .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
+            }
+        }
+        return u32::try_from(logits.len().saturating_sub(1))
+            .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
+    }
+
     let mut ranked: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
-        .map(|(idx, &logit)| (idx, (logit / 30.0).tanh() * 30.0))
+        .map(|(idx, &logit)| (idx, transform(logit)))
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let keep = if temperature == 0.0 {
-        1
-    } else if top_k == 0 {
-        ranked.len()
-    } else {
-        top_k.min(ranked.len()).max(1)
-    };
-    ranked.truncate(keep);
-    if temperature == 0.0 {
-        return u32::try_from(ranked[0].0)
-            .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
+    if top_k > 0 {
+        let keep = top_k.min(ranked.len()).max(1);
+        if keep < ranked.len() {
+            ranked.select_nth_unstable_by(keep - 1, |a, b| b.1.total_cmp(&a.1));
+            ranked.truncate(keep);
+        }
     }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let max_logit = ranked[0].1;
     let inv_temp = 1.0 / temperature.max(f32::EPSILON);
     let mut weights: Vec<(usize, f32)> = ranked
@@ -347,16 +443,14 @@ fn sample_token(logits: &[f32], temperature: f32, top_p: f32, top_k: usize) -> R
                 .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
         }
     }
-    u32::try_from(ranked_last_index(logits))
-        .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()))
-}
-
-fn ranked_last_index(logits: &[f32]) -> usize {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(idx, _)| idx)
+    u32::try_from(
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(idx, _)| idx),
+    )
+    .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()))
 }
 
 #[cfg(test)]
@@ -373,6 +467,22 @@ mod tests {
 
     #[test]
     fn test_should_select_greedy_logit() {
-        assert_eq!(sample_token(&[0.0, 2.0, 1.0], 0.0, 1.0, 0).ok(), Some(1));
+        assert_eq!(
+            sample_token(&[0.0, 2.0, 1.0], 0.0, 1.0, 0, 30.0).ok(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn test_should_use_configured_softcap_for_sampling() {
+        let logits = [1.0, 2.0, 3.0];
+        assert_eq!(sample_token(&logits, 0.0, 1.0, 0, 7.5).ok(), Some(2));
+    }
+
+    #[test]
+    fn test_should_keep_top_k_without_full_sort_partition() {
+        let logits = [0.0, 5.0, 2.0, 4.0, 1.0];
+        let token = sample_token(&logits, 0.5, 1.0, 2, 30.0).ok();
+        assert!(matches!(token, Some(1 | 3)));
     }
 }

@@ -11,7 +11,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda", "qwen4-rs-backend/cuda"]
 
 [dependencies]
 base64.workspace = true
@@ -24,6 +24,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 tensa-ops.workspace = true
+qwen4-rs-backend.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 tracing.workspace = true

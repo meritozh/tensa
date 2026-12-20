@@ -4443,6 +4443,7 @@ dependencies = [
  "blake3",
  "half",
  "image",
+ "qwen4-rs-backend",
  "safetensors",
  "serde",
  "serde_json",

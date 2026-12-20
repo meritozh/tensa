@@ -6,8 +6,7 @@
 //!   `geglu_split`
 //! - Full Per-Layer Embeddings (PLE) + KV-Sharing + Double-Wide MLP
 //! - GQA-shared tiled `prefix_bidir` attention + tiled FlashAttention-2 Vision Tower SDPA
-//! - Zero-copy multi-question shared-prefix KV caching + exact last-token slicing ahead of
-//!   KV-shared layers
+//! - Zero-copy multi-question shared-prefix KV caching + append-only decode KV rows
 //! - Pre-cached GPU RoPE tables and monotonically-grown GPU scratch workspace (zero per-request
 //!   large allocations in steady state)
 
@@ -20,7 +19,7 @@ use std::{
 
 use half::bf16;
 use safetensors::Dtype as StDtype;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, SafetensorsRepo};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -40,28 +39,82 @@ const INITIAL_ROPE_CACHE_POS: usize = 4096;
 const DEFAULT_STATE_KV_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of cached state prefix KV entries kept in LRU order.
 const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
+const GEMMA4_SLIDING_WINDOW: usize = 512;
+
+const fn sliding_window_bounds(
+    state_len: usize,
+    question_len: usize,
+    window: usize,
+) -> (usize, usize, usize, usize) {
+    let window_start = state_len
+        .saturating_add(question_len)
+        .saturating_sub(window);
+    let state_start = if window_start < state_len {
+        window_start
+    } else {
+        state_len
+    };
+    let question_start = window_start.saturating_sub(state_len);
+    (
+        state_start,
+        question_start,
+        state_len.saturating_sub(state_start),
+        question_len.saturating_sub(question_start),
+    )
+}
 
 struct PleWeights<B: Backend> {
-    embed_tokens_per_layer: B::Buffer,
-    per_layer_model_projection: B::Buffer,
+    embed_tokens_per_layer: WeightMatrix<B>,
+    per_layer_model_projection: WeightMatrix<B>,
     per_layer_projection_norm: B::Buffer,
 }
 
 struct LayerPleWeights<B: Backend> {
-    input_gate: B::Buffer,
-    projection: B::Buffer,
+    input_gate: WeightMatrix<B>,
+    projection: WeightMatrix<B>,
     post_norm: B::Buffer,
 }
 
 enum AttnProj<B: Backend> {
     /// Non-KV-shared layer: fused `[q_proj; k_proj (; v_proj)]` weight + `k_norm`.
     FusedQkv {
-        qkv_proj: B::Buffer,
+        qkv_proj: WeightMatrix<B>,
         k_norm: B::Buffer,
         k_eq_v: bool,
     },
     /// KV-shared layer (`l >= first_kv_shared_layer`): Q projection only.
-    SharedQOnly { q_proj: B::Buffer },
+    SharedQOnly { q_proj: WeightMatrix<B> },
+}
+
+/// A text projection resident either as dense BF16 or as MLX affine quantized buffers.
+#[derive(Debug)]
+enum WeightMatrix<B: Backend> {
+    /// Dense BF16 row-major matrix.
+    DenseBf16(B::Buffer),
+    /// MLX affine matrix with packed weights and BF16 scale/bias groups.
+    AffineQuant(QuantWeight<B>),
+}
+
+impl<B: Backend> WeightMatrix<B> {
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::DenseBf16(buffer) => buffer.len_bytes(),
+            Self::AffineQuant(weight) => {
+                weight.w_q.len_bytes() + weight.scales.len_bytes() + weight.biases.len_bytes()
+            }
+        }
+    }
+
+    fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        match self {
+            Self::DenseBf16(buffer) => out.push(buffer),
+            Self::AffineQuant(weight) => {
+                out.push(&weight.w_q);
+                out.push(&weight.scales);
+                out.push(&weight.biases);
+            }
+        }
+    }
 }
 
 struct DeciderLayer<B: Backend> {
@@ -73,12 +126,12 @@ struct DeciderLayer<B: Backend> {
     input_layernorm: B::Buffer,
     attn_proj: AttnProj<B>,
     q_norm: B::Buffer,
-    o_proj: B::Buffer,
+    o_proj: WeightMatrix<B>,
     post_attention_layernorm: B::Buffer,
     pre_feedforward_layernorm: B::Buffer,
     /// Load-time fused `[gate_proj; up_proj]` (`[2 * inter_dim, hidden_size]`).
-    gate_up_proj: B::Buffer,
-    down_proj: B::Buffer,
+    gate_up_proj: WeightMatrix<B>,
+    down_proj: WeightMatrix<B>,
     post_feedforward_layernorm: B::Buffer,
     ple: Option<LayerPleWeights<B>>,
     layer_scalar: f32,
@@ -89,21 +142,22 @@ impl<B: Backend> DeciderLayer<B> {
         let proj_bytes = match &self.attn_proj {
             AttnProj::FusedQkv {
                 qkv_proj, k_norm, ..
-            } => qkv_proj.len_bytes() + k_norm.len_bytes(),
-            AttnProj::SharedQOnly { q_proj } => q_proj.len_bytes(),
+            } => qkv_proj.memory_bytes() + k_norm.len_bytes(),
+            AttnProj::SharedQOnly { q_proj } => q_proj.memory_bytes(),
         };
         let mut total = self.input_layernorm.len_bytes()
             + proj_bytes
             + self.q_norm.len_bytes()
-            + self.o_proj.len_bytes()
+            + self.o_proj.memory_bytes()
             + self.post_attention_layernorm.len_bytes()
             + self.pre_feedforward_layernorm.len_bytes()
-            + self.gate_up_proj.len_bytes()
-            + self.down_proj.len_bytes()
+            + self.gate_up_proj.memory_bytes()
+            + self.down_proj.memory_bytes()
             + self.post_feedforward_layernorm.len_bytes();
         if let Some(ple) = &self.ple {
-            total +=
-                ple.input_gate.len_bytes() + ple.projection.len_bytes() + ple.post_norm.len_bytes();
+            total += ple.input_gate.memory_bytes()
+                + ple.projection.memory_bytes()
+                + ple.post_norm.len_bytes();
         }
         total
     }
@@ -114,21 +168,21 @@ impl<B: Backend> DeciderLayer<B> {
             AttnProj::FusedQkv {
                 qkv_proj, k_norm, ..
             } => {
-                out.push(qkv_proj);
+                qkv_proj.collect_buffers(out);
                 out.push(k_norm);
             }
-            AttnProj::SharedQOnly { q_proj } => out.push(q_proj),
+            AttnProj::SharedQOnly { q_proj } => q_proj.collect_buffers(out),
         }
         out.push(&self.q_norm);
-        out.push(&self.o_proj);
+        self.o_proj.collect_buffers(out);
         out.push(&self.post_attention_layernorm);
         out.push(&self.pre_feedforward_layernorm);
-        out.push(&self.gate_up_proj);
-        out.push(&self.down_proj);
+        self.gate_up_proj.collect_buffers(out);
+        self.down_proj.collect_buffers(out);
         out.push(&self.post_feedforward_layernorm);
         if let Some(ple) = &self.ple {
-            out.push(&ple.input_gate);
-            out.push(&ple.projection);
+            ple.input_gate.collect_buffers(out);
+            ple.projection.collect_buffers(out);
             out.push(&ple.post_norm);
         }
     }
@@ -365,6 +419,44 @@ struct CachedStateKv<Buf> {
     last_used: u64,
 }
 
+/// Per-request question-token KV cache used by incremental Gemma 4 decoding.
+struct DecodeKv<Buf> {
+    key: StateCacheKey,
+    capacity: usize,
+    q_len: usize,
+    k: Vec<Buf>,
+    v: Vec<Buf>,
+}
+
+impl<Buf> DecodeKv<Buf> {
+    fn allocate<B: Backend<Buffer = Buf>>(
+        dev: &B,
+        tc: &Gemma4DeciderTextConfig,
+        key: StateCacheKey,
+        capacity: usize,
+    ) -> Result<Self> {
+        let first_shared = tc.first_kv_shared_layer();
+        let mut k = Vec::with_capacity(first_shared);
+        let mut v = Vec::with_capacity(first_shared);
+        for l in 0..first_shared {
+            let (hd, kvh, _) = tc.layer_attn_dims(l);
+            let bytes = capacity
+                .saturating_mul(kvh)
+                .saturating_mul(hd)
+                .saturating_mul(2);
+            k.push(dev.alloc_buffer(bytes.max(64), Placement::Device)?);
+            v.push(dev.alloc_buffer(bytes.max(64), Placement::Device)?);
+        }
+        Ok(Self {
+            key,
+            capacity,
+            q_len: 0,
+            k,
+            v,
+        })
+    }
+}
+
 impl<Buf> CachedStateKv<Buf> {
     fn estimate_bytes(tc: &Gemma4DeciderTextConfig, state_len: usize) -> usize {
         if state_len == 0 {
@@ -489,6 +581,7 @@ struct RuntimeScratch<B: Backend> {
     text: TextScratch<B>,
     vision: Option<VisionScratch<B>>,
     state_kv: StateKvCache<B::Buffer>,
+    decode_kv: Option<DecodeKv<B::Buffer>>,
 }
 
 /// GPU-resident Gemma 4 Strands Decider v2 model (`E2B` / `E4B` / `12B` / `31B`, text + vision).
@@ -497,7 +590,7 @@ pub struct StrandsDeciderModel<B: Backend> {
     config: StrandsDeciderConfig,
     kernels: Gemma4DeciderKernels<B>,
     tokenizer: Tokenizer,
-    embed_tokens: B::Buffer,
+    embed_tokens: WeightMatrix<B>,
     ple: Option<PleWeights<B>>,
     vision: Option<VisionTower<B>>,
     layers: Vec<DeciderLayer<B>>,
@@ -568,15 +661,15 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         let tc = &config.text;
         let embed_tokens =
-            load_bf16_buf(dev.as_ref(), &repo, &format!("{pfx}.embed_tokens.weight"))?;
+            load_weight_matrix(dev.as_ref(), &repo, &format!("{pfx}.embed_tokens.weight"))?;
         let ple: Option<PleWeights<B>> = if tc.hidden_size_per_layer_input > 0 {
             Some(PleWeights {
-                embed_tokens_per_layer: load_bf16_buf(
+                embed_tokens_per_layer: load_weight_matrix(
                     dev.as_ref(),
                     &repo,
                     &format!("{pfx}.embed_tokens_per_layer.weight"),
                 )?,
-                per_layer_model_projection: load_bf16_buf(
+                per_layer_model_projection: load_weight_matrix(
                     dev.as_ref(),
                     &repo,
                     &format!("{pfx}.per_layer_model_projection.weight"),
@@ -624,7 +717,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
             let attn_proj = if is_shared {
                 AttnProj::SharedQOnly {
-                    q_proj: load_bf16_buf(
+                    q_proj: load_weight_matrix(
                         dev.as_ref(),
                         &repo,
                         &format!("{lp}.self_attn.q_proj.weight"),
@@ -635,9 +728,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 let k_name = format!("{lp}.self_attn.k_proj.weight");
                 let v_name = format!("{lp}.self_attn.v_proj.weight");
                 let qkv_proj = if k_eq_v {
-                    load_concat_bf16_buf(dev.as_ref(), &repo, &[&q_name, &k_name])?
+                    load_concat_weight_matrix(dev.as_ref(), &repo, &[&q_name, &k_name])?
                 } else {
-                    load_concat_bf16_buf(dev.as_ref(), &repo, &[&q_name, &k_name, &v_name])?
+                    load_concat_weight_matrix(dev.as_ref(), &repo, &[&q_name, &k_name, &v_name])?
                 };
                 let k_norm = load_bf16_buf(
                     dev.as_ref(),
@@ -651,7 +744,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 }
             };
 
-            let o_proj = load_bf16_buf(
+            let o_proj = load_weight_matrix(
                 dev.as_ref(),
                 &repo,
                 &format!("{lp}.self_attn.o_proj.weight"),
@@ -666,7 +759,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 &repo,
                 &format!("{lp}.pre_feedforward_layernorm.weight"),
             )?;
-            let gate_up_proj = load_concat_bf16_buf(
+            let gate_up_proj = load_concat_weight_matrix(
                 dev.as_ref(),
                 &repo,
                 &[
@@ -675,7 +768,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ],
             )?;
             let down_proj =
-                load_bf16_buf(dev.as_ref(), &repo, &format!("{lp}.mlp.down_proj.weight"))?;
+                load_weight_matrix(dev.as_ref(), &repo, &format!("{lp}.mlp.down_proj.weight"))?;
             let post_feedforward_layernorm = load_bf16_buf(
                 dev.as_ref(),
                 &repo,
@@ -684,12 +777,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
             let layer_ple = if tc.hidden_size_per_layer_input > 0 {
                 Some(LayerPleWeights {
-                    input_gate: load_bf16_buf(
+                    input_gate: load_weight_matrix(
                         dev.as_ref(),
                         &repo,
                         &format!("{lp}.per_layer_input_gate.weight"),
                     )?,
-                    projection: load_bf16_buf(
+                    projection: load_weight_matrix(
                         dev.as_ref(),
                         &repo,
                         &format!("{lp}.per_layer_projection.weight"),
@@ -736,12 +829,12 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         let final_norm = load_bf16_buf(dev.as_ref(), &repo, &format!("{pfx}.norm.weight"))?;
 
-        let mut memory_bytes = embed_tokens.len_bytes()
+        let mut memory_bytes = embed_tokens.memory_bytes()
             + final_norm.len_bytes()
             + readout_weight.as_ref().map_or(0, |weight| weight.len() * 2);
         if let Some(p) = &ple {
-            memory_bytes += p.embed_tokens_per_layer.len_bytes()
-                + p.per_layer_model_projection.len_bytes()
+            memory_bytes += p.embed_tokens_per_layer.memory_bytes()
+                + p.per_layer_model_projection.memory_bytes()
                 + p.per_layer_projection_norm.len_bytes();
         }
         if let Some(v) = &vision {
@@ -757,15 +850,16 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         // Wire & prefetch 100% of weights into GPU VRAM (CUDA `cuMemPrefetchAsync` / Metal
         // `MTLResidencySet`) so kernels stream at full VRAM bandwidth instead of PCIe faults!
         let mut weight_bufs: Vec<&B::Buffer> = Vec::with_capacity(512);
-        weight_bufs.push(&embed_tokens);
+        embed_tokens.collect_buffers(&mut weight_bufs);
         weight_bufs.push(&final_norm);
         weight_bufs.push(&rope.sl_cos);
         weight_bufs.push(&rope.sl_sin);
         weight_bufs.push(&rope.fl_cos);
         weight_bufs.push(&rope.fl_sin);
         if let Some(p) = &ple {
-            weight_bufs.push(&p.embed_tokens_per_layer);
-            weight_bufs.push(&p.per_layer_model_projection);
+            p.embed_tokens_per_layer.collect_buffers(&mut weight_bufs);
+            p.per_layer_model_projection
+                .collect_buffers(&mut weight_bufs);
             weight_bufs.push(&p.per_layer_projection_norm);
         }
         if let Some(v) = &vision {
@@ -783,6 +877,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 DEFAULT_STATE_KV_CACHE_BYTES,
                 DEFAULT_STATE_KV_CACHE_MAX_ENTRIES,
             ),
+            decode_kv: None,
         });
 
         let pad_tok = tc.pad_token_id;
@@ -831,6 +926,53 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         self.memory_bytes
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_weight_linear(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        weight: &WeightMatrix<B>,
+        out: B::View<'_>,
+        rows: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<()> {
+        match weight {
+            WeightMatrix::DenseBf16(buffer) => self
+                .kernels
+                .linear_bf16(batch, x, buffer.view(), out, rows, n, k)
+                .map_err(Into::into),
+            WeightMatrix::AffineQuant(weight) => self
+                .kernels
+                .linear_quantized(batch, x, weight.as_view(), out, rows)
+                .map_err(Into::into),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_weight_embedding(
+        &self,
+        batch: &mut B::Batch,
+        ids: B::View<'_>,
+        weight: &WeightMatrix<B>,
+        out: B::View<'_>,
+        rows: u32,
+        dim: u32,
+        vocab: u32,
+        scale: f32,
+    ) -> Result<()> {
+        match weight {
+            WeightMatrix::DenseBf16(buffer) => self
+                .kernels
+                .embed_gather_scaled(batch, ids, buffer.view(), out, rows, dim, vocab, scale)
+                .map_err(Into::into),
+            WeightMatrix::AffineQuant(weight) => self
+                .kernels
+                .embed_lookup_quantized(batch, ids, weight.as_view(), out, rows, scale)
+                .map_err(Into::into),
+        }
+    }
+
     /// Clears all entries from the cross-request state prefix KV cache, freeing their GPU buffers.
     pub fn clear_state_kv_cache(&self) {
         if let Ok(mut rt) = self.scratch.lock() {
@@ -876,7 +1018,33 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 "state and question token IDs must not be empty".to_owned(),
             ));
         }
-        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids])?;
+        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], false)?;
+        let width = self.config.text.hidden_size;
+        let last = hidden
+            .len()
+            .checked_sub(width)
+            .ok_or_else(|| StrandsDeciderError::InvalidRequest("empty hidden output".to_owned()))?;
+        Ok(hidden[last..].to_vec())
+    }
+
+    /// Runs a question sequence while retaining its KV rows for append-only single-token decode.
+    ///
+    /// The first call may use the existing batched question path to seed the cache. Subsequent
+    /// calls with one appended token reuse all earlier question K/V rows without recomputation.
+    ///
+    /// # Errors
+    /// Returns [`StrandsDeciderError`] when either sequence is empty or GPU execution fails.
+    pub fn forward_hidden_with_state_prefix_incremental(
+        &self,
+        state_ids: &[u32],
+        question_ids: &[u32],
+    ) -> Result<Vec<bf16>> {
+        if state_ids.is_empty() || question_ids.is_empty() {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "state and question token IDs must not be empty".to_owned(),
+            ));
+        }
+        let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], true)?;
         let width = self.config.text.hidden_size;
         let last = hidden
             .len()
@@ -901,10 +1069,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let input = self.dev.buffer_from_slice(hidden)?;
         let output = self.dev.alloc_buffer(vocab * 2, Placement::Host)?;
         let mut batch = self.dev.begin_batch()?;
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             &mut batch,
             input.view(),
-            self.embed_tokens.view(),
+            &self.embed_tokens,
             output.view(),
             1,
             u32::try_from(vocab).map_err(|_| {
@@ -922,6 +1090,49 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .iter()
             .map(|&raw| bf16::from_le_bytes(raw).to_f32())
             .collect())
+    }
+
+    /// Computes the greedy next token fully on the GPU and copies only its four-byte ID back.
+    ///
+    /// # Errors
+    /// Returns [`StrandsDeciderError`] when the hidden width is invalid or GPU execution fails.
+    pub fn greedy_token_from_hidden(&self, hidden: &[bf16]) -> Result<u32> {
+        let d = self.config.text.hidden_size;
+        if hidden.len() != d {
+            return Err(StrandsDeciderError::InvalidRequest(format!(
+                "hidden state width {} does not match model width {d}",
+                hidden.len()
+            )));
+        }
+        let vocab = self.config.text.vocab_size;
+        let input = self.dev.buffer_from_slice(hidden)?;
+        let logits = self.dev.alloc_buffer(vocab * 2, Placement::Device)?;
+        let token_id = self.dev.alloc_buffer(4, Placement::Host)?;
+        let mut batch = self.dev.begin_batch()?;
+        self.encode_weight_linear(
+            &mut batch,
+            input.view(),
+            &self.embed_tokens,
+            logits.view(),
+            1,
+            u32::try_from(vocab).map_err(|_| {
+                StrandsDeciderError::InvalidRequest("vocabulary size exceeds u32".to_owned())
+            })?,
+            u32::try_from(d).map_err(|_| {
+                StrandsDeciderError::InvalidRequest("hidden size exceeds u32".to_owned())
+            })?,
+        )?;
+        batch.barrier()?;
+        self.kernels.argmax_bf16(
+            &mut batch,
+            logits.view(),
+            token_id.view(),
+            u32::try_from(vocab).map_err(|_| {
+                StrandsDeciderError::InvalidRequest("vocabulary size exceeds u32".to_owned())
+            })?,
+        )?;
+        batch.commit_and_wait()?;
+        token_id.read_scalar::<u32>(0).map_err(Into::into)
     }
 
     /// Evaluates a System-One [`DecideRequest`] end-to-end and returns calibrated probabilities,
@@ -1006,7 +1217,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         question_ids: &[&[u32]],
         option_counts: &[usize],
     ) -> Result<Vec<Vec<f64>>> {
-        let (final_hidden, _) = self.forward_with_cache(state_ids, images, question_ids)?;
+        let (final_hidden, _) = self.forward_with_cache(state_ids, images, question_ids, false)?;
         let d = self.config.text.hidden_size;
         let mut out = Vec::with_capacity(question_ids.len());
         for (idx, &n_opts) in option_counts.iter().enumerate() {
@@ -1032,7 +1243,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .iter()
             .map(|q| q.question_ids.as_slice())
             .collect();
-        self.forward_with_cache(&rendered.state_ids, &rendered.images, &q_slices)
+        self.forward_with_cache(&rendered.state_ids, &rendered.images, &q_slices, false)
     }
 
     fn forward_with_cache(
@@ -1040,6 +1251,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         state_ids: &[u32],
         images: &[PreparedImage],
         questions: &[&[u32]],
+        incremental: bool,
     ) -> Result<(Vec<bf16>, bool)> {
         if !images.is_empty() && self.vision.is_none() {
             return Err(StrandsDeciderError::InvalidRequest(
@@ -1049,7 +1261,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
 
         let cache_key = StateCacheKey::compute(state_ids, images);
         if let Some(hidden) =
-            self.try_forward_from_cached_state(&cache_key, state_ids.len(), questions)?
+            self.try_forward_from_cached_state(&cache_key, state_ids.len(), questions, incremental)?
         {
             return Ok((hidden, true));
         }
@@ -1117,6 +1329,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         cache_key: &StateCacheKey,
         s_state: usize,
         questions: &[&[u32]],
+        incremental: bool,
     ) -> Result<Option<Vec<bf16>>> {
         let num_q = questions.len();
         let total_q: usize = questions.iter().map(|q| q.len()).sum();
@@ -1136,6 +1349,23 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         })?;
         if !rt.state_kv.entries.contains_key(cache_key) {
             return Ok(None);
+        }
+
+        let incremental_q_len = rt
+            .decode_kv
+            .as_ref()
+            .filter(|decode| decode.key == *cache_key && decode.q_len + 1 == total_q)
+            .map(|decode| decode.q_len);
+        if incremental
+            && num_q == 1
+            && let Some(old_q_len) = incremental_q_len
+        {
+            return self.forward_incremental_from_cached_state(
+                &mut rt,
+                cache_key,
+                s_state,
+                questions[0][old_q_len],
+            );
         }
 
         let mut q_all_ids = Vec::with_capacity(total_q);
@@ -1179,22 +1409,39 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         rt.text
             .ensure_capacity(dev, tc, self.vision.is_some(), total_q, num_q)?;
 
+        let seed_decode = incremental
+            && total_q <= 2048
+            && !rt
+                .decode_kv
+                .as_ref()
+                .is_some_and(|decode| decode.key == *cache_key && decode.q_len == total_q);
+        if seed_decode {
+            let capacity = total_q.saturating_add(256).next_power_of_two().max(512);
+            rt.decode_kv = Some(DecodeKv::allocate(dev, tc, cache_key.clone(), capacity)?);
+        }
+
         let RuntimeScratch {
             rope,
             text: ts,
             state_kv,
+            decode_kv,
             ..
         } = &mut *rt;
         let Some(cached) = state_kv.get(cache_key) else {
             return Ok(None);
         };
+        let decode = if seed_decode {
+            decode_kv.as_mut()
+        } else {
+            None
+        };
 
         let mut batch = dev.begin_batch()?;
 
-        self.kernels.embed_gather_scaled(
+        self.encode_weight_embedding(
             &mut batch,
             q_ids_buf.view(),
-            self.embed_tokens.view(),
+            &self.embed_tokens,
             ts.hidden.view(),
             total_q as u32,
             d as u32,
@@ -1207,10 +1454,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             ts.ple_ctx.as_ref(),
             ts.ple_layer_major.as_ref(),
         ) {
-            self.kernels.embed_gather_scaled(
+            self.encode_weight_embedding(
                 &mut batch,
                 q_ids_buf.view(),
-                ple_w.embed_tokens_per_layer.view(),
+                &ple_w.embed_tokens_per_layer,
                 tok_ple.view(),
                 total_q as u32,
                 (num_layers * ple_dim) as u32,
@@ -1218,10 +1465,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 (ple_dim as f32).sqrt(),
             )?;
             batch.barrier()?;
-            self.kernels.linear_bf16(
+            self.encode_weight_linear(
                 &mut batch,
                 ts.hidden.view(),
-                ple_w.per_layer_model_projection.view(),
+                &ple_w.per_layer_model_projection,
                 ctx_ple.view(),
                 total_q as u32,
                 (num_layers * ple_dim) as u32,
@@ -1293,6 +1540,24 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 s_state as u32,
                 total_q as u32,
             )?;
+            if let Some(decode) = decode.as_ref() {
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    kq_dst,
+                    decode.k[l].view(),
+                    total_q as u32,
+                    (layer.kv_heads * layer.head_dim) as u32,
+                    0,
+                )?;
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    vq_dst,
+                    decode.v[l].view(),
+                    total_q as u32,
+                    (layer.kv_heads * layer.head_dim) as u32,
+                    0,
+                )?;
+            }
         }
 
         // Exact last-token slice (`total_q -> Q`) + KV-shared layers (`first_shared..num_layers`)
@@ -1387,7 +1652,269 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.commit_and_wait()?;
 
+        if let Some(decode) = decode {
+            decode.q_len = total_q;
+        }
+
         let bytes = &ts.out_host.as_bytes()?[..num_q * d * 2];
+        Ok(Some(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_le_bytes(b))
+                .collect(),
+        ))
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    fn forward_incremental_from_cached_state(
+        &self,
+        rt: &mut RuntimeScratch<B>,
+        cache_key: &StateCacheKey,
+        s_state: usize,
+        token_id: u32,
+    ) -> Result<Option<Vec<bf16>>> {
+        let tc = &self.config.text;
+        let d = tc.hidden_size;
+        let num_layers = tc.num_hidden_layers;
+        let first_shared = tc.first_kv_shared_layer();
+        let ple_dim = tc.hidden_size_per_layer_input;
+        let eps = tc.rms_norm_eps;
+        let Some(cached) = rt.state_kv.get(cache_key) else {
+            return Ok(None);
+        };
+        let Some(decode) = rt.decode_kv.as_mut() else {
+            return Ok(None);
+        };
+        let old_q_len = decode.q_len;
+        let new_q_len = old_q_len.saturating_add(1);
+        if new_q_len > decode.capacity {
+            return Ok(None);
+        }
+
+        let dev = self.dev.as_ref();
+        rt.rope
+            .ensure_capacity(dev, tc, s_state.saturating_add(new_q_len))?;
+        rt.text
+            .ensure_capacity(dev, tc, self.vision.is_some(), 1, 1)?;
+        let ids_buf = dev.device_buffer_from_slice(&[token_id])?;
+        let pos_buf = dev.device_buffer_from_slice(&[(s_state + old_q_len) as u32])?;
+        let owner_buf = dev.device_buffer_from_slice(&[0_u32])?;
+        let starts_buf = dev.device_buffer_from_slice(&[0_u32])?;
+        let full_lens_buf = dev.device_buffer_from_slice(&[new_q_len as u32])?;
+        let (state_start, q_start, state_window_len, q_window_len) =
+            sliding_window_bounds(s_state, new_q_len, GEMMA4_SLIDING_WINDOW);
+        let sliding_lens_buf = dev.device_buffer_from_slice(&[q_window_len as u32])?;
+
+        let RuntimeScratch {
+            rope,
+            text: ts,
+            decode_kv,
+            ..
+        } = rt;
+        let Some(decode) = decode_kv.as_mut() else {
+            return Ok(None);
+        };
+        let mut batch = dev.begin_batch()?;
+        self.encode_weight_embedding(
+            &mut batch,
+            ids_buf.view(),
+            &self.embed_tokens,
+            ts.hidden.view(),
+            1,
+            d as u32,
+            tc.vocab_size as u32,
+            (d as f32).sqrt(),
+        )?;
+        if let (Some(ple_w), Some(tok_ple), Some(ctx_ple), Some(layer_ple)) = (
+            &self.ple,
+            ts.ple_tok.as_ref(),
+            ts.ple_ctx.as_ref(),
+            ts.ple_layer_major.as_ref(),
+        ) {
+            self.encode_weight_embedding(
+                &mut batch,
+                ids_buf.view(),
+                &ple_w.embed_tokens_per_layer,
+                tok_ple.view(),
+                1,
+                (num_layers * ple_dim) as u32,
+                tc.vocab_size_per_layer_input as u32,
+                (ple_dim as f32).sqrt(),
+            )?;
+            batch.barrier()?;
+            self.encode_weight_linear(
+                &mut batch,
+                ts.hidden.view(),
+                &ple_w.per_layer_model_projection,
+                ctx_ple.view(),
+                1,
+                (num_layers * ple_dim) as u32,
+                d as u32,
+            )?;
+            batch.barrier()?;
+            self.kernels.ple_combine(
+                &mut batch,
+                ctx_ple.view(),
+                tok_ple.view(),
+                ple_w.per_layer_projection_norm.view(),
+                layer_ple.view(),
+                1,
+                num_layers as u32,
+                ple_dim as u32,
+                eps,
+                (d as f32).powf(-0.5),
+            )?;
+        }
+        batch.barrier()?;
+
+        for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
+            let (cos_v, sin_v) = match layer.attn_type {
+                LayerAttentionType::SlidingAttention => (rope.sl_cos.view(), rope.sl_sin.view()),
+                LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
+            };
+            let width = layer.kv_heads * layer.head_dim;
+            let slot = old_q_len.saturating_mul(width).saturating_mul(2);
+            let k_slot = decode.k[l].slice(slot, width.saturating_mul(2))?;
+            let v_slot = decode.v[l].slice(slot, width.saturating_mul(2))?;
+            let (k_state, v_state, k_q_all, v_q_all, state_len, q_lens) =
+                if layer.attn_type == LayerAttentionType::SlidingAttention {
+                    let state_offset = state_start.saturating_mul(width).saturating_mul(2);
+                    let state_bytes = state_window_len.saturating_mul(width).saturating_mul(2);
+                    let q_offset = q_start.saturating_mul(width).saturating_mul(2);
+                    let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
+                    (
+                        cached.k[l].slice(state_offset, state_bytes)?,
+                        cached.v[l].slice(state_offset, state_bytes)?,
+                        decode.k[l].slice(q_offset, q_bytes)?,
+                        decode.v[l].slice(q_offset, q_bytes)?,
+                        state_window_len as u32,
+                        sliding_lens_buf.view(),
+                    )
+                } else {
+                    (
+                        cached.k[l].view(),
+                        cached.v[l].view(),
+                        decode.k[l].view(),
+                        decode.v[l].view(),
+                        s_state as u32,
+                        full_lens_buf.view(),
+                    )
+                };
+            let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
+                (Some(layer_ple), Some(ple_gate)) => Some((
+                    layer_ple.slice(l * ple_dim * 2, ple_dim * 2)?,
+                    ple_gate.view(),
+                )),
+                _ => None,
+            };
+            self.encode_non_shared_layer_incremental(
+                &mut batch,
+                layer,
+                ts.hidden.view(),
+                ts.norm.view(),
+                ts.qkv.view(),
+                ts.q.view(),
+                k_state,
+                v_state,
+                k_slot,
+                v_slot,
+                k_q_all,
+                v_q_all,
+                ts.attn_out.view(),
+                ts.o_out.view(),
+                ts.gate_up.view(),
+                ts.ff_mid.view(),
+                pos_buf.view(),
+                owner_buf.view(),
+                starts_buf.view(),
+                q_lens,
+                cos_v,
+                sin_v,
+                ple_view,
+                state_len,
+                new_q_len as u32,
+            )?;
+        }
+
+        for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
+            let (cos_v, sin_v, ks_src, vs_src, kq_src, vq_src, state_len, q_lens) =
+                match layer.attn_type {
+                    LayerAttentionType::SlidingAttention => {
+                        let (hd, kvh, _) = tc.layer_attn_dims(cached.sl_state_src);
+                        let width = kvh.saturating_mul(hd);
+                        let state_offset = state_start.saturating_mul(width).saturating_mul(2);
+                        let state_bytes = state_window_len.saturating_mul(width).saturating_mul(2);
+                        let q_offset = q_start.saturating_mul(width).saturating_mul(2);
+                        let q_bytes = q_window_len.saturating_mul(width).saturating_mul(2);
+                        (
+                            rope.sl_cos.view(),
+                            rope.sl_sin.view(),
+                            cached.k[cached.sl_state_src].slice(state_offset, state_bytes)?,
+                            cached.v[cached.sl_state_src].slice(state_offset, state_bytes)?,
+                            decode.k[cached.sl_state_src].slice(q_offset, q_bytes)?,
+                            decode.v[cached.sl_state_src].slice(q_offset, q_bytes)?,
+                            state_window_len as u32,
+                            sliding_lens_buf.view(),
+                        )
+                    }
+                    LayerAttentionType::FullAttention => (
+                        rope.fl_cos.view(),
+                        rope.fl_sin.view(),
+                        cached.k[cached.fl_state_src].view(),
+                        cached.v[cached.fl_state_src].view(),
+                        decode.k[cached.fl_state_src].view(),
+                        decode.v[cached.fl_state_src].view(),
+                        s_state as u32,
+                        full_lens_buf.view(),
+                    ),
+                };
+            let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
+                (Some(layer_ple), Some(ple_gate)) => Some((
+                    layer_ple.slice(l * ple_dim * 2, ple_dim * 2)?,
+                    ple_gate.view(),
+                )),
+                _ => None,
+            };
+            self.encode_shared_layer_incremental(
+                &mut batch,
+                layer,
+                ts.hidden.view(),
+                ts.norm.view(),
+                ts.q.view(),
+                ks_src,
+                vs_src,
+                kq_src,
+                vq_src,
+                ts.attn_out.view(),
+                ts.o_out.view(),
+                ts.gate_up.view(),
+                ts.ff_mid.view(),
+                pos_buf.view(),
+                owner_buf.view(),
+                starts_buf.view(),
+                q_lens,
+                cos_v,
+                sin_v,
+                ple_view,
+                state_len,
+                new_q_len as u32,
+            )?;
+        }
+
+        self.kernels.rmsnorm(
+            &mut batch,
+            ts.hidden.view(),
+            Some(self.final_norm.view()),
+            ts.out_host.view(),
+            1,
+            d as u32,
+            eps,
+        )?;
+        batch.commit_and_wait()?;
+        decode.q_len = new_q_len;
+        let bytes = &ts.out_host.as_bytes()?[..d * 2];
         Ok(Some(
             bytes
                 .as_chunks::<2>()
@@ -1475,6 +2002,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             text: ts,
             vision: vis_scratch,
             state_kv,
+            ..
         } = &mut *rt;
 
         let pending_cache = if store_state_kv
@@ -1492,10 +2020,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let mut batch = dev.begin_batch()?;
 
         // 1. Text token embeddings + optional Vision Tower scatter
-        self.kernels.embed_gather_scaled(
+        self.encode_weight_embedding(
             &mut batch,
             ids_buf.view(),
-            self.embed_tokens.view(),
+            &self.embed_tokens,
             ts.hidden.view(),
             total_s as u32,
             d as u32,
@@ -1524,20 +2052,20 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             ts.ple_ctx.as_ref(),
             ts.ple_layer_major.as_ref(),
         ) {
-            self.kernels.embed_gather_scaled(
+            self.encode_weight_embedding(
                 &mut batch,
                 ids_buf.view(),
-                ple_w.embed_tokens_per_layer.view(),
+                &ple_w.embed_tokens_per_layer,
                 tok_ple.view(),
                 total_s as u32,
                 (num_layers * ple_dim) as u32,
                 tc.vocab_size_per_layer_input as u32,
                 (ple_dim as f32).sqrt(),
             )?;
-            self.kernels.linear_bf16(
+            self.encode_weight_linear(
                 &mut batch,
                 ts.hidden.view(),
-                ple_w.per_layer_model_projection.view(),
+                &ple_w.per_layer_model_projection,
                 ctx_ple.view(),
                 total_s as u32,
                 (num_layers * ple_dim) as u32,
@@ -1833,6 +2361,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             text: ts,
             vision: vis_scratch,
             state_kv,
+            ..
         } = &mut *rt;
 
         let pending_cache = if store_state_kv
@@ -1852,10 +2381,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         // ===================================================================
         // PASS 1: Fused Shared State + Batched Questions (`0..first_shared`)
         // ===================================================================
-        self.kernels.embed_gather_scaled(
+        self.encode_weight_embedding(
             &mut batch,
             all_ids_buf.view(),
-            self.embed_tokens.view(),
+            &self.embed_tokens,
             ts.hidden.view(),
             total_s as u32,
             d as u32,
@@ -1883,20 +2412,20 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             ts.ple_ctx.as_ref(),
             ts.ple_layer_major.as_ref(),
         ) {
-            self.kernels.embed_gather_scaled(
+            self.encode_weight_embedding(
                 &mut batch,
                 all_ids_buf.view(),
-                ple_w.embed_tokens_per_layer.view(),
+                &ple_w.embed_tokens_per_layer,
                 tok_ple.view(),
                 total_s as u32,
                 (num_layers * ple_dim) as u32,
                 tc.vocab_size_per_layer_input as u32,
                 (ple_dim as f32).sqrt(),
             )?;
-            self.kernels.linear_bf16(
+            self.encode_weight_linear(
                 &mut batch,
                 ts.hidden.view(),
-                ple_w.per_layer_model_projection.view(),
+                &ple_w.per_layer_model_projection,
                 ctx_ple.view(),
                 total_s as u32,
                 (num_layers * ple_dim) as u32,
@@ -2126,10 +2655,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
 
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             B::reborrow(norm_buf),
-            qkv_proj.view(),
+            qkv_proj,
             B::reborrow(qkv_buf),
             seq_len,
             qkv_dim,
@@ -2194,6 +2723,116 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
     }
 
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn encode_non_shared_layer_incremental(
+        &self,
+        batch: &mut B::Batch,
+        layer: &DeciderLayer<B>,
+        hidden: B::View<'_>,
+        norm_buf: B::View<'_>,
+        qkv_buf: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_state: B::View<'_>,
+        v_state: B::View<'_>,
+        k_q_slot: B::View<'_>,
+        v_q_slot: B::View<'_>,
+        k_q_all: B::View<'_>,
+        v_q_all: B::View<'_>,
+        attn_out: B::View<'_>,
+        o_out: B::View<'_>,
+        gate_up: B::View<'_>,
+        ff_mid: B::View<'_>,
+        pos_ids: B::View<'_>,
+        q_owner: B::View<'_>,
+        q_starts: B::View<'_>,
+        q_lens: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        ple_view: Option<(B::View<'_>, B::View<'_>)>,
+        state_len: u32,
+        _q_len: u32,
+    ) -> Result<()> {
+        let tc = &self.config.text;
+        let d = tc.hidden_size as u32;
+        let n_heads = tc.num_attention_heads as u32;
+        let kv_heads = layer.kv_heads as u32;
+        let hd = layer.head_dim as u32;
+        let eps = tc.rms_norm_eps;
+        let AttnProj::FusedQkv {
+            qkv_proj,
+            k_norm,
+            k_eq_v,
+        } = &layer.attn_proj
+        else {
+            return Err(StrandsDeciderError::Config(
+                "non-shared layer missing fused QKV weight".to_owned(),
+            ));
+        };
+        let qkv_dim = (n_heads + if *k_eq_v { kv_heads } else { 2 * kv_heads }) * hd;
+
+        self.kernels.rmsnorm(
+            batch,
+            B::reborrow(hidden),
+            Some(layer.input_layernorm.view()),
+            B::reborrow(norm_buf),
+            1,
+            d,
+            eps,
+        )?;
+        batch.barrier()?;
+        self.encode_weight_linear(batch, norm_buf, qkv_proj, qkv_buf, 1, qkv_dim, d)?;
+        batch.barrier()?;
+        self.kernels.qkv_norm_rope_split(
+            batch,
+            qkv_buf,
+            layer.q_norm.view(),
+            k_norm.view(),
+            pos_ids,
+            cos_tbl,
+            sin_tbl,
+            B::reborrow(q_buf),
+            k_q_slot,
+            v_q_slot,
+            QkvNormRopeSplitParams {
+                s: 1,
+                n_heads,
+                kv_heads,
+                head_dim: hd,
+                k_eq_v: u32::from(*k_eq_v),
+                eps,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )?;
+        batch.barrier()?;
+        self.kernels.shared_prefix_sdpa(
+            batch,
+            q_buf,
+            k_state,
+            v_state,
+            k_q_all,
+            v_q_all,
+            q_owner,
+            q_starts,
+            q_lens,
+            B::reborrow(attn_out),
+            SharedPrefixSdpaParams {
+                total_q_tokens: 1,
+                state_len,
+                n_heads,
+                kv_heads,
+                head_dim: hd,
+                scale: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )?;
+        batch.barrier()?;
+        self.encode_post_attn_ffn_ple(
+            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
     fn encode_shared_layer_single(
         &self,
         batch: &mut B::Batch,
@@ -2237,10 +2876,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             eps,
         )?;
         batch.barrier()?;
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             B::reborrow(norm_buf),
-            q_proj.view(),
+            q_proj,
             B::reborrow(q_buf),
             1,
             q_dim,
@@ -2288,6 +2927,97 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
 
+        self.encode_post_attn_ffn_ple(
+            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn encode_shared_layer_incremental(
+        &self,
+        batch: &mut B::Batch,
+        layer: &DeciderLayer<B>,
+        hidden: B::View<'_>,
+        norm_buf: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_state: B::View<'_>,
+        v_state: B::View<'_>,
+        k_q_all: B::View<'_>,
+        v_q_all: B::View<'_>,
+        attn_out: B::View<'_>,
+        o_out: B::View<'_>,
+        gate_up: B::View<'_>,
+        ff_mid: B::View<'_>,
+        pos_ids: B::View<'_>,
+        q_owner: B::View<'_>,
+        q_starts: B::View<'_>,
+        q_lens: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        ple_view: Option<(B::View<'_>, B::View<'_>)>,
+        state_len: u32,
+        _q_len: u32,
+    ) -> Result<()> {
+        let tc = &self.config.text;
+        let d = tc.hidden_size as u32;
+        let n_heads = tc.num_attention_heads as u32;
+        let kv_heads = layer.kv_heads as u32;
+        let hd = layer.head_dim as u32;
+        let q_dim = n_heads * hd;
+        let eps = tc.rms_norm_eps;
+        let AttnProj::SharedQOnly { q_proj } = &layer.attn_proj else {
+            return Err(StrandsDeciderError::Config(
+                "shared layer missing Q-only weight".to_owned(),
+            ));
+        };
+        self.kernels.rmsnorm(
+            batch,
+            B::reborrow(hidden),
+            Some(layer.input_layernorm.view()),
+            B::reborrow(norm_buf),
+            1,
+            d,
+            eps,
+        )?;
+        batch.barrier()?;
+        self.encode_weight_linear(batch, norm_buf, q_proj, q_buf, 1, q_dim, d)?;
+        batch.barrier()?;
+        self.kernels.rmsnorm(
+            batch,
+            B::reborrow(q_buf),
+            Some(layer.q_norm.view()),
+            B::reborrow(q_buf),
+            n_heads,
+            hd,
+            eps,
+        )?;
+        batch.barrier()?;
+        self.kernels
+            .rope_half(batch, q_buf, pos_ids, cos_tbl, sin_tbl, 1, n_heads, hd)?;
+        batch.barrier()?;
+        self.kernels.shared_prefix_sdpa(
+            batch,
+            q_buf,
+            k_state,
+            v_state,
+            k_q_all,
+            v_q_all,
+            q_owner,
+            q_starts,
+            q_lens,
+            B::reborrow(attn_out),
+            SharedPrefixSdpaParams {
+                total_q_tokens: 1,
+                state_len,
+                n_heads,
+                kv_heads,
+                head_dim: hd,
+                scale: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )?;
+        batch.barrier()?;
         self.encode_post_attn_ffn_ple(
             batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
         )
@@ -2351,10 +3081,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         )?;
         batch.barrier()?;
 
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             B::reborrow(norm_buf),
-            qkv_proj.view(),
+            qkv_proj,
             B::reborrow(qkv_buf),
             total_q,
             qkv_dim,
@@ -2485,10 +3215,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             eps,
         )?;
         batch.barrier()?;
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             B::reborrow(norm_buf),
-            q_proj.view(),
+            q_proj,
             B::reborrow(q_buf),
             num_q,
             q_dim,
@@ -2569,10 +3299,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let total_d = seq_len * d;
 
         // Post-attention projection + post_attn_layernorm + fused residual_add + pre_ff_layernorm
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             attn_out,
-            layer.o_proj.view(),
+            &layer.o_proj,
             B::reborrow(o_out),
             seq_len,
             d,
@@ -2603,10 +3333,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
 
         // Fused gate+up projection -> split GeGLU -> down projection -> post_ff_layernorm
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             norm_buf,
-            layer.gate_up_proj.view(),
+            &layer.gate_up_proj,
             B::reborrow(gate_up),
             seq_len,
             inter * 2,
@@ -2616,10 +3346,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         self.kernels
             .geglu_split(batch, gate_up, B::reborrow(ff_mid), seq_len, inter)?;
         batch.barrier()?;
-        self.kernels.linear_bf16(
+        self.encode_weight_linear(
             batch,
             ff_mid,
-            layer.down_proj.view(),
+            &layer.down_proj,
             B::reborrow(o_out),
             seq_len,
             d,
@@ -2647,10 +3377,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
             batch.barrier()?;
 
-            self.kernels.linear_bf16(
+            self.encode_weight_linear(
                 batch,
                 B::reborrow(hidden),
-                lple.input_gate.view(),
+                &lple.input_gate,
                 B::reborrow(ple_gate),
                 seq_len,
                 ple_dim,
@@ -2665,10 +3395,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 seq_len * ple_dim,
             )?;
             batch.barrier()?;
-            self.kernels.linear_bf16(
+            self.encode_weight_linear(
                 batch,
                 ple_gate,
-                lple.projection.view(),
+                &lple.projection,
                 B::reborrow(o_out),
                 seq_len,
                 d,
@@ -2714,6 +3444,223 @@ fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Res
             reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
         }),
     }
+}
+
+fn load_weight_matrix<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    name: &str,
+) -> Result<WeightMatrix<B>> {
+    let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
+    if meta.dtype == StDtype::U32 {
+        return Ok(WeightMatrix::AffineQuant(load_affine_quant(
+            dev, repo, name,
+        )?));
+    }
+    Ok(WeightMatrix::DenseBf16(load_bf16_buf(dev, repo, name)?))
+}
+
+fn load_concat_weight_matrix<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    names: &[&str],
+) -> Result<WeightMatrix<B>> {
+    let all_quant = names.iter().all(|name| {
+        repo.meta(name)
+            .is_some_and(|meta| meta.dtype == StDtype::U32)
+    });
+    if all_quant {
+        let mut parts = Vec::with_capacity(names.len());
+        for &name in names {
+            parts.push(load_affine_quant(dev, repo, name)?);
+        }
+        let compatible = parts.windows(2).all(|pair| {
+            let [left, right] = pair else {
+                return false;
+            };
+            left.in_dim == right.in_dim
+                && left.bits == right.bits
+                && left.group_size == right.group_size
+        });
+        if compatible {
+            let refs: Vec<&QuantWeight<B>> = parts.iter().collect();
+            return Ok(WeightMatrix::AffineQuant(QuantWeight::concat_rows(
+                dev, &refs,
+            )?));
+        }
+    }
+    Ok(WeightMatrix::DenseBf16(load_concat_bf16_buf(
+        dev, repo, names,
+    )?))
+}
+
+fn load_affine_quant<B: Backend>(
+    dev: &B,
+    repo: &SafetensorsRepo,
+    name: &str,
+) -> Result<QuantWeight<B>> {
+    let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
+        name: name.to_owned(),
+        reason: "tensor not found".to_owned(),
+    })?;
+    if meta.dtype != StDtype::U32 || meta.shape.len() != 2 {
+        return Err(StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "MLX affine weight must be a 2D U32 tensor".to_owned(),
+        });
+    }
+    let rows = meta.shape[0];
+    let packed_cols = meta.shape[1];
+    let scale_name = name.replace(".weight", ".scales");
+    let bias_name = name.replace(".weight", ".biases");
+    let scale_meta = repo
+        .meta(&scale_name)
+        .ok_or_else(|| StrandsDeciderError::Weight {
+            name: scale_name.clone(),
+            reason: "missing MLX affine scales".to_owned(),
+        })?;
+    let group_count = scale_meta.shape.get(1).copied().unwrap_or(0);
+    let group_size = 64_usize;
+    let in_dim =
+        group_count
+            .checked_mul(group_size)
+            .ok_or_else(|| StrandsDeciderError::Weight {
+                name: name.to_owned(),
+                reason: "MLX affine input dimension overflow".to_owned(),
+            })?;
+    let bits = packed_cols
+        .checked_mul(32)
+        .and_then(|v| v.checked_div(in_dim.max(1)))
+        .ok_or_else(|| StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "invalid MLX affine dimensions".to_owned(),
+        })?;
+    if !matches!(bits, 4 | 5 | 6 | 8)
+        || rows
+            .checked_mul(packed_cols)
+            .is_none_or(|n| n.checked_mul(4) != Some(meta.len_bytes))
+        || in_dim == 0
+        || !in_dim.is_multiple_of(group_size)
+    {
+        return Err(StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: format!("unsupported MLX affine shape or bits={bits}"),
+        });
+    }
+    let (_, raw) = repo.read_vec(name)?;
+    let (weight_bytes, stored_bits) = if bits == 5 {
+        (
+            repack_affine_5_to_8(&raw, rows, packed_cols, in_dim)?,
+            8_u32,
+        )
+    } else {
+        (raw, bits as u32)
+    };
+    let w_q = dev.buffer_from_slice(&weight_bytes)?;
+    let scales = load_bf16_buf(dev, repo, &scale_name)?;
+    let biases = load_bf16_buf(dev, repo, &bias_name)?;
+    let expected_groups =
+        rows.checked_mul(group_count)
+            .ok_or_else(|| StrandsDeciderError::Weight {
+                name: name.to_owned(),
+                reason: "MLX affine scale shape overflow".to_owned(),
+            })?;
+    if scales.len_bytes() != expected_groups * 2 || biases.len_bytes() != expected_groups * 2 {
+        return Err(StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "MLX affine scales/biases shape mismatch".to_owned(),
+        });
+    }
+    Ok(QuantWeight {
+        w_q,
+        scales,
+        biases,
+        out_dim: u32::try_from(rows).map_err(|_| StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "row count exceeds u32".to_owned(),
+        })?,
+        in_dim: u32::try_from(in_dim).map_err(|_| StrandsDeciderError::Weight {
+            name: name.to_owned(),
+            reason: "input width exceeds u32".to_owned(),
+        })?,
+        bits: stored_bits,
+        group_size: u32::try_from(group_size).unwrap_or(64),
+    })
+}
+
+fn repack_affine_5_to_8(
+    raw: &[u8],
+    rows: usize,
+    packed_cols: usize,
+    in_dim: usize,
+) -> Result<Vec<u8>> {
+    let expected = rows
+        .checked_mul(packed_cols)
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| StrandsDeciderError::Weight {
+            name: "affine-5".to_owned(),
+            reason: "packed weight size overflow".to_owned(),
+        })?;
+    if raw.len() != expected {
+        return Err(StrandsDeciderError::Weight {
+            name: "affine-5".to_owned(),
+            reason: "packed weight size mismatch".to_owned(),
+        });
+    }
+    let mut out = vec![0_u8; rows * in_dim];
+    for row in 0..rows {
+        let words = &raw[row * packed_cols * 4..(row + 1) * packed_cols * 4];
+        for col in 0..in_dim {
+            out[row * in_dim + col] = read_packed_quant(words, packed_cols, col, 5)?;
+        }
+    }
+    Ok(out)
+}
+
+fn read_packed_quant(raw: &[u8], packed_cols: usize, col: usize, bits: usize) -> Result<u8> {
+    if !matches!(bits, 4 | 5 | 6 | 8) {
+        return Err(StrandsDeciderError::Weight {
+            name: "affine".to_owned(),
+            reason: format!("unsupported quantization width {bits}"),
+        });
+    }
+    let bit = col
+        .checked_mul(bits)
+        .ok_or_else(|| StrandsDeciderError::Weight {
+            name: "affine".to_owned(),
+            reason: "packed bit offset overflow".to_owned(),
+        })?;
+    let word = bit / 32;
+    let shift = bit % 32;
+    let word_at = |idx: usize| -> Result<u32> {
+        if idx >= packed_cols {
+            return Err(StrandsDeciderError::Weight {
+                name: "affine".to_owned(),
+                reason: "packed word out of bounds".to_owned(),
+            });
+        }
+        let start = idx * 4;
+        let bytes = raw
+            .get(start..start + 4)
+            .ok_or_else(|| StrandsDeciderError::Weight {
+                name: "affine".to_owned(),
+                reason: "packed word truncated".to_owned(),
+            })?;
+        Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
+            StrandsDeciderError::Weight {
+                name: "affine".to_owned(),
+                reason: "packed word truncated".to_owned(),
+            }
+        })?))
+    };
+    let mut value = word_at(word)? >> shift;
+    if shift + bits > 32 {
+        value |= word_at(word + 1)? << (32 - shift);
+    }
+    Ok((value & ((1_u32 << bits) - 1)) as u8)
 }
 
 /// Concatenates multiple row-major BF16/F32 weight matrices along axis 0 into a single contiguous
@@ -2870,7 +3817,10 @@ fn decode_affine_bf16(
 mod tests {
     use half::bf16;
 
-    use super::{CachedStateKv, StateCacheKey, StateKvCache};
+    use super::{
+        CachedStateKv, StateCacheKey, StateKvCache, read_packed_quant, repack_affine_5_to_8,
+        sliding_window_bounds,
+    };
     use crate::vision::PreparedImage;
 
     fn dummy_entry(bytes: usize) -> CachedStateKv<()> {
@@ -2944,5 +3894,46 @@ mod tests {
         cache.clear();
         assert_eq!(cache.entries.len(), 0);
         assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn test_should_unpack_mlx_affine_4_5_6_8_bit_rows_without_loss() {
+        for bits in [4_usize, 5, 6, 8] {
+            let in_dim = 64_usize;
+            let packed_cols = in_dim * bits / 32;
+            let mut words = vec![0_u32; packed_cols];
+            let mut expected = Vec::with_capacity(in_dim);
+            for col in 0..in_dim {
+                let value = ((col * 13 + 3) & ((1_usize << bits) - 1)) as u8;
+                expected.push(value);
+                let bit = col * bits;
+                for offset in 0..bits {
+                    if (value >> offset) & 1 != 0 {
+                        words[(bit + offset) / 32] |= 1_u32 << ((bit + offset) % 32);
+                    }
+                }
+            }
+            let raw: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let actual: Vec<u8> = (0..in_dim)
+                .map(|col| read_packed_quant(&raw, packed_cols, col, bits).unwrap_or(0))
+                .collect();
+            assert_eq!(actual, expected, "bits={bits}");
+            if bits == 5 {
+                assert_eq!(
+                    repack_affine_5_to_8(&raw, 1, packed_cols, in_dim).ok(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_sliding_window_keeps_exact_trailing_512_positions() {
+        assert_eq!(sliding_window_bounds(128, 1, 512), (0, 0, 128, 1));
+        assert_eq!(sliding_window_bounds(512, 1, 512), (1, 0, 511, 1));
+        assert_eq!(sliding_window_bounds(256, 257, 512), (1, 0, 255, 257));
+        assert_eq!(sliding_window_bounds(16, 600, 512), (16, 88, 0, 512));
+        let (_, _, state_len, question_len) = sliding_window_bounds(700, 300, 512);
+        assert_eq!(state_len + question_len, 512);
     }
 }

@@ -5,6 +5,7 @@
 //! NAX; `TENSA_OPS_CUDA_BUNDLE` on CUDA SM80+ Tensor Cores), while Gemma 4 Decider's fused
 //! QKV/PLE/SDPA/Vision kernels live in `gemma4_decider.{metal,cu}`.
 
+use qwen4_rs_backend::{EmbedParams, Qwen4Backend, Qwen4Kernels};
 use tensa_core::{
     Backend, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
 };
@@ -19,7 +20,7 @@ use crate::params::{
 
 /// Backend extension loading both the Gemma 4 Decider kernel library and shared `tensa-ops`
 /// dense BF16 GEMM/GEMV library on Metal and CUDA.
-pub trait StrandsDeciderBackend: Backend {
+pub trait StrandsDeciderBackend: Backend + Qwen4Backend {
     /// Loads the crate's Gemma 4 Decider shader/kernel library on this GPU device.
     ///
     /// # Errors
@@ -99,6 +100,7 @@ mod cuda_impl {
 /// Compiled GPU kernels for Gemma 4 Strands Decider v2 (text decoder + vision tower).
 pub struct Gemma4DeciderKernels<B: Backend> {
     is_cuda: bool,
+    quant: Qwen4Kernels<B>,
     // Shared `tensa-ops` dense BF16 GEMV/GEMM pipelines (Metal 4 NAX & CUDA SM80+ Tensor Cores)
     bf16_gemv: B::Kernel,
     bf16_gemv_nr2: Option<B::Kernel>,
@@ -164,9 +166,11 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
     pub fn load(dev: &B) -> CoreResult<Self> {
         let ops = dev.load_tensa_ops_library()?;
         let lib = dev.load_gemma4_decider_library()?;
+        let quant = Qwen4Kernels::load(dev)?;
         let has_matrix_units = dev.caps().has_matrix_units;
         Ok(Self {
             is_cuda: dev.is_cuda_backend(),
+            quant,
             bf16_gemv: ops.kernel("bf16_gemv")?,
             bf16_gemv_nr2: lib.kernel("bf16_gemv_nr2").ok(),
             bf16_gemv_smallm: ops.kernel("bf16_gemv_smallm")?,
@@ -235,6 +239,66 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             vision_pool_scale_bf16: lib.kernel("vision_pool_scale_bf16")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Encodes an affine-quantized matrix multiply using the shared Qwen4 3/4/6/8-bit kernels.
+    ///
+    /// # Errors
+    /// Returns the backend error when the quantized dimensions or buffers are invalid.
+    pub fn linear_quantized(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        weight: tensa_core::QuantView<'_, B>,
+        out: B::View<'_>,
+        rows: u32,
+    ) -> CoreResult<()> {
+        self.quant.qmv_or_qmm(batch, x, weight, out, rows)
+    }
+
+    /// Encodes a quantized embedding lookup and applies the model embedding scale in place.
+    ///
+    /// # Errors
+    /// Returns the backend error when the quantized dimensions or buffers are invalid.
+    pub fn embed_lookup_quantized(
+        &self,
+        batch: &mut B::Batch,
+        ids: B::View<'_>,
+        weight: tensa_core::QuantView<'_, B>,
+        out: B::View<'_>,
+        rows: u32,
+        scale: f32,
+    ) -> CoreResult<()> {
+        self.quant.embedding_tile(
+            batch,
+            ids,
+            weight.w_q,
+            weight.scales,
+            weight.biases,
+            B::reborrow(out),
+            EmbedParams {
+                s: rows,
+                d: weight.in_dim,
+                hc: 1,
+                bits: weight.bits,
+                g: weight.group_size,
+            },
+        )?;
+        self.scale_inplace(batch, out, rows.saturating_mul(weight.in_dim), scale)
+    }
+
+    /// Encodes a GPU argmax over BF16 logits and writes the token ID to a four-byte buffer.
+    ///
+    /// # Errors
+    /// Returns the backend error when the vocabulary dimensions or buffers are invalid.
+    pub fn argmax_bf16(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        token_id: B::View<'_>,
+        vocab: u32,
+    ) -> CoreResult<()> {
+        self.quant.argmax_bf16(batch, logits, token_id, 1, vocab)
     }
 
     /// Encodes BF16 matrix multiply `out[m, n] = x[m, k] @ w[n, k]^T` via shared `tensa-ops`
