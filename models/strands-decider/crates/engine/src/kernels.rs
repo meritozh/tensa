@@ -1174,6 +1174,10 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             || params.n_heads != 8
             || !matches!(params.kv_heads, 1 | 2)
             || !matches!(params.head_dim, 256 | 512)
+            // The GQA4/MQA8 single-dispatch kernel keeps K/V in threadgroup memory and is
+            // faster while the attended range fits in the L1-friendly regime. Split-K only
+            // helps once a full-attention prefix is large enough to occupy the wider GPU.
+            || params.state_len <= 1024
         {
             return Ok(false);
         }

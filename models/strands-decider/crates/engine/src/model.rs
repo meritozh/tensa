@@ -453,6 +453,46 @@ struct DecodeKv<Buf> {
     v: Vec<Buf>,
 }
 
+/// Contiguous prefix-plus-question KV storage used by bounded chunked prefill.
+///
+/// Unlike [`DecodeKv`], this scratch keeps the retained state prefix and all appended question
+/// rows in one address space. That lets each 512-token chunk use the normal causal attention
+/// kernel while avoiding one GPU submission per token.
+struct ChunkedPrefillKv<Buf> {
+    k: Vec<Buf>,
+    v: Vec<Buf>,
+    capacity: usize,
+}
+
+impl<Buf> ChunkedPrefillKv<Buf> {
+    fn allocate<B: Backend<Buffer = Buf>>(
+        dev: &B,
+        tc: &Gemma4DeciderTextConfig,
+        prefix_len: usize,
+        question_capacity: usize,
+    ) -> Result<Self> {
+        let first_shared = tc.first_kv_shared_layer();
+        let rows = prefix_len.saturating_add(question_capacity);
+        let mut k = Vec::with_capacity(first_shared);
+        let mut v = Vec::with_capacity(first_shared);
+        for l in 0..first_shared {
+            let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+            let bytes = rows
+                .saturating_mul(kv_heads)
+                .saturating_mul(head_dim)
+                .saturating_mul(2)
+                .max(64);
+            k.push(dev.alloc_buffer(bytes, Placement::Device)?);
+            v.push(dev.alloc_buffer(bytes, Placement::Device)?);
+        }
+        Ok(Self {
+            k,
+            v,
+            capacity: question_capacity,
+        })
+    }
+}
+
 impl<Buf> DecodeKv<Buf> {
     fn allocate<B: Backend<Buffer = Buf>>(
         dev: &B,
@@ -1177,247 +1217,305 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         let rest = token_ids.get(first_len..).ok_or_else(|| {
             StrandsDeciderError::InvalidRequest("token sequence slice is out of bounds".to_owned())
         })?;
-        // Seed a bounded state-prefix cache. Subsequent chunks append into DecodeKv, whose full
-        // attention rows grow contiguously and whose sliding rows use the existing 512-row ring.
+        // Seed a bounded state-prefix cache. The remaining tokens are evaluated in bounded
+        // chunks against one contiguous prefix-plus-question KV arena, avoiding one GPU
+        // submission per token while keeping the peak scratch allocation independent of the
+        // prompt length.
         self.forward_single(prefix, &[], &[], true, true)?;
-        let first_chunk_len = PREFILL_CHUNK_SIZE.min(rest.len());
-        let first_chunk = rest.get(..first_chunk_len).ok_or_else(|| {
-            StrandsDeciderError::InvalidRequest("first prefill chunk is out of bounds".to_owned())
-        })?;
-        let (mut hidden, _) = self.forward_with_cache(prefix, &[], &[first_chunk], true, true)?;
-        let d = self.config.text.hidden_size;
-        let mut output = hidden.split_off(hidden.len().saturating_sub(d));
         let key = StateCacheKey::compute(prefix, &[], true);
-        let remaining = rest.get(first_chunk_len..).ok_or_else(|| {
-            StrandsDeciderError::InvalidRequest(
-                "remaining prefill chunk is out of bounds".to_owned(),
-            )
+        let mut rt = self.scratch.lock().map_err(|_| {
+            StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
         })?;
-        if !remaining.is_empty() {
-            let mut rt = self.scratch.lock().map_err(|_| {
-                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+        let tc = &self.config.text;
+        let dev = self.dev.as_ref();
+        let mut kv = ChunkedPrefillKv::allocate(dev, tc, prefix.len(), rest.len())?;
+        {
+            let cached = rt.state_kv.get(&key).ok_or_else(|| {
+                StrandsDeciderError::Config("chunked state prefix cache is missing".to_owned())
             })?;
-            self.grow_decode_kv(&mut rt, rest.len())?;
-        }
-        for &token_id in remaining {
-            let mut rt = self.scratch.lock().map_err(|_| {
-                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
-            })?;
-            let result = self.forward_incremental_from_cached_state_inner(
-                &mut rt,
-                &key,
-                prefix.len(),
-                token_id,
-                false,
-            )?;
-            if let Some(IncrementalReadout::Hidden(next)) = result {
-                output = next;
-            } else {
-                return Err(StrandsDeciderError::InvalidRequest(
-                    "chunked prefill did not produce a hidden state".to_owned(),
-                ));
+            let mut batch = dev.begin_batch()?;
+            for l in 0..tc.first_kv_shared_layer() {
+                let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+                let width = kv_heads.saturating_mul(head_dim);
+                let row_bytes = width.saturating_mul(2);
+                let source_start = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                    cached.sl_state_start
+                } else {
+                    0
+                };
+                let rows = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                    prefix.len().min(GEMMA4_SLIDING_WINDOW)
+                } else {
+                    prefix.len()
+                };
+                let bytes = rows.saturating_mul(row_bytes);
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    cached.k[l].slice(0, bytes.max(64))?,
+                    kv.k[l].view(),
+                    rows as u32,
+                    width as u32,
+                    source_start as u32,
+                )?;
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    cached.v[l].slice(0, bytes.max(64))?,
+                    kv.v[l].view(),
+                    rows as u32,
+                    width as u32,
+                    source_start as u32,
+                )?;
             }
+            batch.commit_and_wait()?;
         }
-        if let Ok(mut rt) = self.scratch.lock() {
-            rt.decode_kv = None;
-            rt.state_kv.clear();
-        }
+        let output = self.forward_prefill_chunks(&mut rt, prefix.len(), rest, &mut kv)?;
+        rt.state_kv.clear();
+        rt.decode_kv = None;
         Ok(output)
     }
 
-    /// Grows the full-attention portion of the append-only question KV cache without touching
-    /// the bounded text scratch arena. Sliding-attention rows remain a fixed-size ring buffer.
-    fn grow_decode_kv(&self, rt: &mut RuntimeScratch<B>, capacity: usize) -> Result<()> {
-        let Some(old) = rt.decode_kv.take() else {
-            return Ok(());
-        };
-        if old.capacity >= capacity {
-            rt.decode_kv = Some(old);
-            return Ok(());
-        }
-
-        let dev = self.dev.as_ref();
-        let tc = &self.config.text;
-        let old_q_len = old.q_len;
-        let mut grown = DecodeKv::allocate(dev, tc, old.key.clone(), capacity)?;
-        let mut batch = dev.begin_batch()?;
-        for l in 0..tc.first_kv_shared_layer() {
-            let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
-            let width = kv_heads.saturating_mul(head_dim);
-            let rows = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
-                GEMMA4_SLIDING_WINDOW
-            } else {
-                old_q_len
-            };
-            if rows == 0 {
-                continue;
-            }
-            let bytes = rows.saturating_mul(width).saturating_mul(2);
-            self.kernels.scatter_rows(
-                &mut batch,
-                old.k[l].slice(0, bytes.max(64))?,
-                grown.k[l].view(),
-                rows as u32,
-                width as u32,
-                0,
-            )?;
-            self.kernels.scatter_rows(
-                &mut batch,
-                old.v[l].slice(0, bytes.max(64))?,
-                grown.v[l].view(),
-                rows as u32,
-                width as u32,
-                0,
-            )?;
-        }
-        batch.commit_and_wait()?;
-        grown.q_len = old_q_len;
-        rt.decode_kv = Some(grown);
-        Ok(())
-    }
-
-    fn materialize_state_cache(
+    #[allow(clippy::too_many_lines)]
+    fn forward_prefill_chunks(
         &self,
         rt: &mut RuntimeScratch<B>,
-        prefix_key: &StateCacheKey,
-        full_key: &StateCacheKey,
         prefix_len: usize,
-        state_len: usize,
-    ) -> Result<()> {
-        let prefix = rt.state_kv.entries.remove(prefix_key).ok_or_else(|| {
-            StrandsDeciderError::Config("chunked state prefix cache is missing".to_owned())
-        })?;
-        rt.state_kv.total_bytes = rt.state_kv.total_bytes.saturating_sub(prefix.bytes);
-        let decode = rt.decode_kv.take().ok_or_else(|| {
-            StrandsDeciderError::Config("chunked state decode cache is missing".to_owned())
-        })?;
-        let rest_len = state_len.saturating_sub(prefix_len);
-        if decode.q_len != rest_len {
-            return Err(StrandsDeciderError::Config(
-                "chunked state decode cache length mismatch".to_owned(),
+        token_ids: &[u32],
+        kv: &mut ChunkedPrefillKv<B::Buffer>,
+    ) -> Result<Vec<bf16>> {
+        if token_ids.is_empty() || token_ids.len() > kv.capacity {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "chunked prefill token range is invalid".to_owned(),
             ));
         }
-
-        let dev = self.dev.as_ref();
         let tc = &self.config.text;
-        let full = CachedStateKv::allocate(dev, tc, state_len)?;
-        let mut batch = dev.begin_batch()?;
-        for l in 0..tc.first_kv_shared_layer() {
-            let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
-            let width = kv_heads.saturating_mul(head_dim);
-            let row_bytes = width.saturating_mul(2);
-            if tc.layer_types[l] == LayerAttentionType::FullAttention {
-                if prefix_len > 0 {
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        prefix.k[l].slice(0, prefix_len.saturating_mul(row_bytes).max(64))?,
-                        full.k[l].view(),
-                        prefix_len as u32,
-                        width as u32,
-                        0,
-                    )?;
-                }
-                if rest_len > 0 {
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        decode.k[l].slice(0, rest_len.saturating_mul(row_bytes).max(64))?,
-                        full.k[l].view(),
-                        rest_len as u32,
-                        width as u32,
-                        prefix_len as u32,
-                    )?;
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        decode.v[l].slice(0, rest_len.saturating_mul(row_bytes).max(64))?,
-                        full.v[l].view(),
-                        rest_len as u32,
-                        width as u32,
-                        prefix_len as u32,
-                    )?;
-                }
-                if prefix_len > 0 {
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        prefix.v[l].slice(0, prefix_len.saturating_mul(row_bytes).max(64))?,
-                        full.v[l].view(),
-                        prefix_len as u32,
-                        width as u32,
-                        0,
-                    )?;
-                }
-                continue;
+        let d = tc.hidden_size;
+        let num_layers = tc.num_hidden_layers;
+        let first_shared = tc.first_kv_shared_layer();
+        let ple_dim = tc.hidden_size_per_layer_input;
+        let eps = tc.rms_norm_eps;
+        let dev = self.dev.as_ref();
+        let mut processed = 0_usize;
+        let mut output = None;
+
+        while processed < token_ids.len() {
+            let end = token_ids.len().min(processed + PREFILL_CHUNK_SIZE);
+            let chunk = token_ids.get(processed..end).ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest("prefill chunk is out of bounds".to_owned())
+            })?;
+            let chunk_len = chunk.len();
+            let query_base = prefix_len.saturating_add(processed);
+            let ids_buf = dev.device_buffer_from_slice(chunk)?;
+            let positions: Vec<u32> = (query_base..query_base.saturating_add(chunk_len))
+                .map(|position| position as u32)
+                .collect();
+            let owners = vec![0_u32; chunk_len];
+            let starts = [0_u32];
+            let lens = [chunk_len as u32];
+            let pos_buf = dev.device_buffer_from_slice(&positions)?;
+            let owner_buf = dev.device_buffer_from_slice(&owners)?;
+            let starts_buf = dev.device_buffer_from_slice(&starts)?;
+            let lens_buf = dev.device_buffer_from_slice(&lens)?;
+            rt.rope
+                .ensure_capacity(dev, tc, query_base.saturating_add(chunk_len))?;
+            rt.text
+                .ensure_capacity(dev, tc, self.vision.is_some(), chunk_len, 1)?;
+
+            let rope = &rt.rope;
+            let ts = &mut rt.text;
+            let state_rows = query_base;
+            let mut batch = dev.begin_batch()?;
+            self.encode_weight_embedding(
+                &mut batch,
+                ids_buf.view(),
+                &self.embed_tokens,
+                ts.hidden.view(),
+                chunk_len as u32,
+                d as u32,
+                tc.vocab_size as u32,
+                (d as f32).sqrt(),
+            )?;
+            if let (Some(ple_w), Some(tok_ple), Some(ctx_ple), Some(layer_ple)) = (
+                &self.ple,
+                ts.ple_tok.as_ref(),
+                ts.ple_ctx.as_ref(),
+                ts.ple_layer_major.as_ref(),
+            ) {
+                self.encode_weight_embedding(
+                    &mut batch,
+                    ids_buf.view(),
+                    &ple_w.embed_tokens_per_layer,
+                    tok_ple.view(),
+                    chunk_len as u32,
+                    (num_layers * ple_dim) as u32,
+                    tc.vocab_size_per_layer_input as u32,
+                    (ple_dim as f32).sqrt(),
+                )?;
+                batch.barrier()?;
+                self.encode_weight_linear(
+                    &mut batch,
+                    ts.hidden.view(),
+                    &ple_w.per_layer_model_projection,
+                    ctx_ple.view(),
+                    chunk_len as u32,
+                    (num_layers * ple_dim) as u32,
+                    d as u32,
+                )?;
+                batch.barrier()?;
+                self.kernels.ple_combine(
+                    &mut batch,
+                    ctx_ple.view(),
+                    tok_ple.view(),
+                    ple_w.per_layer_projection_norm.view(),
+                    layer_ple.view(),
+                    chunk_len as u32,
+                    num_layers as u32,
+                    ple_dim as u32,
+                    eps,
+                    (d as f32).powf(-0.5),
+                )?;
+            }
+            batch.barrier()?;
+
+            for (l, layer) in self.layers.iter().enumerate().take(first_shared) {
+                let (cos_v, sin_v) = match layer.attn_type {
+                    LayerAttentionType::SlidingAttention => {
+                        (rope.sl_cos.view(), rope.sl_sin.view())
+                    }
+                    LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
+                };
+                let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+                let width = kv_heads.saturating_mul(head_dim);
+                let row_bytes = width.saturating_mul(2);
+                let current_bytes = chunk_len.saturating_mul(row_bytes);
+                let state_bytes = state_rows.saturating_mul(row_bytes);
+                let current_k =
+                    kv.k[l].slice(state_rows.saturating_mul(row_bytes), current_bytes.max(64))?;
+                let current_v =
+                    kv.v[l].slice(state_rows.saturating_mul(row_bytes), current_bytes.max(64))?;
+                let state_k = kv.k[l].slice(0, state_bytes.max(64))?;
+                let state_v = kv.v[l].slice(0, state_bytes.max(64))?;
+                let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
+                    (Some(layer_ple), Some(ple_gate)) => Some((
+                        layer_ple.slice(l * chunk_len * ple_dim * 2, chunk_len * ple_dim * 2)?,
+                        ple_gate.view(),
+                    )),
+                    _ => None,
+                };
+                self.encode_non_shared_layer_batched(
+                    &mut batch,
+                    layer,
+                    ts.hidden.view(),
+                    ts.norm.view(),
+                    ts.qkv.view(),
+                    ts.q.view(),
+                    state_k,
+                    state_v,
+                    current_k,
+                    current_v,
+                    None,
+                    ts.attn_out.view(),
+                    ts.o_out.view(),
+                    ts.gate_up.view(),
+                    ts.ff_mid.view(),
+                    pos_buf.view(),
+                    owner_buf.view(),
+                    starts_buf.view(),
+                    lens_buf.view(),
+                    cos_v,
+                    sin_v,
+                    ple_view,
+                    state_rows as u32,
+                    chunk_len as u32,
+                    0,
+                    query_base as u32,
+                    true,
+                )?;
             }
 
-            let keep = state_len.min(GEMMA4_SLIDING_WINDOW);
-            let target_start = state_len.saturating_sub(keep);
-            let prefix_count = prefix_len.saturating_sub(target_start).min(keep);
-            if prefix_count > 0 {
-                let source_start = target_start.saturating_sub(prefix.sl_state_start);
-                let bytes = prefix_count.saturating_mul(row_bytes);
-                self.kernels.scatter_rows(
+            for (l, layer) in self.layers.iter().enumerate().skip(first_shared) {
+                let source = tc.kv_source_layer_for(layer.attn_type).ok_or_else(|| {
+                    StrandsDeciderError::Config("shared layer has no KV source".to_owned())
+                })?;
+                let (cos_v, sin_v) = match layer.attn_type {
+                    LayerAttentionType::SlidingAttention => {
+                        (rope.sl_cos.view(), rope.sl_sin.view())
+                    }
+                    LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view()),
+                };
+                let (head_dim, kv_heads, _) = tc.layer_attn_dims(source);
+                let width = kv_heads.saturating_mul(head_dim);
+                let row_bytes = width.saturating_mul(2);
+                let current_bytes = chunk_len.saturating_mul(row_bytes);
+                let state_bytes = state_rows.saturating_mul(row_bytes);
+                let state_k = kv.k[source].slice(0, state_bytes.max(64))?;
+                let state_v = kv.v[source].slice(0, state_bytes.max(64))?;
+                let current_k = kv.k[source]
+                    .slice(state_rows.saturating_mul(row_bytes), current_bytes.max(64))?;
+                let current_v = kv.v[source]
+                    .slice(state_rows.saturating_mul(row_bytes), current_bytes.max(64))?;
+                let ple_view = match (ts.ple_layer_major.as_ref(), ts.ple_gate.as_ref()) {
+                    (Some(layer_ple), Some(ple_gate)) => Some((
+                        layer_ple.slice(l * chunk_len * ple_dim * 2, chunk_len * ple_dim * 2)?,
+                        ple_gate.view(),
+                    )),
+                    _ => None,
+                };
+                self.encode_shared_layer_batched(
                     &mut batch,
-                    prefix.k[l].slice(source_start.saturating_mul(row_bytes), bytes.max(64))?,
-                    full.k[l].view(),
-                    prefix_count as u32,
-                    width as u32,
+                    layer,
+                    ts.hidden.view(),
+                    ts.norm.view(),
+                    ts.q.view(),
+                    state_k,
+                    state_v,
+                    current_k,
+                    current_v,
+                    ts.attn_out.view(),
+                    ts.o_out.view(),
+                    ts.gate_up.view(),
+                    ts.ff_mid.view(),
+                    pos_buf.view(),
+                    owner_buf.view(),
+                    starts_buf.view(),
+                    lens_buf.view(),
+                    cos_v,
+                    sin_v,
+                    ple_view,
+                    state_rows as u32,
+                    chunk_len as u32,
                     0,
-                )?;
-                self.kernels.scatter_rows(
-                    &mut batch,
-                    prefix.v[l].slice(source_start.saturating_mul(row_bytes), bytes.max(64))?,
-                    full.v[l].view(),
-                    prefix_count as u32,
-                    width as u32,
-                    0,
+                    query_base as u32,
+                    true,
+                    false,
                 )?;
             }
-            let rest_count = keep.saturating_sub(prefix_count);
-            if rest_count > 0 {
-                let relative_start = target_start.max(prefix_len).saturating_sub(prefix_len);
-                let ring_start = relative_start % GEMMA4_SLIDING_WINDOW;
-                let first = rest_count.min(GEMMA4_SLIDING_WINDOW - ring_start);
-                let first_bytes = first.saturating_mul(row_bytes);
-                self.kernels.scatter_rows(
-                    &mut batch,
-                    decode.k[l].slice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
-                    full.k[l].view(),
-                    first as u32,
-                    width as u32,
-                    prefix_count as u32,
-                )?;
-                self.kernels.scatter_rows(
-                    &mut batch,
-                    decode.v[l].slice(ring_start.saturating_mul(row_bytes), first_bytes.max(64))?,
-                    full.v[l].view(),
-                    first as u32,
-                    width as u32,
-                    prefix_count as u32,
-                )?;
-                if first < rest_count {
-                    let second = rest_count - first;
-                    let second_bytes = second.saturating_mul(row_bytes);
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        decode.k[l].slice(0, second_bytes.max(64))?,
-                        full.k[l].view(),
-                        second as u32,
-                        width as u32,
-                        (prefix_count + first) as u32,
-                    )?;
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        decode.v[l].slice(0, second_bytes.max(64))?,
-                        full.v[l].view(),
-                        second as u32,
-                        width as u32,
-                        (prefix_count + first) as u32,
-                    )?;
-                }
-            }
+
+            let last_hidden = ts.hidden.slice((chunk_len - 1) * d * 2, d * 2)?;
+            self.kernels.rmsnorm(
+                &mut batch,
+                last_hidden,
+                Some(self.final_norm.view()),
+                ts.out_host.view(),
+                1,
+                d as u32,
+                eps,
+            )?;
+            batch.commit_and_wait()?;
+            let bytes = &ts.out_host.as_bytes()?[..d * 2];
+            output = Some(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| bf16::from_le_bytes(b))
+                    .collect(),
+            );
+            processed = end;
         }
-        batch.commit_and_wait()?;
-        rt.state_kv.insert(full_key.clone(), full);
-        Ok(())
+
+        output.ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("chunked prefill produced no output".to_owned())
+        })
     }
 
     /// Runs one causal question sequence after a reusable state prefix and returns its last
@@ -1463,33 +1561,97 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             rt.decode_kv = None;
             rt.state_kv.clear();
         }
-        // The first chunk becomes the reusable state-prefix cache. Later state chunks are
-        // appended through DecodeKv, which keeps full-attention rows contiguous and sliding rows
-        // in the existing 512-row ring.
+        // The first chunk becomes the reusable state-prefix cache. Remaining state tokens use the
+        // same bounded batched prefill path as a long standalone prompt, then the resulting state
+        // rows are retained once for the question pass.
         self.forward_single(prefix, &[], &[], true, true)?;
-        let mut processed_len = prefix_len;
-        while processed_len < state_ids.len() {
-            let chunk_end = state_ids.len().min(processed_len + PREFILL_CHUNK_SIZE);
-            let chunk = state_ids.get(processed_len..chunk_end).ok_or_else(|| {
-                StrandsDeciderError::InvalidRequest("state chunk is out of bounds".to_owned())
+        let rest = state_ids.get(prefix_len..).ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("state suffix is out of bounds".to_owned())
+        })?;
+        let prefix_key = StateCacheKey::compute(prefix, &[], true);
+        let full_key = StateCacheKey::compute(state_ids, &[], true);
+        let mut rt = self.scratch.lock().map_err(|_| {
+            StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
+        })?;
+        let tc = &self.config.text;
+        let dev = self.dev.as_ref();
+        let mut kv = ChunkedPrefillKv::allocate(dev, tc, prefix_len, rest.len())?;
+        {
+            let cached = rt.state_kv.get(&prefix_key).ok_or_else(|| {
+                StrandsDeciderError::Config("chunked state prefix cache is missing".to_owned())
             })?;
-            let old_state = state_ids.get(..processed_len).ok_or_else(|| {
-                StrandsDeciderError::InvalidRequest(
-                    "processed state prefix is out of bounds".to_owned(),
-                )
-            })?;
-            self.forward_with_cache(old_state, &[], &[chunk], true, true)?;
-            let old_key = StateCacheKey::compute(old_state, &[], true);
-            let new_state = state_ids.get(..chunk_end).ok_or_else(|| {
-                StrandsDeciderError::InvalidRequest("new state prefix is out of bounds".to_owned())
-            })?;
-            let new_key = StateCacheKey::compute(new_state, &[], true);
-            let mut rt = self.scratch.lock().map_err(|_| {
-                StrandsDeciderError::Config("internal scratch lock poisoned".to_owned())
-            })?;
-            self.materialize_state_cache(&mut rt, &old_key, &new_key, processed_len, chunk_end)?;
-            processed_len = chunk_end;
+            let mut batch = dev.begin_batch()?;
+            for l in 0..tc.first_kv_shared_layer() {
+                let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+                let width = kv_heads.saturating_mul(head_dim);
+                let row_bytes = width.saturating_mul(2);
+                let rows = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                    prefix_len.min(GEMMA4_SLIDING_WINDOW)
+                } else {
+                    prefix_len
+                };
+                let destination_start = if tc.layer_types[l] == LayerAttentionType::SlidingAttention
+                {
+                    cached.sl_state_start
+                } else {
+                    0
+                };
+                let bytes = rows.saturating_mul(row_bytes);
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    cached.k[l].slice(0, bytes.max(64))?,
+                    kv.k[l].view(),
+                    rows as u32,
+                    width as u32,
+                    destination_start as u32,
+                )?;
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    cached.v[l].slice(0, bytes.max(64))?,
+                    kv.v[l].view(),
+                    rows as u32,
+                    width as u32,
+                    destination_start as u32,
+                )?;
+            }
+            batch.commit_and_wait()?;
         }
+        self.forward_prefill_chunks(&mut rt, prefix_len, rest, &mut kv)?;
+
+        let full = CachedStateKv::allocate(dev, tc, state_ids.len())?;
+        let mut batch = dev.begin_batch()?;
+        for l in 0..tc.first_kv_shared_layer() {
+            let (head_dim, kv_heads, _) = tc.layer_attn_dims(l);
+            let width = kv_heads.saturating_mul(head_dim);
+            let row_bytes = width.saturating_mul(2);
+            let keep = if tc.layer_types[l] == LayerAttentionType::SlidingAttention {
+                state_ids.len().min(GEMMA4_SLIDING_WINDOW)
+            } else {
+                state_ids.len()
+            };
+            let source_start = state_ids.len().saturating_sub(keep);
+            let bytes = keep.saturating_mul(row_bytes);
+            self.kernels.scatter_rows(
+                &mut batch,
+                kv.k[l].slice(source_start.saturating_mul(row_bytes), bytes.max(64))?,
+                full.k[l].view(),
+                keep as u32,
+                width as u32,
+                0,
+            )?;
+            self.kernels.scatter_rows(
+                &mut batch,
+                kv.v[l].slice(source_start.saturating_mul(row_bytes), bytes.max(64))?,
+                full.v[l].view(),
+                keep as u32,
+                width as u32,
+                0,
+            )?;
+        }
+        batch.commit_and_wait()?;
+        rt.state_kv.insert(full_key, full);
+        rt.decode_kv = None;
+        drop(rt);
         let (hidden, _) = self.forward_with_cache(state_ids, &[], &[question_ids], true, true)?;
         let width = self.config.text.hidden_size;
         let last = hidden
@@ -2322,6 +2484,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 cached_state_start as u32,
                 s_state as u32,
                 cache_key.causal,
+                true,
             )?;
         }
 
@@ -3507,6 +3670,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 0,
                 0,
                 causal,
+                true,
             )?;
         }
 
@@ -4297,6 +4461,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         state_start: u32,
         q_base: u32,
         causal: bool,
+        query_from_owner: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size as u32;
@@ -4372,7 +4537,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 } else {
                     0
                 },
-                query_from_owner: 1,
+                query_from_owner: u32::from(query_from_owner),
             },
         )?;
         batch.barrier()?;
