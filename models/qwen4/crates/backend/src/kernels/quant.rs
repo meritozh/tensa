@@ -444,10 +444,10 @@ impl<B: Backend> QuantKernels<B> {
             Self::bind(batch, x, w, y, &params)?;
             let num_sgs = (w.out_dim as usize).div_ceil(nr);
             let grid_y = num_sgs
-                .div_ceil(4)
-                .checked_mul(4)
+                .div_ceil(8)
+                .checked_mul(8)
                 .ok_or_else(overflow_err)?;
-            batch.dispatch_threads((32, grid_y, 1), (32, 4, 1))?;
+            batch.dispatch_threads((32, grid_y, 1), (32, 8, 1))?;
         } else if (m < self.tuning.tiled_qmm_min_m && m <= 8) || prefer_small_m_narrow {
             let small_nr = self.tuning.small_m_nr.max(1) as usize;
             let (pipe, nr) = match m {
