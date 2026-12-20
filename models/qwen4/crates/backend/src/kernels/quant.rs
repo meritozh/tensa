@@ -616,7 +616,7 @@ impl<B: Backend> QuantKernels<B> {
         let slot = Self::bits_slot(w.bits)?;
         batch.set_kernel(&kernels[slot])?;
         Self::bind(batch, x, w, y, &params)?;
-        let num_sgs = (inter as usize).div_ceil(8);
+        let num_sgs = (inter as usize).div_ceil(4);
         let grid_y =
             num_sgs
                 .div_ceil(8)

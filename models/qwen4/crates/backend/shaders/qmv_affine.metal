@@ -320,7 +320,7 @@ inline void qmv_geglu_impl(
         uint lane [[thread_index_in_simdgroup]],                                  \
         uint2 gid [[thread_position_in_grid]]                                     \
     ) {                                                                           \
-        qmv_geglu_impl<BITS, 8>(x, w_q, scales, biases, y, p, lane, gid.y);       \
+        qmv_geglu_impl<BITS, 4>(x, w_q, scales, biases, y, p, lane, gid.y);       \
     }
 
 DEFINE_QMV_GEGLU_KERNEL(8)
