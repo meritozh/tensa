@@ -66,6 +66,7 @@ struct NaxCbKernels<B: Backend> {
 pub(crate) struct QuantKernels<B: Backend> {
     qmv: [B::Kernel; 5],
     qmv_narrow: [B::Kernel; 5],
+    split_k_long: Option<[B::Kernel; 5]>,
     qmm_m2: [B::Kernel; 5],
     qmm_m3: [B::Kernel; 5],
     qmm_m4: [B::Kernel; 5],
@@ -124,6 +125,16 @@ impl<B: Backend> QuantKernels<B> {
         Ok(Self {
             qmv: load5("qmv_affine")?,
             qmv_narrow: load5("qmv_narrow")?,
+            split_k_long: match lib.kernel("qmv_splitk_long_8b") {
+                Ok(first) => Some([
+                    first,
+                    lib.kernel("qmv_splitk_long_6b")?,
+                    lib.kernel("qmv_splitk_long_5b")?,
+                    lib.kernel("qmv_splitk_long_4b")?,
+                    lib.kernel("qmv_splitk_long_3b")?,
+                ]),
+                Err(_) => None,
+            },
             qmm_m2: load5("qmm_m2")?,
             qmm_m3: load5("qmm_m3")?,
             qmm_m4: load5("qmm_m4")?,
@@ -434,7 +445,18 @@ impl<B: Backend> QuantKernels<B> {
         let prefer_small_m_narrow = (5..=32).contains(&m)
             && self.tuning.tiled_qmm_min_n > 0
             && w.out_dim < self.tuning.tiled_qmm_min_n;
-        if m == 1 {
+        if m == 1
+            && w.in_dim >= 8_192
+            && w.out_dim <= 4_096
+            && w.in_dim.is_multiple_of(8 * 256)
+            && let Some(kernels) = &self.split_k_long
+        {
+            // Deep decode projections benefit from eight-way K fan-out across each four-row tile.
+            batch.set_kernel(&kernels[slot])?;
+            Self::bind(batch, x, w, y, &params)?;
+            let tiles = (w.out_dim as usize).div_ceil(4);
+            batch.dispatch_threadgroups((tiles, 1, 1), (32, 8, 1))?;
+        } else if m == 1 {
             let (pipe, nr) = if use_narrow {
                 (&self.qmv_narrow[slot], 1_usize)
             } else {

@@ -211,6 +211,113 @@ DEFINE_QMV_KERNELS(5)
 DEFINE_QMV_KERNELS(4)
 DEFINE_QMV_KERNELS(3)
 
+// Long-K Split-K QMV for decode projections. Eight SIMD groups cooperate on four output rows,
+// reducing per-row latency for deep `[2560, 10240]` projections.
+template <int BITS>
+inline void qmv_splitk_long_impl(
+    const device bfloat* x,
+    const device uchar* w_q,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    device bfloat* y,
+    constant QuantParams& p,
+    uint lane,
+    uint sg_id,
+    uint tile_id,
+    threadgroup float* partial
+) {
+    constexpr uint SPLITS = 8u;
+    constexpr uint NR = 4u;
+    uint row0 = tile_id * NR;
+    if (row0 >= p.N || sg_id >= SPLITS) {
+        return;
+    }
+    uint chunk = p.K / SPLITS;
+    uint k_begin = sg_id * chunk;
+    uint k_end = k_begin + chunk;
+    uint g_shift = ctz(p.G);
+    uint n_groups = p.K >> g_shift;
+    size_t row_stride_bytes = (size_t(p.K) * size_t(BITS)) >> 3;
+
+    float acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const device uchar* w_rows[NR];
+    const device bfloat* s_rows[NR];
+    const device bfloat* b_rows[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        uint row = min(row0 + r, p.N - 1u);
+        w_rows[r] = w_q + size_t(row) * row_stride_bytes;
+        s_rows[r] = scales + size_t(row) * size_t(n_groups);
+        b_rows[r] = biases + size_t(row) * size_t(n_groups);
+    }
+
+    for (uint k_base = k_begin; k_base < k_end; k_base += 256u) {
+        uint k_idx = k_base + lane * 8u;
+        if (k_idx < k_end) {
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x + k_idx);
+            bfloat4 x0 = xp[0], x1 = xp[1];
+            float xv[8] = {
+                float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+            };
+            float x_sum = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                        + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+            uint g_idx = k_idx >> g_shift;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < NR; ++r) {
+                float wv[8];
+                load_8_weights<BITS>(w_rows[r], k_idx, wv);
+                float dot = dot8_ilp(wv, xv);
+                float sc = float(s_rows[r][g_idx]);
+                float bi = float(b_rows[r][g_idx]);
+                acc[r] = fma(dot, sc, fma(x_sum, bi, acc[r]));
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        partial[sg_id * NR + r] = simd_sum(acc[r]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_id == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
+            uint row = row0 + r;
+            if (row < p.N) {
+                float total = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint split = 0; split < SPLITS; ++split) {
+                    total += partial[split * NR + r];
+                }
+                y[row] = bfloat(total);
+            }
+        }
+    }
+}
+
+#define DEFINE_QMV_SPLITK_LONG(BITS)                                             \
+    kernel void qmv_splitk_long_##BITS##b(                                       \
+        const device bfloat* x [[buffer(0)]],                                    \
+        const device uchar* w_q [[buffer(1)]],                                   \
+        const device bfloat* scales [[buffer(2)]],                               \
+        const device bfloat* biases [[buffer(3)]],                               \
+        device bfloat* y [[buffer(4)]],                                          \
+        constant QuantParams& p [[buffer(5)]],                                   \
+        uint lane [[thread_index_in_simdgroup]],                                 \
+        uint sg_id [[simdgroup_index_in_threadgroup]],                           \
+        uint3 tgid [[threadgroup_position_in_grid]]) {                           \
+        threadgroup float partial[32];                                           \
+        qmv_splitk_long_impl<BITS>(x, w_q, scales, biases, y, p, lane, sg_id,    \
+                                   tgid.x, partial);                              \
+    }
+
+DEFINE_QMV_SPLITK_LONG(8)
+DEFINE_QMV_SPLITK_LONG(6)
+DEFINE_QMV_SPLITK_LONG(5)
+DEFINE_QMV_SPLITK_LONG(4)
+DEFINE_QMV_SPLITK_LONG(3)
+
 // ---------------------------------------------------------------------------
 // 2. Compile-time Specialized Small-M Multi-Row QMM (`M = 2, 3, 4` MTP Verify!)
 //    Zero register spill: 8 weights/lane, `>> g_shift` (no integer division), 2-way ILP FMA.
