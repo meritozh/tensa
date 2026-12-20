@@ -1054,6 +1054,17 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
     }
 
+    fn profile_gpu_op(&self, batch: &mut B::Batch, label: &str) -> Result<()> {
+        if std::env::var_os("TENSA_PROFILE_OPS").is_none() {
+            return Ok(());
+        }
+        batch.set_label(label)?;
+        let next = self.dev.begin_batch()?;
+        let current = std::mem::replace(batch, next);
+        current.commit_and_wait()?;
+        Ok(())
+    }
+
     fn encode_gate_up_geglu(
         &self,
         batch: &mut B::Batch,
@@ -3718,8 +3729,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             d,
             eps,
         )?;
+        self.profile_gpu_op(batch, "input_layernorm")?;
         batch.barrier()?;
         self.encode_weight_linear(batch, norm_buf, qkv_proj, qkv_buf, 1, qkv_dim, d)?;
+        self.profile_gpu_op(batch, "qkv_proj")?;
         batch.barrier()?;
         self.kernels.qkv_norm_rope_split(
             batch,
@@ -3743,7 +3756,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 _pad1: 0,
             },
         )?;
+        self.profile_gpu_op(batch, "qkv_norm_rope_split")?;
         batch.barrier()?;
+        let had_ring_scatter = ring_src_k.is_some();
         let (attention_k, attention_v) =
             if let (Some(src_k), Some(src_v)) = (ring_src_k, ring_src_v) {
                 let row_bytes = ring_width.saturating_mul(2);
@@ -3790,6 +3805,9 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             } else {
                 (k_q_all, v_q_all)
             };
+        if had_ring_scatter {
+            self.profile_gpu_op(batch, "ring_scatter")?;
+        }
 
         self.kernels.shared_prefix_sdpa(
             batch,
@@ -3820,6 +3838,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 query_from_owner: 1,
             },
         )?;
+        self.profile_gpu_op(batch, "shared_prefix_sdpa")?;
         batch.barrier()?;
         self.encode_post_attn_ffn_ple(
             batch,
@@ -3994,8 +4013,10 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             d,
             eps,
         )?;
+        self.profile_gpu_op(batch, "input_layernorm")?;
         batch.barrier()?;
         self.encode_weight_linear(batch, norm_buf, q_proj, q_buf, 1, q_dim, d)?;
+        self.profile_gpu_op(batch, "q_proj")?;
         batch.barrier()?;
         self.kernels.q_norm_rope(
             batch,
@@ -4009,6 +4030,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             hd,
             eps,
         )?;
+        self.profile_gpu_op(batch, "q_norm_rope")?;
         batch.barrier()?;
         self.kernels.shared_prefix_sdpa(
             batch,
@@ -4039,6 +4061,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 query_from_owner: 1,
             },
         )?;
+        self.profile_gpu_op(batch, "shared_prefix_sdpa")?;
         batch.barrier()?;
         self.encode_post_attn_ffn_ple(
             batch,
@@ -4348,6 +4371,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             d,
             q_dim,
         )?;
+        self.profile_gpu_op(batch, "o_proj")?;
         batch.barrier()?;
         self.kernels.rmsnorm_residual_add_rmsnorm(
             batch,
@@ -4361,6 +4385,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             eps,
             1.0,
         )?;
+        self.profile_gpu_op(batch, "post_attn_residual_norm")?;
         batch.barrier()?;
 
         // Fused gate+up projection -> split GeGLU -> down projection -> post_ff_layernorm
@@ -4370,6 +4395,14 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             &layer.gate_up_proj,
             B::reborrow(ff_mid),
             seq_len,
+        )?;
+        self.profile_gpu_op(
+            batch,
+            if fused_geglu {
+                "gate_up_geglu"
+            } else {
+                "gate_up_proj"
+            },
         )?;
         if !fused_geglu {
             self.encode_weight_linear(
@@ -4384,6 +4417,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             batch.barrier()?;
             self.kernels
                 .geglu_split(batch, gate_up, B::reborrow(ff_mid), seq_len, inter)?;
+            self.profile_gpu_op(batch, "geglu_split")?;
         }
         batch.barrier()?;
         self.encode_weight_linear(
@@ -4395,6 +4429,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             d,
             inter,
         )?;
+        self.profile_gpu_op(batch, "down_proj")?;
         batch.barrier()?;
         if let (Some(lple), Some((ple_in, ple_gate))) = (&layer.ple, ple_view) {
             self.kernels.rmsnorm_residual_add_scaled(
@@ -4407,6 +4442,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 eps,
                 1.0,
             )?;
+            self.profile_gpu_op(batch, "post_ffn_residual_norm")?;
 
             let fused_ple_geglu = self.encode_ple_gate_geglu(
                 batch,
@@ -4415,6 +4451,14 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 ple_in,
                 B::reborrow(ple_gate),
                 seq_len,
+            )?;
+            self.profile_gpu_op(
+                batch,
+                if fused_ple_geglu {
+                    "ple_input_gate_geglu"
+                } else {
+                    "ple_input_gate"
+                },
             )?;
             if !fused_ple_geglu {
                 self.encode_weight_linear(
@@ -4434,6 +4478,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     B::reborrow(ple_gate),
                     seq_len * ple_dim,
                 )?;
+                self.profile_gpu_op(batch, "ple_geglu_mul")?;
             }
             batch.barrier()?;
             self.encode_weight_linear(
@@ -4445,6 +4490,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                 d,
                 ple_dim,
             )?;
+            self.profile_gpu_op(batch, "ple_projection")?;
             batch.barrier()?;
             if let Some(next_weight) = next_input_layernorm {
                 self.kernels.rmsnorm_residual_add_scaled_next_norm(
@@ -4471,6 +4517,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     layer.layer_scalar,
                 )?;
             }
+            self.profile_gpu_op(batch, "ple_epilogue")?;
         } else {
             if let Some(next_weight) = next_input_layernorm {
                 self.kernels.rmsnorm_residual_add_scaled_next_norm(
@@ -4497,6 +4544,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
                     layer.layer_scalar,
                 )?;
             }
+            self.profile_gpu_op(batch, "ffn_epilogue")?;
         }
         batch.barrier()?;
         Ok(())
