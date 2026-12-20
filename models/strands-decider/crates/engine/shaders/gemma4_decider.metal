@@ -1249,7 +1249,6 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    constexpr uint TILE_KEYS = 16u;
     constexpr uint MAX_TILE_ELEMS = 8192u;
     uint sg_count = p.kv_heads == 1u ? 8u : 4u;
     if (sg_id >= sg_count || p.n_heads != 8u || (p.kv_heads != 1u && p.kv_heads != 2u)
@@ -1260,6 +1259,7 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     if (q_idx >= p.total_q_tokens) {
         return;
     }
+    uint tile_keys = p.head_dim == 256u ? 32u : 16u;
     uint kvh = p.kv_heads == 1u ? 0u : tgid.z;
     uint h = p.kv_heads == 1u ? sg_id : kvh * 4u + sg_id;
     uint d4 = p.head_dim >> 2;
@@ -1315,7 +1315,7 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     uint state_count = state_end - state_begin;
     uint q_count = q_key_end - q_key_begin;
     uint total_keys = state_count + q_count;
-    if (total_keys == 0u || size_t(TILE_KEYS) * size_t(p.head_dim) > size_t(MAX_TILE_ELEMS)) {
+    if (total_keys == 0u || size_t(tile_keys) * size_t(p.head_dim) > size_t(MAX_TILE_ELEMS)) {
         return;
     }
 
@@ -1324,8 +1324,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
     float m_max = -1e30f;
     float l_sum = 0.0f;
     bool has_any = false;
-    for (uint tile_base = 0u; tile_base < total_keys; tile_base += TILE_KEYS) {
-        uint tile_count = min(TILE_KEYS, total_keys - tile_base);
+    for (uint tile_base = 0u; tile_base < total_keys; tile_base += tile_keys) {
+        uint tile_count = min(tile_keys, total_keys - tile_base);
         uint elems = tile_count * p.head_dim;
         uint loader_tid = sg_id * 32u + lane;
         for (uint idx = loader_tid; idx < elems; idx += 128u) {
