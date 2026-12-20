@@ -1229,8 +1229,8 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
             }
             float score = simd_sum(dot_val) * p.scale;
             float m_new = has_any ? max(m_max, score) : score;
-            float alpha = has_any ? exp(m_max - m_new) : 0.0f;
-            float weight = exp(score - m_new);
+            float alpha = has_any ? fast::exp(m_max - m_new) : 0.0f;
+            float weight = fast::exp(score - m_new);
             l_sum = fma(l_sum, alpha, weight);
             m_max = m_new;
             has_any = true;
