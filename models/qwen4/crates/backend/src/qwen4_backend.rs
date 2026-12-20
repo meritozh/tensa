@@ -138,7 +138,9 @@ mod metal_impl {
         };
         LaunchTuning {
             narrow_qmv_max_n,
-            narrow_qmv_min_k: if profile.is_wide_gpu { 0 } else { 4096 },
+            // Keep the narrow launcher for deep projections, but use the four-row launcher for
+            // tiny-K shapes such as Gemma's PLE projection (`N=2560, K=256`).
+            narrow_qmv_min_k: if profile.is_wide_gpu { 512 } else { 4096 },
             qmv_split_k_warps: 1,
             rows: SimdgroupRows {
                 moe_router: 4,
