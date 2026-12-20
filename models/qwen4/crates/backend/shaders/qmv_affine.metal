@@ -213,6 +213,118 @@ DEFINE_QMV_KERNELS(5)
 DEFINE_QMV_KERNELS(4)
 DEFINE_QMV_KERNELS(3)
 
+// ---------------------------------------------------------------------------
+// Fused single-token gate/up projection + GeGLU. The input weight has 2*I rows,
+// while p.N is I and the output contains only the activated I rows.
+// ---------------------------------------------------------------------------
+
+inline float qmv_geglu_activation(float x) {
+    constexpr float kSqrtTwoOverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    return 0.5f * x * (1.0f + tanh(kSqrtTwoOverPi * (x + kCoeff * x * x * x)));
+}
+
+template <int BITS, uint NR>
+inline void qmv_geglu_impl(
+    const device bfloat* x,
+    const device uchar* w_q,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    device bfloat* y,
+    constant QuantParams& p,
+    uint lane,
+    uint sg_id
+) {
+    uint row0 = sg_id * NR;
+    if (row0 >= p.N) {
+        return;
+    }
+
+    uint g_shift = ctz(p.G);
+    uint n_groups = p.K >> g_shift;
+    size_t row_stride_bytes = (size_t(p.K) * size_t(BITS)) >> 3;
+    float gate_acc[NR];
+    float up_acc[NR];
+    const device uchar* gate_rows[NR];
+    const device uchar* up_rows[NR];
+    const device bfloat* gate_scales[NR];
+    const device bfloat* up_scales[NR];
+    const device bfloat* gate_biases[NR];
+    const device bfloat* up_biases[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        gate_acc[r] = 0.0f;
+        up_acc[r] = 0.0f;
+        uint row = min(row0 + r, p.N - 1);
+        uint up_row = row + p.N;
+        gate_rows[r] = w_q + size_t(row) * row_stride_bytes;
+        up_rows[r] = w_q + size_t(up_row) * row_stride_bytes;
+        gate_scales[r] = scales + size_t(row) * size_t(n_groups);
+        up_scales[r] = scales + size_t(up_row) * size_t(n_groups);
+        gate_biases[r] = biases + size_t(row) * size_t(n_groups);
+        up_biases[r] = biases + size_t(up_row) * size_t(n_groups);
+    }
+
+    for (uint k_base = 0; k_base < p.K; k_base += 256) {
+        uint k_idx = k_base + lane * 8;
+        if (k_idx < p.K) {
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x + k_idx);
+            bfloat4 x0 = xp[0], x1 = xp[1];
+            float xv[8] = {
+                float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+            };
+            float x_sum = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                        + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+            uint g_idx = k_idx >> g_shift;
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < NR; ++r) {
+                float gate_w[8];
+                float up_w[8];
+                load_8_weights<BITS>(gate_rows[r], k_idx, gate_w);
+                load_8_weights<BITS>(up_rows[r], k_idx, up_w);
+                float gate_dot = dot8_ilp(gate_w, xv);
+                float up_dot = dot8_ilp(up_w, xv);
+                float gate_sc = float(gate_scales[r][g_idx]);
+                float gate_bi = float(gate_biases[r][g_idx]);
+                float up_sc = float(up_scales[r][g_idx]);
+                float up_bi = float(up_biases[r][g_idx]);
+                gate_acc[r] = fma(gate_dot, gate_sc, fma(x_sum, gate_bi, gate_acc[r]));
+                up_acc[r] = fma(up_dot, up_sc, fma(x_sum, up_bi, up_acc[r]));
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < NR; ++r) {
+        float gate = simd_sum(gate_acc[r]);
+        float up = simd_sum(up_acc[r]);
+        if (lane == 0 && (row0 + r) < p.N) {
+            y[row0 + r] = bfloat(qmv_geglu_activation(gate) * up);
+        }
+    }
+}
+
+#define DEFINE_QMV_GEGLU_KERNEL(BITS)                                             \
+    kernel void qmv_geglu_##BITS##b(                                              \
+        const device bfloat* x [[buffer(0)]],                                     \
+        const device uchar* w_q [[buffer(1)]],                                    \
+        const device bfloat* scales [[buffer(2)]],                                \
+        const device bfloat* biases [[buffer(3)]],                                \
+        device bfloat* y [[buffer(4)]],                                           \
+        constant QuantParams& p [[buffer(5)]],                                    \
+        uint lane [[thread_index_in_simdgroup]],                                  \
+        uint2 gid [[thread_position_in_grid]]                                     \
+    ) {                                                                           \
+        qmv_geglu_impl<BITS, 4>(x, w_q, scales, biases, y, p, lane, gid.y);       \
+    }
+
+DEFINE_QMV_GEGLU_KERNEL(8)
+DEFINE_QMV_GEGLU_KERNEL(6)
+DEFINE_QMV_GEGLU_KERNEL(5)
+DEFINE_QMV_GEGLU_KERNEL(4)
+DEFINE_QMV_GEGLU_KERNEL(3)
+
 #define DEFINE_QMV_MID_KERNELS(BITS)                                             \
     kernel void qmv_mid_##BITS##b(                                               \
         const device bfloat* x [[buffer(0)]],                                    \

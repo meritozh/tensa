@@ -268,6 +268,20 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         self.quant.qmv_or_qmm(batch, x, weight, out, rows)
     }
 
+    /// Encodes the optional single-token quantized gate/up + GeGLU fusion.
+    ///
+    /// # Errors
+    /// Returns the backend error when the quantized dimensions or buffers are invalid.
+    pub fn linear_quantized_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        weight: tensa_core::QuantView<'_, B>,
+        out: B::View<'_>,
+    ) -> CoreResult<bool> {
+        self.quant.qmv_geglu(batch, x, weight, out)
+    }
+
     /// Encodes a quantized embedding lookup and applies the model embedding scale in place.
     ///
     /// # Errors

@@ -652,6 +652,22 @@ impl<B: Backend> Qwen4Kernels<B> {
         self.quant.qmv_or_qmm(batch, x, w, y, m)
     }
 
+    /// Encodes a single-token quantized gate/up projection with GeGLU fused into the output.
+    ///
+    /// Returns `false` when the active backend does not provide the optional fused kernel.
+    ///
+    /// # Errors
+    /// Returns the backend error for invalid quantized dimensions or dispatch arguments.
+    pub fn qmv_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        y: B::View<'_>,
+    ) -> Result<bool> {
+        self.quant.qmv_geglu(batch, x, w, y)
+    }
+
     /// Encodes affine re-quantization of `params.n` rows from `(src_bits, src_g)` into
     /// `(dst_bits, 64)`, reading `src_*` and writing `dst_*`.
     ///

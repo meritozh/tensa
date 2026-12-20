@@ -66,6 +66,8 @@ struct NaxCbKernels<B: Backend> {
 pub(crate) struct QuantKernels<B: Backend> {
     qmv: [B::Kernel; 5],
     qmv_narrow: [B::Kernel; 5],
+    /// Optional Metal decode kernels that fuse the two gate/up rows with GeGLU.
+    qmv_geglu: Option<[B::Kernel; 5]>,
     qmv_mid: Option<[B::Kernel; 5]>,
     split_k_long: Option<[B::Kernel; 5]>,
     qmm_m2: [B::Kernel; 5],
@@ -126,6 +128,16 @@ impl<B: Backend> QuantKernels<B> {
         Ok(Self {
             qmv: load5("qmv_affine")?,
             qmv_narrow: load5("qmv_narrow")?,
+            qmv_geglu: match lib.kernel("qmv_geglu_8b") {
+                Ok(first) => Some([
+                    first,
+                    lib.kernel("qmv_geglu_6b")?,
+                    lib.kernel("qmv_geglu_5b")?,
+                    lib.kernel("qmv_geglu_4b")?,
+                    lib.kernel("qmv_geglu_3b")?,
+                ]),
+                Err(_) => None,
+            },
             qmv_mid: match lib.kernel("qmv_mid_8b") {
                 Ok(first) => Some([
                     first,
@@ -521,5 +533,87 @@ impl<B: Backend> QuantKernels<B> {
             batch.dispatch_threadgroups((tg_x, tg_y, 1), (32, 4, 1))?;
         }
         Ok(())
+    }
+
+    /// Encodes a single-token gate/up projection and GeGLU directly into `y`.
+    ///
+    /// This is optional because CUDA intentionally keeps the established QMV path. Metal's
+    /// kernel reads the two adjacent output rows together and avoids the temporary `[2 * I]`
+    /// write followed by a separate GeGLU dispatch.
+    pub(crate) fn qmv_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        y: B::View<'_>,
+    ) -> Result<bool> {
+        const NAME: &str = "qmv_geglu";
+        let Some(kernels) = &self.qmv_geglu else {
+            return Ok(false);
+        };
+        if w.out_dim == 0
+            || w.out_dim % 2 != 0
+            || w.in_dim == 0
+            || w.group_size == 0
+            || !matches!(w.group_size, 64 | 128)
+            || !w.in_dim.is_multiple_of(w.group_size)
+            || !matches!(w.bits, 3 | 4 | 5 | 6 | 8)
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: NAME,
+                reason: format!(
+                    "invalid dims/spec: N={}, K={}, bits={}, G={}",
+                    w.out_dim, w.in_dim, w.bits, w.group_size
+                ),
+            });
+        }
+        let inter = w.out_dim / 2;
+        let groups = w.in_dim / w.group_size;
+        let w_need = (w.out_dim as usize)
+            .checked_mul(w.in_dim as usize)
+            .and_then(|v| v.checked_mul(w.bits as usize))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: NAME,
+                reason: "buffer size overflow".to_owned(),
+            })?
+            / 8;
+        let sb_need = (w.out_dim as usize)
+            .checked_mul(groups as usize)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: NAME,
+                reason: "buffer size overflow".to_owned(),
+            })?;
+        if x.len_bytes() < (w.in_dim as usize) * 2
+            || y.len_bytes() < (inter as usize) * 2
+            || w.w_q.len_bytes() < w_need
+            || w.scales.len_bytes() < sb_need
+            || w.biases.len_bytes() < sb_need
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: NAME,
+                reason: "buffer too small".to_owned(),
+            });
+        }
+        let params = QuantParams {
+            m: 1,
+            n: inter,
+            k: w.in_dim,
+            g: w.group_size,
+        };
+        let slot = Self::bits_slot(w.bits)?;
+        batch.set_kernel(&kernels[slot])?;
+        Self::bind(batch, x, w, y, &params)?;
+        let num_sgs = (inter as usize).div_ceil(4);
+        let grid_y =
+            num_sgs
+                .div_ceil(8)
+                .checked_mul(8)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: NAME,
+                    reason: "dispatch size overflow".to_owned(),
+                })?;
+        batch.dispatch_threads((32, grid_y, 1), (32, 8, 1))?;
+        Ok(true)
     }
 }

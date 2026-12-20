@@ -1054,6 +1054,25 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         }
     }
 
+    fn encode_gate_up_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        weight: &WeightMatrix<B>,
+        out: B::View<'_>,
+        rows: u32,
+    ) -> Result<bool> {
+        if rows != 1 {
+            return Ok(false);
+        }
+        let WeightMatrix::AffineQuant(weight) = weight else {
+            return Ok(false);
+        };
+        self.kernels
+            .linear_quantized_geglu(batch, x, weight.as_view(), out)
+            .map_err(Into::into)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_weight_embedding(
         &self,
@@ -4325,18 +4344,27 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         batch.barrier()?;
 
         // Fused gate+up projection -> split GeGLU -> down projection -> post_ff_layernorm
-        self.encode_weight_linear(
+        let fused_geglu = self.encode_gate_up_geglu(
             batch,
             norm_buf,
             &layer.gate_up_proj,
-            B::reborrow(gate_up),
+            B::reborrow(ff_mid),
             seq_len,
-            inter * 2,
-            d,
         )?;
-        batch.barrier()?;
-        self.kernels
-            .geglu_split(batch, gate_up, B::reborrow(ff_mid), seq_len, inter)?;
+        if !fused_geglu {
+            self.encode_weight_linear(
+                batch,
+                norm_buf,
+                &layer.gate_up_proj,
+                B::reborrow(gate_up),
+                seq_len,
+                inter * 2,
+                d,
+            )?;
+            batch.barrier()?;
+            self.kernels
+                .geglu_split(batch, gate_up, B::reborrow(ff_mid), seq_len, inter)?;
+        }
         batch.barrier()?;
         self.encode_weight_linear(
             batch,
