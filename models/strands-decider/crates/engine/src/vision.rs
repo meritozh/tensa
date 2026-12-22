@@ -244,6 +244,11 @@ pub fn decode_and_prepare_image(
     max_soft_tokens: usize,
 ) -> Result<PreparedImage> {
     let payload = strip_data_uri(data);
+    if payload.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err(StrandsDeciderError::InvalidRequest(
+            "base64 image exceeds 16 MiB decoded limit".into(),
+        ));
+    }
     let raw = BASE64_STANDARD.decode(payload).map_err(|e| {
         StrandsDeciderError::InvalidRequest(format!("image is not valid base64: {e}"))
     })?;
@@ -281,6 +286,12 @@ pub fn decode_and_prepare_image(
         return Err(StrandsDeciderError::InvalidRequest(format!(
             "image header gives invalid size {hdr_w}x{hdr_h}"
         )));
+    }
+    // A pixel limit alone allows extremely thin images with huge resize intermediates.
+    if hdr_w.max(hdr_h) > 16_384 {
+        return Err(StrandsDeciderError::InvalidRequest(
+            "image side exceeds 16384 pixels".into(),
+        ));
     }
     if u64::from(hdr_w) * u64::from(hdr_h) > MAX_IMAGE_PIXELS {
         return Err(StrandsDeciderError::InvalidRequest(format!(

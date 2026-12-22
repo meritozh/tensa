@@ -49,6 +49,7 @@ pub struct ModelServeOptions {
     pub qwen4_model_dir: Option<PathBuf>,
     pub gemma4_model_dir: Option<PathBuf>,
     pub gemma4_model_id: String,
+    pub gemma4_no_vision: bool,
     pub tokenizer: Option<PathBuf>,
     pub qwen4_model_id: String,
     pub dense_bits: Option<String>,
@@ -114,6 +115,7 @@ pub async fn build_default_registry(
             backend: Arc::clone(&backend),
             model_dir: opts.gemma4_model_dir,
             model_id: opts.gemma4_model_id,
+            no_vision: opts.gemma4_no_vision,
         }));
     }
 
@@ -216,6 +218,7 @@ pub async fn build_default_registry(
 #[cfg(feature = "gemma4")]
 #[derive(Debug)]
 struct Gemma4Plugin {
+    no_vision: bool,
     backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
@@ -240,6 +243,7 @@ impl CapabilityPlugin for Gemma4Plugin {
         let app = tensa_server::gemma4::AppState::register(
             ctx.models.clone(),
             tensa_server::gemma4::Config {
+                no_vision: self.no_vision,
                 model_id: self.model_id.clone(),
                 model_dir: model_dir.clone(),
                 max_body_bytes: 128 * 1024 * 1024,

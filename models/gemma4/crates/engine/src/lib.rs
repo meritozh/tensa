@@ -8,7 +8,12 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use strands_decider::{StrandsDeciderBackend, StrandsDeciderError, StrandsDeciderModel};
+use strands_decider::{
+    PreparedImage, StrandsDeciderBackend, StrandsDeciderError, StrandsDeciderModel,
+    codes::{IMAGE_CLOSE_TOKEN_ID, IMAGE_OPEN_TOKEN_ID, IMAGE_SOFT_TOKEN_ID},
+    decode_and_prepare_image,
+    vision::MAX_IMAGE_BYTES,
+};
 use tensa_core::Backend;
 use thiserror::Error;
 use tokenizers::Tokenizer;
@@ -37,13 +42,44 @@ pub enum Error {
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Maximum number of images across all turns in one prompt.
+pub const MAX_IMAGES: usize = 4;
+/// Maximum encoded image length including a short data URI header.
+pub const MAX_IMAGE_CHARS: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 128;
+
 /// One chat message accepted by the Gemma 4 formatter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// Message role (`system`, `user`, or `assistant`).
     pub role: String,
-    /// Message text.
-    pub content: String,
+    /// Plain text or ordered text and image parts.
+    pub content: ChatContent,
+}
+
+/// Chat content in wire order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChatContent {
+    /// Plain message.
+    Text(String),
+    /// Interleaved message.
+    Parts(Vec<ContentPart>),
+}
+
+/// One segment of a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ContentPart {
+    /// Literal text.
+    Text(String),
+    /// Inline base64 image or data URI.
+    Image(String),
+}
+
+/// Tokenized prompt and image patches ready for prefill.
+#[derive(Debug)]
+pub struct ChatPrompt {
+    ids: Vec<u32>,
+    images: Vec<PreparedImage>,
 }
 
 /// Sampling parameters for one generation.
@@ -90,12 +126,14 @@ pub struct GenerationResult {
 /// A resident Gemma 4 model with tied embedding/language-model weights.
 pub struct Gemma4Model<B: Backend> {
     inner: Arc<StrandsDeciderModel<B>>,
+    generation: Arc<std::sync::Mutex<()>>,
 }
 
 impl<B: Backend> Clone for Gemma4Model<B> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            generation: Arc::clone(&self.generation),
         }
     }
 }
@@ -115,8 +153,22 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
     /// # Errors
     /// Returns an error when config, tokenizer, safetensors, shaders, or GPU allocations fail.
     pub fn load(backend: Arc<B>, model_dir: &Path) -> Result<Self> {
+        Self::load_with_vision(backend, model_dir, true)
+    }
+
+    /// Loads the vision tower when available and requested.
+    ///
+    /// # Errors
+    /// Returns checkpoint or GPU initialization errors.
+    pub fn load_with_vision(backend: Arc<B>, model_dir: &Path, load_vision: bool) -> Result<Self> {
+        let model = if load_vision {
+            StrandsDeciderModel::load(backend, model_dir)?
+        } else {
+            StrandsDeciderModel::load_text_only(backend, model_dir)?
+        };
         Ok(Self {
-            inner: Arc::new(StrandsDeciderModel::load_text_only(backend, model_dir)?),
+            inner: Arc::new(model),
+            generation: Arc::default(),
         })
     }
 
@@ -178,6 +230,46 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
     /// # Errors
     /// Returns an error when no messages are supplied or tokenization fails.
     pub fn render_prompt(&self, messages: &[ChatMessage]) -> Result<Vec<u32>> {
+        Ok(self.prepare_prompt(messages)?.ids)
+    }
+
+    fn prepare_image(&self, data: &str, count: usize) -> Result<PreparedImage> {
+        if count >= MAX_IMAGES || data.len() > MAX_IMAGE_CHARS {
+            return Err(Error::InvalidInput(
+                "at most four images of 16 MiB each are accepted".into(),
+            ));
+        }
+        let cfg = self
+            .inner
+            .config()
+            .vision
+            .as_ref()
+            .filter(|_| self.inner.supports_images())
+            .ok_or_else(|| {
+                Error::InvalidInput("vision disabled or checkpoint has no vision tower".into())
+            })?;
+        if cfg.patch_size == 0
+            || cfg.pooling_kernel_size == 0
+            || !(1..=512).contains(&cfg.default_output_length)
+        {
+            return Err(Error::InvalidInput(
+                "unsupported Gemma vision geometry".into(),
+            ));
+        }
+        Ok(decode_and_prepare_image(
+            data,
+            cfg.patch_size,
+            cfg.pooling_kernel_size,
+            cfg.default_output_length,
+        )?)
+    }
+
+    /// Prepares image patches before starting a stream.
+    ///
+    /// # Errors
+    /// Returns an error for invalid messages, unavailable vision or malformed images.
+    pub fn prepare_prompt(&self, messages: &[ChatMessage]) -> Result<ChatPrompt> {
+        let mut images = Vec::new();
         if messages.is_empty() {
             return Err(Error::InvalidInput("messages must not be empty".to_owned()));
         }
@@ -197,11 +289,31 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
             };
             let role = if role == "assistant" { "model" } else { role };
             ids.push(turn_open);
-            append_plain_tokens(
-                self.tokenizer(),
-                &mut ids,
-                &format!("{role}\n{}", message.content),
-            )?;
+            let mut text = format!("{role}\n");
+            match &message.content {
+                ChatContent::Text(value) => text.push_str(value.trim()),
+                ChatContent::Parts(parts) => {
+                    for part in parts {
+                        match part {
+                            ContentPart::Text(value) => text.push_str(value.trim()),
+                            ContentPart::Image(data) => {
+                                let mut image = self.prepare_image(data, images.len())?;
+                                append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
+                                text.clear();
+                                ids.push(IMAGE_OPEN_TOKEN_ID);
+                                image.span_start = ids.len();
+                                ids.extend(std::iter::repeat_n(
+                                    IMAGE_SOFT_TOKEN_ID,
+                                    image.num_soft_tokens,
+                                ));
+                                ids.push(IMAGE_CLOSE_TOKEN_ID);
+                                images.push(image);
+                            }
+                        }
+                    }
+                }
+            }
+            append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
             ids.push(turn_close);
             append_plain_tokens(self.tokenizer(), &mut ids, "\n")?;
         }
@@ -210,7 +322,7 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         if ids.is_empty() {
             return Err(Error::InvalidInput("rendered prompt is empty".to_owned()));
         }
-        Ok(ids)
+        Ok(ChatPrompt { ids, images })
     }
 
     /// Generates tokens and invokes `on_token` after each UTF-8-safe text delta.
@@ -222,12 +334,42 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         messages: &[ChatMessage],
         options: GenerationOptions,
         stop_sequences: &[String],
+        on_token: F,
+    ) -> Result<GenerationResult>
+    where
+        F: FnMut(&str) -> Result<()>,
+    {
+        self.generate_prepared(
+            self.prepare_prompt(messages)?,
+            options,
+            stop_sequences,
+            on_token,
+        )
+    }
+
+    /// Generates from a previously validated prompt.
+    ///
+    /// # Errors
+    /// Returns GPU, sampling and callback errors.
+    pub fn generate_prepared<F>(
+        &self,
+        prompt: ChatPrompt,
+        options: GenerationOptions,
+        stop_sequences: &[String],
         mut on_token: F,
     ) -> Result<GenerationResult>
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let prompt_ids = self.render_prompt(messages)?;
+        // All clones share a single append-only suffix cache.
+        let _session = self
+            .generation
+            .lock()
+            .map_err(|_| Error::InvalidInput("generation lock poisoned".into()))?;
+        let ChatPrompt {
+            ids: prompt_ids,
+            images,
+        } = prompt;
         let max_tokens = options.max_tokens.clamp(1, 4096);
         let temperature = if options.temperature.is_finite() {
             options.temperature.max(0.0)
@@ -249,12 +391,24 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         let mut emitted = String::new();
         let mut first_token_at = None;
         let mut finish_reason = "length".to_owned();
+        let prefix = if images.is_empty() {
+            None
+        } else {
+            Some(self.inner.image_prefix(state_ids, &images)?)
+        };
+        drop(images);
         for _ in 0..max_tokens {
             let next = if temperature == 0.0 && !generated_ids.is_empty() {
-                self.inner
-                    .greedy_token_with_state_prefix_incremental(state_ids, &question_ids)?
+                if let Some(key) = &prefix {
+                    self.inner.image_prefix_greedy(key, &question_ids)?
+                } else {
+                    self.inner
+                        .greedy_token_with_state_prefix_incremental(state_ids, &question_ids)?
+                }
             } else {
-                let hidden = if generated_ids.is_empty() {
+                let hidden = if let Some(key) = &prefix {
+                    self.inner.image_prefix_hidden(key, &question_ids)?
+                } else if generated_ids.is_empty() {
                     self.inner
                         .forward_hidden_with_state_prefix(state_ids, &question_ids)?
                 } else {

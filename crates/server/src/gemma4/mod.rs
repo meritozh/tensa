@@ -23,7 +23,10 @@ use axum::{
     routing::post,
 };
 use futures_util::stream;
-use gemma4_rs::{ChatMessage, Gemma4Model, GenerationOptions, GenerationResult};
+use gemma4_rs::{
+    ChatContent, ChatMessage, ChatPrompt, ContentPart, Gemma4Model, GenerationOptions,
+    GenerationResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tensa_runtime::{
@@ -41,6 +44,8 @@ pub struct Config {
     pub model_dir: PathBuf,
     /// Maximum accepted request body size.
     pub max_body_bytes: usize,
+    /// Skip the vision tower and reject image input.
+    pub no_vision: bool,
 }
 
 /// Shared Gemma 4 capability state.
@@ -67,6 +72,7 @@ impl AppState {
         let estimated_bytes = estimate_resident_bytes(&config.model_dir);
         let loader = Arc::new(Gemma4EngineLoader {
             model_dir: config.model_dir.clone(),
+            no_vision: config.no_vision,
             backend,
         });
         manager.register_model(
@@ -124,6 +130,7 @@ impl LoadedModel for Gemma4Engine {
 
 #[derive(Debug, Clone)]
 struct Gemma4EngineLoader {
+    no_vision: bool,
     model_dir: PathBuf,
     backend: Arc<tensa::DefaultBackend>,
 }
@@ -139,11 +146,14 @@ impl ModelLoader for Gemma4EngineLoader {
                 ),
             });
         }
-        let model = Gemma4Model::load(Arc::clone(&self.backend), &self.model_dir).map_err(|e| {
-            RuntimeError::LoadFailed {
-                id: desc.id.clone(),
-                reason: e.to_string(),
-            }
+        let model = Gemma4Model::load_with_vision(
+            Arc::clone(&self.backend),
+            &self.model_dir,
+            !self.no_vision,
+        )
+        .map_err(|e| RuntimeError::LoadFailed {
+            id: desc.id.clone(),
+            reason: e.to_string(),
         })?;
         Ok(Box::new(Gemma4Engine { model }))
     }
@@ -244,7 +254,7 @@ async fn chat_completions(
     State(state): State<AppState>,
     Json(request): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    let messages = parse_messages(&request.messages)?;
+    let messages = parse_messages(&request.messages, state.config.no_vision)?;
     let max_tokens = request
         .max_completion_tokens
         .or(request.max_tokens)
@@ -258,6 +268,7 @@ async fn chat_completions(
     };
     let model_name = request.model.unwrap_or_else(|| state.model_id.clone());
     let (engine, lease) = state.acquire().await?;
+    let messages = prepare_prompt(engine.clone(), messages).await?;
     state.requests.fetch_add(1, Ordering::Relaxed);
     if request.stream {
         let stream = stream_generation(
@@ -298,7 +309,7 @@ async fn anthropic_messages(
         values.push(json!({"role": "system", "content": system}));
     }
     values.extend(request.messages);
-    let messages = parse_messages(&values)?;
+    let messages = parse_messages(&values, state.config.no_vision)?;
     let options = GenerationOptions {
         max_tokens: request.max_tokens.clamp(1, 4096),
         temperature: request.temperature.unwrap_or(0.0),
@@ -307,6 +318,7 @@ async fn anthropic_messages(
     };
     let model_name = request.model.unwrap_or_else(|| state.model_id.clone());
     let (engine, lease) = state.acquire().await?;
+    let messages = prepare_prompt(engine.clone(), messages).await?;
     state.requests.fetch_add(1, Ordering::Relaxed);
     if request.stream {
         let stream = anthropic_stream_generation(
@@ -339,14 +351,14 @@ async fn anthropic_messages(
 
 async fn run_generation(
     engine: Arc<Gemma4Engine>,
-    messages: Vec<ChatMessage>,
+    messages: ChatPrompt,
     options: GenerationOptions,
     stops: Vec<String>,
 ) -> Result<GenerationResult, ApiError> {
     tokio::task::spawn_blocking(move || {
         engine
             .model
-            .generate(&messages, options, &stops, |_| Ok(()))
+            .generate_prepared(messages, options, &stops, |_| Ok(()))
             .map_err(|e| ApiError::internal(e.to_string()))
     })
     .await
@@ -356,7 +368,7 @@ async fn run_generation(
 fn stream_generation(
     engine: Arc<Gemma4Engine>,
     lease: ModelLease,
-    messages: Vec<ChatMessage>,
+    messages: ChatPrompt,
     options: GenerationOptions,
     stops: Vec<String>,
     model: String,
@@ -364,10 +376,14 @@ fn stream_generation(
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::task::spawn_blocking(move || {
-        let result = engine.model.generate(&messages, options, &stops, |delta| {
-            tx.send(StreamMessage::Token(delta.to_owned()))
-                .map_err(|_| gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned()))
-        });
+        let result = engine
+            .model
+            .generate_prepared(messages, options, &stops, |delta| {
+                tx.send(StreamMessage::Token(delta.to_owned()))
+                    .map_err(|_| {
+                        gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned())
+                    })
+            });
         match result {
             Ok(generation) => {
                 counter.fetch_add(generation.completion_tokens as u64, Ordering::Relaxed);
@@ -417,7 +433,7 @@ fn stream_generation(
 fn anthropic_stream_generation(
     engine: Arc<Gemma4Engine>,
     lease: ModelLease,
-    messages: Vec<ChatMessage>,
+    messages: ChatPrompt,
     options: GenerationOptions,
     stops: Vec<String>,
     model: String,
@@ -427,10 +443,14 @@ fn anthropic_stream_generation(
     let message_id = format!("msg_gemma4_{}", unix_timestamp());
     let start = json!({"type":"message_start","message":{"id":message_id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":Value::Null,"stop_sequence":Value::Null,"usage":{"input_tokens":0,"output_tokens":0}}});
     tokio::task::spawn_blocking(move || {
-        let result = engine.model.generate(&messages, options, &stops, |delta| {
-            tx.send(StreamMessage::Token(delta.to_owned()))
-                .map_err(|_| gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned()))
-        });
+        let result = engine
+            .model
+            .generate_prepared(messages, options, &stops, |delta| {
+                tx.send(StreamMessage::Token(delta.to_owned()))
+                    .map_err(|_| {
+                        gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned())
+                    })
+            });
         match result {
             Ok(generation) => {
                 counter.fetch_add(generation.completion_tokens as u64, Ordering::Relaxed);
@@ -490,12 +510,71 @@ fn anthropic_stream_generation(
     response
 }
 
-fn parse_messages(values: &[Value]) -> Result<Vec<ChatMessage>, ApiError> {
+async fn prepare_prompt(
+    engine: Arc<Gemma4Engine>,
+    messages: Vec<ChatMessage>,
+) -> Result<ChatPrompt, ApiError> {
+    tokio::task::spawn_blocking(move || engine.model.prepare_prompt(&messages))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::bad_request(e.to_string()))
+}
+
+fn parse_part(part: &Value, no_vision: bool, count: &mut usize) -> Result<ContentPart, ApiError> {
+    if let Some(text) = part.as_str() {
+        return Ok(ContentPart::Text(text.to_owned()));
+    }
+    let kind = part["type"].as_str();
+    if kind == Some("text") || (kind.is_none() && part.get("text").is_some()) {
+        return part["text"]
+            .as_str()
+            .map(|s| ContentPart::Text(s.to_owned()))
+            .ok_or_else(|| ApiError::bad_request("text part requires a string"));
+    }
+    if !matches!(kind, Some("image_url" | "image")) {
+        return Err(ApiError::bad_request("unsupported message part"));
+    }
+    if no_vision {
+        return Err(ApiError::bad_request("vision disabled by --no-vision"));
+    }
+    *count += 1;
+    if *count > gemma4_rs::MAX_IMAGES {
+        return Err(ApiError::bad_request("at most four images per request"));
+    }
+    let data = if kind == Some("image_url") {
+        let url = &part["image_url"];
+        url.as_str().or_else(|| url["url"].as_str())
+            .filter(|s| s.starts_with("data:image/") && s.contains(";base64,"))
+            .ok_or_else(|| ApiError::bad_request("image_url requires an inline data:image/...;base64 URI; remote URLs are unsupported"))?
+    } else {
+        let source = &part["source"];
+        if source["type"] != "base64"
+            || !source["media_type"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("image/") && m.len() > 6)
+        {
+            return Err(ApiError::bad_request(
+                "image requires a base64 source with image media_type",
+            ));
+        }
+        source["data"]
+            .as_str()
+            .filter(|s| !s.contains(','))
+            .ok_or_else(|| ApiError::bad_request("image source requires base64 data"))?
+    };
+    if data.len() > gemma4_rs::MAX_IMAGE_CHARS {
+        return Err(ApiError::bad_request("image exceeds 16 MiB limit"));
+    }
+    Ok(ContentPart::Image(data.to_owned()))
+}
+
+fn parse_messages(values: &[Value], no_vision: bool) -> Result<Vec<ChatMessage>, ApiError> {
     if values.is_empty() || values.len() > 256 {
         return Err(ApiError::bad_request(
             "messages must contain between 1 and 256 entries",
         ));
     }
+    let mut count = 0;
     values
         .iter()
         .map(|value| {
@@ -510,17 +589,14 @@ fn parse_messages(values: &[Value]) -> Result<Vec<ChatMessage>, ApiError> {
                 .get("content")
                 .ok_or_else(|| ApiError::bad_request("message content is required"))?;
             let content = match content {
-                Value::String(text) => text.clone(),
-                Value::Array(parts) => parts
-                    .iter()
-                    .filter_map(|part| {
-                        part.get("text")
-                            .and_then(Value::as_str)
-                            .or_else(|| part.as_str())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(""),
-                other => other.to_string(),
+                Value::String(text) => ChatContent::Text(text.clone()),
+                Value::Array(parts) => ChatContent::Parts(
+                    parts
+                        .iter()
+                        .map(|p| parse_part(p, no_vision, &mut count))
+                        .collect::<Result<_, _>>()?,
+                ),
+                _ => return Err(ApiError::bad_request("content must be text or an array")),
             };
             Ok(ChatMessage {
                 role: role.to_owned(),
@@ -588,5 +664,47 @@ impl IntoResponse for ApiError {
             Json(json!({"error": {"message": self.message, "type": "gemma4_error"}})),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_interleaved_image_formats() -> Result<(), ApiError> {
+        let uri = "data:image/png;base64,YQ==";
+        let messages = parse_messages(
+            &[json!({"role":"user","content":[
+                {"type":"text","text":"before"},
+                {"type":"image_url","image_url":{"url":uri}},
+                {"type":"text","text":"between"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"Yg=="}},
+                {"type":"image_url","image_url":uri}
+            ]})],
+            false,
+        )?;
+        assert!(
+            matches!(messages.first().map(|m| &m.content), Some(ChatContent::Parts(parts))
+            if matches!(parts.as_slice(), [ContentPart::Text(a),ContentPart::Image(b),ContentPart::Text(c),ContentPart::Image(d),ContentPart::Image(e)]
+                if a == "before" && b == uri && c == "between" && d == "Yg==" && e == uri))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_remote_disabled_and_excess_images_before_loading() {
+        let image = json!({"type":"image_url","image_url":"data:image/png;base64,YQ=="});
+        let remote = json!({"type":"image_url","image_url":{"url":"https://example.org/a.png"}});
+        for (parts, disabled) in [
+            (vec![remote], false),
+            (vec![image.clone()], true),
+            (vec![image; 5], false),
+        ] {
+            let result = parse_messages(&[json!({"role":"user","content":parts})], disabled);
+            assert!(
+                matches!(result, Err(error) if error.status == axum::http::StatusCode::BAD_REQUEST)
+            );
+        }
     }
 }

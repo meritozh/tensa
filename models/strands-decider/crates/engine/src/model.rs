@@ -404,6 +404,10 @@ struct StateCacheKey {
     causal: bool,
 }
 
+/// Identity of a cached causal image prompt, including ordered patch data and spans.
+#[derive(Debug)]
+pub struct ImagePrefix(StateCacheKey);
+
 impl StateCacheKey {
     fn compute(state_ids: &[u32], images: &[PreparedImage], causal: bool) -> Self {
         let mut h = blake3::Hasher::new();
@@ -1497,6 +1501,67 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             .checked_sub(width)
             .ok_or_else(|| StrandsDeciderError::InvalidRequest("empty hidden output".to_owned()))?;
         Ok(hidden[last..].to_vec())
+    }
+
+    /// Prefills a causal multimodal state once. Subsequent steps need only the returned key.
+    ///
+    /// # Errors
+    /// Fails if the tower or cache is unavailable, or prefill fails.
+    pub fn image_prefix(&self, ids: &[u32], images: &[PreparedImage]) -> Result<ImagePrefix> {
+        if ids.is_empty() || images.is_empty() || !self.supports_images() {
+            return Err(StrandsDeciderError::InvalidRequest(
+                "expected a nonempty prompt and a loaded vision tower".into(),
+            ));
+        }
+        let key = StateCacheKey::compute(ids, images, true);
+        let cached = {
+            let mut rt = self.scratch.lock().map_err(|_| {
+                StrandsDeciderError::Config("internal scratch lock poisoned".into())
+            })?;
+            if !rt
+                .state_kv
+                .can_cache(CachedStateKv::<B::Buffer>::estimate_bytes(
+                    &self.config.text,
+                    ids.len(),
+                ))
+            {
+                return Err(StrandsDeciderError::InvalidRequest(
+                    "image prompt exceeds state KV cache budget".into(),
+                ));
+            }
+            rt.decode_kv = None;
+            rt.state_kv.entries.contains_key(&key)
+        };
+        if !cached {
+            self.forward_single(ids, images, &[], true, true)?;
+        }
+        Ok(ImagePrefix(key))
+    }
+
+    /// Seeds or appends to the generated suffix of a cached image prompt.
+    ///
+    /// # Errors
+    /// Fails on an empty suffix, cache eviction, or GPU failure.
+    pub fn image_prefix_hidden(&self, prefix: &ImagePrefix, suffix: &[u32]) -> Result<Vec<bf16>> {
+        self.try_forward_from_cached_state(&prefix.0, prefix.0.state_len, &[suffix], true)?
+            .ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest(
+                    "empty suffix or image prefix no longer cached".into(),
+                )
+            })
+    }
+
+    /// Returns the greedy next token using the exact multimodal state key.
+    ///
+    /// # Errors
+    /// Fails on an empty suffix, cache eviction, or GPU failure.
+    pub fn image_prefix_greedy(&self, prefix: &ImagePrefix, suffix: &[u32]) -> Result<u32> {
+        if let Some(token) =
+            self.try_greedy_from_cached_state(&prefix.0, prefix.0.state_len, suffix)?
+        {
+            return Ok(token);
+        }
+        self.greedy_token_from_hidden(&self.image_prefix_hidden(prefix, suffix)?)
     }
 
     /// Runs a question sequence while retaining its KV rows for append-only single-token decode.
