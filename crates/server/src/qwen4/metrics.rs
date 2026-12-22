@@ -3,13 +3,15 @@
 use std::{
     fmt::Write,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Instant,
 };
 
 use qwen4_rs_engine::StreamGenerationStats;
 
 /// Atomic counters and gauges rendered on `GET /metrics` in Prometheus text format.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ServerMetrics {
+    created_at: Instant,
     requests_total: AtomicU64,
     requests_failed: AtomicU64,
     requests_cancelled: AtomicU64,
@@ -26,13 +28,74 @@ pub struct ServerMetrics {
     in_flight_requests: AtomicUsize,
     last_active_gpu_bytes: AtomicU64,
     last_peak_gpu_bytes: AtomicU64,
+    live_window_start_ms: AtomicU64,
+    live_window_tokens: AtomicU64,
+    live_last_token_ms: AtomicU64,
+    live_decode_tps_milli: AtomicU64,
+    last_decode_tps_milli: AtomicU64,
+    last_prefill_tps_milli: AtomicU64,
+    last_ttft_micros: AtomicU64,
+}
+
+impl Default for ServerMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ServerMetrics {
     /// Creates a zeroed metrics registry.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            created_at: Instant::now(),
+            requests_total: AtomicU64::new(0),
+            requests_failed: AtomicU64::new(0),
+            requests_cancelled: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            cached_prefix_tokens_total: AtomicU64::new(0),
+            prefix_cache_hits_total: AtomicU64::new(0),
+            generated_tokens_total: AtomicU64::new(0),
+            ttft_micros_total: AtomicU64::new(0),
+            decode_micros_total: AtomicU64::new(0),
+            mtp_drafts_total: AtomicU64::new(0),
+            mtp_accepted_total: AtomicU64::new(0),
+            state_forks_total: AtomicU64::new(0),
+            active_states: AtomicUsize::new(0),
+            in_flight_requests: AtomicUsize::new(0),
+            last_active_gpu_bytes: AtomicU64::new(0),
+            last_peak_gpu_bytes: AtomicU64::new(0),
+            live_window_start_ms: AtomicU64::new(0),
+            live_window_tokens: AtomicU64::new(0),
+            live_last_token_ms: AtomicU64::new(0),
+            live_decode_tps_milli: AtomicU64::new(0),
+            last_decode_tps_milli: AtomicU64::new(0),
+            last_prefill_tps_milli: AtomicU64::new(0),
+            last_ttft_micros: AtomicU64::new(0),
+        }
+    }
+
+    /// Records one emitted decode token to maintain the live rolling throughput gauge.
+    pub fn record_token(&self) {
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let prev_ms = self.live_last_token_ms.swap(now_ms, Ordering::Relaxed);
+        if prev_ms == 0 || now_ms.saturating_sub(prev_ms) > 2_000 {
+            self.live_window_start_ms.store(now_ms, Ordering::Relaxed);
+            self.live_window_tokens.store(1, Ordering::Relaxed);
+            return;
+        }
+        let tokens = self.live_window_tokens.fetch_add(1, Ordering::Relaxed) + 1;
+        let start_ms = self.live_window_start_ms.load(Ordering::Relaxed);
+        let elapsed_ms = now_ms.saturating_sub(start_ms);
+        if tokens >= 2 && elapsed_ms >= 100 {
+            let tps_milli = tokens.saturating_sub(1).saturating_mul(1_000_000) / elapsed_ms;
+            self.live_decode_tps_milli
+                .store(tps_milli, Ordering::Relaxed);
+            if elapsed_ms >= 1_500 {
+                self.live_window_start_ms.store(now_ms, Ordering::Relaxed);
+                self.live_window_tokens.store(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Records the start of an HTTP inference request.
@@ -73,6 +136,26 @@ impl ServerMetrics {
         self.ttft_micros_total.fetch_add(ttft_us, Ordering::Relaxed);
         self.decode_micros_total
             .fetch_add(decode_us, Ordering::Relaxed);
+        if ttft_us > 0 {
+            self.last_ttft_micros.store(ttft_us, Ordering::Relaxed);
+        }
+        if stats.decode_secs.is_finite() && stats.decode_secs > 0.0 && stats.generated_tokens > 0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let last_decode_milli =
+                ((stats.generated_tokens as f64 / stats.decode_secs) * 1_000.0).max(0.0) as u64;
+            self.last_decode_tps_milli
+                .store(last_decode_milli, Ordering::Relaxed);
+        }
+        let uncached_prompt = stats
+            .prompt_tokens
+            .saturating_sub(stats.cached_prefix_tokens);
+        if stats.ttft_secs.is_finite() && stats.ttft_secs > 0.0 && uncached_prompt > 0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let prefill_milli =
+                ((uncached_prompt as f64 / stats.ttft_secs) * 1_000.0).max(0.0) as u64;
+            self.last_prefill_tps_milli
+                .store(prefill_milli, Ordering::Relaxed);
+        }
         self.mtp_drafts_total
             .fetch_add(stats.mtp_total_drafts as u64, Ordering::Relaxed);
         self.mtp_accepted_total
@@ -122,8 +205,20 @@ impl ServerMetrics {
         } else {
             0.0
         };
+        let in_flight = self.in_flight_requests.load(Ordering::Relaxed);
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_tok_ms = self.live_last_token_ms.load(Ordering::Relaxed);
+        let live_decode_tps =
+            if in_flight > 0 && last_tok_ms > 0 && now_ms.saturating_sub(last_tok_ms) <= 2_500 {
+                self.live_decode_tps_milli.load(Ordering::Relaxed) as f64 / 1_000.0
+            } else {
+                0.0
+            };
+        let last_decode_tps = self.last_decode_tps_milli.load(Ordering::Relaxed) as f64 / 1_000.0;
+        let prefill_tps = self.last_prefill_tps_milli.load(Ordering::Relaxed) as f64 / 1_000.0;
+        let last_ttft_secs = self.last_ttft_micros.load(Ordering::Relaxed) as f64 / 1e6;
 
-        let mut out = String::with_capacity(1024);
+        let mut out = String::with_capacity(1280);
         let _ = writeln!(out, "# TYPE qwen4_requests_total counter");
         let _ = writeln!(out, "qwen4_requests_total {reqs}");
         let _ = writeln!(out, "# TYPE qwen4_requests_failed_total counter");
@@ -131,11 +226,7 @@ impl ServerMetrics {
         let _ = writeln!(out, "# TYPE qwen4_requests_cancelled_total counter");
         let _ = writeln!(out, "qwen4_requests_cancelled_total {cancelled}");
         let _ = writeln!(out, "# TYPE qwen4_in_flight_requests gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_in_flight_requests {}",
-            self.in_flight_requests.load(Ordering::Relaxed)
-        );
+        let _ = writeln!(out, "qwen4_in_flight_requests {in_flight}");
         let _ = writeln!(out, "# TYPE qwen4_prompt_tokens_total counter");
         let _ = writeln!(out, "qwen4_prompt_tokens_total {prompt_toks}");
         let _ = writeln!(out, "# TYPE qwen4_cached_prefix_tokens_total counter");
@@ -150,6 +241,14 @@ impl ServerMetrics {
         let _ = writeln!(out, "qwen4_decode_seconds_total {decode_secs:.6}");
         let _ = writeln!(out, "# TYPE qwen4_decode_tok_per_sec gauge");
         let _ = writeln!(out, "qwen4_decode_tok_per_sec {avg_decode_tps:.2}");
+        let _ = writeln!(out, "# TYPE qwen4_live_decode_tok_per_sec gauge");
+        let _ = writeln!(out, "qwen4_live_decode_tok_per_sec {live_decode_tps:.2}");
+        let _ = writeln!(out, "# TYPE qwen4_last_decode_tok_per_sec gauge");
+        let _ = writeln!(out, "qwen4_last_decode_tok_per_sec {last_decode_tps:.2}");
+        let _ = writeln!(out, "# TYPE qwen4_prefill_tok_per_sec gauge");
+        let _ = writeln!(out, "qwen4_prefill_tok_per_sec {prefill_tps:.2}");
+        let _ = writeln!(out, "# TYPE qwen4_last_ttft_seconds gauge");
+        let _ = writeln!(out, "qwen4_last_ttft_seconds {last_ttft_secs:.6}");
         let _ = writeln!(out, "# TYPE qwen4_mtp_acceptance_ratio gauge");
         let _ = writeln!(out, "qwen4_mtp_acceptance_ratio {mtp_ratio:.4}");
         let _ = writeln!(out, "# TYPE qwen4_state_forks_total counter");
@@ -177,5 +276,30 @@ impl ServerMetrics {
             self.last_peak_gpu_bytes.load(Ordering::Relaxed)
         );
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qwen4_rs_core::FinishReason;
+
+    #[test]
+    fn test_should_render_last_request_and_live_metrics() {
+        let metrics = ServerMetrics::new();
+        let mut stats = StreamGenerationStats::default();
+        stats.prompt_tokens = 200;
+        stats.cached_prefix_tokens = 50;
+        stats.generated_tokens = 60;
+        stats.ttft_secs = 0.5;
+        stats.decode_secs = 1.5;
+        stats.finish_reason = FinishReason::Stop;
+        metrics.record_generation(&stats);
+
+        let text = metrics.render_prometheus();
+        assert!(text.contains("qwen4_last_decode_tok_per_sec 40.00\n"));
+        assert!(text.contains("qwen4_prefill_tok_per_sec 300.00\n"));
+        assert!(text.contains("qwen4_last_ttft_seconds 0.500000\n"));
+        assert!(text.contains("qwen4_live_decode_tok_per_sec 0.00\n"));
     }
 }

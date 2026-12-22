@@ -1495,7 +1495,10 @@ fn run_gpu_thread(
                                             cfg.mtp_enabled,
                                             cfg.mtp_draft_depth,
                                             &cancel,
-                                            |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                            |t| {
+                                                metrics.record_token();
+                                                tx.send(TokenEvent::Token(t)).is_ok()
+                                            },
                                         ) {
                                             Ok((session, StreamStepOutcome::Continue)) => {
                                                 active_sessions.push(ActiveSession {
@@ -1618,6 +1621,7 @@ fn run_gpu_thread(
                 &mut active,
                 PREFILL_CHUNK_QUANTUM,
                 &mut prefix_cache,
+                &metrics,
             );
             handle_session_outcome(
                 &model,
@@ -1674,7 +1678,7 @@ fn run_gpu_thread(
         if has_paged_decode && decode_indices.len() >= 2 {
             let idx = decode_indices[0];
             let mut active = active_sessions.remove(idx);
-            let outcome = step_solo_session(&model, &mut active, 1, &mut prefix_cache);
+            let outcome = step_solo_session(&model, &mut active, 1, &mut prefix_cache, &metrics);
             handle_session_outcome(
                 &model,
                 &message_end_tokens,
@@ -1693,7 +1697,8 @@ fn run_gpu_thread(
             } else {
                 1
             };
-            let outcome = step_solo_session(&model, &mut active, quantum, &mut prefix_cache);
+            let outcome =
+                step_solo_session(&model, &mut active, quantum, &mut prefix_cache, &metrics);
             handle_session_outcome(
                 &model,
                 &message_end_tokens,
@@ -1708,7 +1713,7 @@ fn run_gpu_thread(
         } else if decode_indices.len() == 1 {
             let idx = decode_indices[0];
             let mut active = active_sessions.remove(idx);
-            let outcome = step_solo_session(&model, &mut active, 1, &mut prefix_cache);
+            let outcome = step_solo_session(&model, &mut active, 1, &mut prefix_cache, &metrics);
             handle_session_outcome(
                 &model,
                 &message_end_tokens,
@@ -2015,7 +2020,10 @@ fn run_gpu_thread(
                                                 active.session.commit_batched_mtp_outcome(
                                                     outcome,
                                                     &cancel,
-                                                    |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                                    |t| {
+                                                        metrics.record_token();
+                                                        tx.send(TokenEvent::Token(t)).is_ok()
+                                                    },
                                                 );
                                             match commit_res {
                                                 Ok(StreamStepOutcome::Continue) => {
@@ -2251,7 +2259,10 @@ fn run_gpu_thread(
                                                         tok,
                                                         &cancel,
                                                         g_opt,
-                                                        |t| tx.send(TokenEvent::Token(t)).is_ok(),
+                                                        |t| {
+                                                            metrics.record_token();
+                                                            tx.send(TokenEvent::Token(t)).is_ok()
+                                                        },
                                                     );
                                                 match commit_res {
                                                     Ok(StreamStepOutcome::Continue) => {
@@ -2319,6 +2330,7 @@ fn run_gpu_thread(
                                                                         &cancel,
                                                                         g_opt,
                                                                         |t| {
+                                                                            metrics.record_token();
                                                                             tx.send(
                                                                                 TokenEvent::Token(
                                                                                     t,
@@ -2501,6 +2513,7 @@ fn step_solo_session(
     active: &mut ActiveSession,
     decode_quantum: usize,
     prefix_cache: &mut PrefixCache,
+    metrics: &ServerMetrics,
 ) -> qwen4_rs_engine::Result<StreamStepOutcome> {
     let prompt_for_cp = active.req.prompt_ids.clone();
     let header_cp = active.header_checkpoint_len;
@@ -2526,7 +2539,10 @@ fn step_solo_session(
                 prefix_cache.insert(prefix_slice.to_vec(), cloned, kind, None);
             }
         },
-        |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
+        |tok| {
+            metrics.record_token();
+            tx.send(TokenEvent::Token(tok)).is_ok()
+        },
     )
 }
 

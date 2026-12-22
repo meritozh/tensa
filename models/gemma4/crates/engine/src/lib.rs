@@ -118,10 +118,29 @@ pub struct GenerationResult {
     pub completion_tokens: usize,
     /// Time to first generated token in seconds.
     pub ttft_secs: f64,
+    /// Decode duration after the first token in seconds.
+    pub decode_secs: f64,
     /// Generation throughput in tokens per second.
     pub generation_tps: f64,
     /// Why generation stopped.
     pub finish_reason: String,
+}
+
+/// Live per-token generation progress emitted during decoding.
+#[derive(Debug, Clone, Copy)]
+pub struct GenerationProgress {
+    /// Total prompt tokens for this request.
+    pub prompt_tokens: usize,
+    /// Number of generated tokens decoded so far (at least 1).
+    pub completion_tokens: usize,
+    /// Time to first generated token in seconds.
+    pub ttft_secs: f64,
+    /// Decode duration after the first token in seconds.
+    pub decode_secs: f64,
+    /// Current rolling decode throughput in tokens per second.
+    pub live_decode_tps: f64,
+    /// Prefill throughput in tokens per second (`prompt_tokens / ttft_secs`).
+    pub prefill_tps: f64,
 }
 
 /// A resident Gemma 4 model with tied embedding/language-model weights.
@@ -357,10 +376,29 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         prompt: ChatPrompt,
         options: GenerationOptions,
         stop_sequences: &[String],
-        mut on_token: F,
+        on_token: F,
     ) -> Result<GenerationResult>
     where
         F: FnMut(&str) -> Result<()>,
+    {
+        self.generate_prepared_with_progress(prompt, options, stop_sequences, on_token, |_| {})
+    }
+
+    /// Generates from a previously validated prompt while reporting per-token live progress.
+    ///
+    /// # Errors
+    /// Returns GPU, sampling and callback errors.
+    pub fn generate_prepared_with_progress<F, P>(
+        &self,
+        prompt: ChatPrompt,
+        options: GenerationOptions,
+        stop_sequences: &[String],
+        mut on_token: F,
+        mut on_progress: P,
+    ) -> Result<GenerationResult>
+    where
+        F: FnMut(&str) -> Result<()>,
+        P: FnMut(GenerationProgress),
     {
         // All clones share a single append-only suffix cache.
         let _session = self
@@ -399,6 +437,7 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         };
         drop(images);
         let mut last_token_at = started;
+        let mut recent_tokens = [started; 16];
         let mut pending = String::new();
         let mut decoder = self.tokenizer().decode_stream(false);
         let mut stopped = false;
@@ -434,9 +473,40 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                 break;
             }
             last_token_at = Instant::now();
-            first_token_at.get_or_insert(last_token_at);
+            let first = *first_token_at.get_or_insert(last_token_at);
+            let token_idx = generated_ids.len();
+            recent_tokens[token_idx % recent_tokens.len()] = last_token_at;
             generated_ids.push(next);
             question_ids.push(next);
+            let ttft_secs = first.duration_since(started).as_secs_f64();
+            let decode_secs = last_token_at.duration_since(first).as_secs_f64();
+            let prefill_tps = if ttft_secs > 0.0 {
+                prompt_ids.len() as f64 / ttft_secs
+            } else {
+                0.0
+            };
+            let live_decode_tps = if token_idx > 0 {
+                let window_span = token_idx.min(recent_tokens.len() - 1);
+                let oldest_idx = token_idx - window_span;
+                let window_secs = last_token_at
+                    .duration_since(recent_tokens[oldest_idx % recent_tokens.len()])
+                    .as_secs_f64();
+                if window_secs > 0.0 {
+                    window_span as f64 / window_secs
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            on_progress(GenerationProgress {
+                prompt_tokens: prompt_ids.len(),
+                completion_tokens: generated_ids.len(),
+                ttft_secs,
+                decode_secs,
+                live_decode_tps,
+                prefill_tps,
+            });
             let piece = decoder
                 .step(next)
                 .map_err(|e| Error::Tokenizer(e.to_string()))?;
@@ -494,6 +564,7 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
             prompt_tokens: prompt_ids.len(),
             completion_tokens: generated_ids.len(),
             ttft_secs,
+            decode_secs: elapsed,
             generation_tps,
             finish_reason,
         })

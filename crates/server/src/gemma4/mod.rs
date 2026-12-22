@@ -7,12 +7,13 @@
 
 use std::{
     any::Any,
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -25,7 +26,7 @@ use axum::{
 use futures_util::stream;
 use gemma4_rs::{
     ChatContent, ChatMessage, ChatPrompt, ContentPart, Gemma4Model, GenerationOptions,
-    GenerationResult,
+    GenerationProgress, GenerationResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,6 +49,217 @@ pub struct Config {
     pub no_vision: bool,
 }
 
+/// Lock-free Prometheus metrics registry for native Gemma 4 routes.
+#[derive(Debug)]
+pub struct Gemma4Metrics {
+    created_at: Instant,
+    requests_total: AtomicU64,
+    requests_failed: AtomicU64,
+    requests_cancelled: AtomicU64,
+    in_flight_requests: AtomicUsize,
+    prompt_tokens_total: AtomicU64,
+    generated_tokens_total: AtomicU64,
+    ttft_micros_total: AtomicU64,
+    decode_micros_total: AtomicU64,
+    live_decode_tps_milli: AtomicU64,
+    last_decode_tps_milli: AtomicU64,
+    last_prefill_tps_milli: AtomicU64,
+    last_ttft_micros: AtomicU64,
+    last_token_ms: AtomicU64,
+    active_gpu_bytes: AtomicU64,
+}
+
+impl Default for Gemma4Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gemma4Metrics {
+    /// Creates a zeroed Gemma 4 metrics registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            created_at: Instant::now(),
+            requests_total: AtomicU64::new(0),
+            requests_failed: AtomicU64::new(0),
+            requests_cancelled: AtomicU64::new(0),
+            in_flight_requests: AtomicUsize::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            generated_tokens_total: AtomicU64::new(0),
+            ttft_micros_total: AtomicU64::new(0),
+            decode_micros_total: AtomicU64::new(0),
+            live_decode_tps_milli: AtomicU64::new(0),
+            last_decode_tps_milli: AtomicU64::new(0),
+            last_prefill_tps_milli: AtomicU64::new(0),
+            last_ttft_micros: AtomicU64::new(0),
+            last_token_ms: AtomicU64::new(0),
+            active_gpu_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn start_request(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight_requests.fetch_add(1, Ordering::Relaxed);
+        InFlightGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    /// Updates live per-token telemetry during an active generation.
+    pub fn record_progress(&self, progress: GenerationProgress) {
+        self.generated_tokens_total.fetch_add(1, Ordering::Relaxed);
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_token_ms.store(now_ms, Ordering::Relaxed);
+        if progress.ttft_secs.is_finite() && progress.ttft_secs > 0.0 {
+            self.last_ttft_micros
+                .store(secs_to_micros(progress.ttft_secs), Ordering::Relaxed);
+        }
+        if progress.prefill_tps.is_finite() && progress.prefill_tps > 0.0 {
+            self.last_prefill_tps_milli
+                .store(rate_to_milli(progress.prefill_tps), Ordering::Relaxed);
+        }
+        if progress.live_decode_tps.is_finite() && progress.live_decode_tps > 0.0 {
+            self.live_decode_tps_milli
+                .store(rate_to_milli(progress.live_decode_tps), Ordering::Relaxed);
+        }
+    }
+
+    /// Records final telemetry for a completed generation request.
+    pub fn record_generation(&self, generation: &GenerationResult) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.prompt_tokens_total
+            .fetch_add(generation.prompt_tokens as u64, Ordering::Relaxed);
+        let ttft_us = secs_to_micros(generation.ttft_secs);
+        let decode_us = secs_to_micros(generation.decode_secs);
+        self.ttft_micros_total.fetch_add(ttft_us, Ordering::Relaxed);
+        self.decode_micros_total
+            .fetch_add(decode_us, Ordering::Relaxed);
+        if ttft_us > 0 {
+            self.last_ttft_micros.store(ttft_us, Ordering::Relaxed);
+        }
+        if generation.ttft_secs.is_finite()
+            && generation.ttft_secs > 0.0
+            && generation.prompt_tokens > 0
+        {
+            let prefill_tps = generation.prompt_tokens as f64 / generation.ttft_secs;
+            self.last_prefill_tps_milli
+                .store(rate_to_milli(prefill_tps), Ordering::Relaxed);
+        }
+        if generation.generation_tps.is_finite() && generation.generation_tps > 0.0 {
+            self.last_decode_tps_milli
+                .store(rate_to_milli(generation.generation_tps), Ordering::Relaxed);
+        }
+    }
+
+    /// Records a failed generation request.
+    pub fn record_failure(&self) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.requests_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a client-cancelled streaming request.
+    pub fn record_cancelled(&self) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Updates the resident GPU memory gauge for the loaded Gemma 4 model.
+    pub fn set_active_gpu_bytes(&self, bytes: u64) {
+        self.active_gpu_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Renders all Gemma 4 metrics in standard Prometheus text exposition format (`0.0.4`).
+    #[must_use]
+    pub fn render_prometheus(&self) -> String {
+        let reqs = self.requests_total.load(Ordering::Relaxed);
+        let failed = self.requests_failed.load(Ordering::Relaxed);
+        let cancelled = self.requests_cancelled.load(Ordering::Relaxed);
+        let in_flight = self.in_flight_requests.load(Ordering::Relaxed);
+        let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
+        let gen_toks = self.generated_tokens_total.load(Ordering::Relaxed);
+        let ttft_secs = self.ttft_micros_total.load(Ordering::Relaxed) as f64 / 1e6;
+        let decode_secs = self.decode_micros_total.load(Ordering::Relaxed) as f64 / 1e6;
+        let avg_decode_tps = if decode_secs > 0.0 {
+            gen_toks as f64 / decode_secs
+        } else {
+            0.0
+        };
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last_tok_ms = self.last_token_ms.load(Ordering::Relaxed);
+        let live_decode_tps = if in_flight > 0 && now_ms.saturating_sub(last_tok_ms) <= 2_500 {
+            self.live_decode_tps_milli.load(Ordering::Relaxed) as f64 / 1_000.0
+        } else {
+            0.0
+        };
+        let last_decode_tps = self.last_decode_tps_milli.load(Ordering::Relaxed) as f64 / 1_000.0;
+        let prefill_tps = self.last_prefill_tps_milli.load(Ordering::Relaxed) as f64 / 1_000.0;
+        let last_ttft_secs = self.last_ttft_micros.load(Ordering::Relaxed) as f64 / 1e6;
+        let active_gpu_bytes = self.active_gpu_bytes.load(Ordering::Relaxed);
+
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(out, "# TYPE gemma4_requests_total counter");
+        let _ = writeln!(out, "gemma4_requests_total {reqs}");
+        let _ = writeln!(out, "# TYPE gemma4_requests_failed_total counter");
+        let _ = writeln!(out, "gemma4_requests_failed_total {failed}");
+        let _ = writeln!(out, "# TYPE gemma4_requests_cancelled_total counter");
+        let _ = writeln!(out, "gemma4_requests_cancelled_total {cancelled}");
+        let _ = writeln!(out, "# TYPE gemma4_in_flight_requests gauge");
+        let _ = writeln!(out, "gemma4_in_flight_requests {in_flight}");
+        let _ = writeln!(out, "# TYPE gemma4_prompt_tokens_total counter");
+        let _ = writeln!(out, "gemma4_prompt_tokens_total {prompt_toks}");
+        let _ = writeln!(out, "# TYPE gemma4_tokens_generated_total counter");
+        let _ = writeln!(out, "gemma4_tokens_generated_total {gen_toks}");
+        let _ = writeln!(out, "# TYPE gemma4_ttft_seconds_total counter");
+        let _ = writeln!(out, "gemma4_ttft_seconds_total {ttft_secs:.6}");
+        let _ = writeln!(out, "# TYPE gemma4_decode_seconds_total counter");
+        let _ = writeln!(out, "gemma4_decode_seconds_total {decode_secs:.6}");
+        let _ = writeln!(out, "# TYPE gemma4_decode_tok_per_sec gauge");
+        let _ = writeln!(out, "gemma4_decode_tok_per_sec {avg_decode_tps:.2}");
+        let _ = writeln!(out, "# TYPE gemma4_live_decode_tok_per_sec gauge");
+        let _ = writeln!(out, "gemma4_live_decode_tok_per_sec {live_decode_tps:.2}");
+        let _ = writeln!(out, "# TYPE gemma4_last_decode_tok_per_sec gauge");
+        let _ = writeln!(out, "gemma4_last_decode_tok_per_sec {last_decode_tps:.2}");
+        let _ = writeln!(out, "# TYPE gemma4_prefill_tok_per_sec gauge");
+        let _ = writeln!(out, "gemma4_prefill_tok_per_sec {prefill_tps:.2}");
+        let _ = writeln!(out, "# TYPE gemma4_last_ttft_seconds gauge");
+        let _ = writeln!(out, "gemma4_last_ttft_seconds {last_ttft_secs:.6}");
+        let _ = writeln!(out, "# TYPE gemma4_active_gpu_bytes gauge");
+        let _ = writeln!(out, "gemma4_active_gpu_bytes {active_gpu_bytes}");
+        out
+    }
+}
+
+#[derive(Debug)]
+struct InFlightGuard {
+    metrics: Arc<Gemma4Metrics>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .in_flight_requests
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn secs_to_micros(secs: f64) -> u64 {
+    if secs.is_finite() && secs > 0.0 {
+        (secs * 1e6) as u64
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn rate_to_milli(rate: f64) -> u64 {
+    if rate.is_finite() && rate > 0.0 {
+        (rate * 1_000.0) as u64
+    } else {
+        0
+    }
+}
+
 /// Shared Gemma 4 capability state.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -57,8 +269,8 @@ pub struct AppState {
     pub model_id: String,
     /// Static server configuration.
     pub config: Arc<Config>,
-    requests: Arc<AtomicU64>,
-    generated_tokens: Arc<AtomicU64>,
+    /// Lock-free Prometheus telemetry registry.
+    pub metrics: Arc<Gemma4Metrics>,
 }
 
 impl AppState {
@@ -90,8 +302,7 @@ impl AppState {
             manager,
             model_id,
             config: Arc::new(config),
-            requests: Arc::new(AtomicU64::new(0)),
-            generated_tokens: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(Gemma4Metrics::new()),
         }
     }
 
@@ -104,6 +315,7 @@ impl AppState {
         let engine = lease
             .downcast_ref::<Gemma4Engine>()
             .ok_or_else(|| ApiError::internal("loaded model is not a native Gemma4 engine"))?;
+        self.metrics.set_active_gpu_bytes(engine.memory_bytes());
         Ok((Arc::new(engine.clone()), lease))
     }
 }
@@ -237,16 +449,14 @@ pub fn build_chat_v1_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Prometheus-compatible Gemma 4 counters.
+/// Prometheus-compatible Gemma 4 counters and live gauges.
 pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let requests = state.requests.load(Ordering::Relaxed);
-    let tokens = state.generated_tokens.load(Ordering::Relaxed);
     (
         [(
             axum::http::header::CONTENT_TYPE,
-            "text/plain; version=0.0.4",
+            "text/plain; version=0.0.4; charset=utf-8",
         )],
-        format!("gemma4_requests_total {requests}\ngemma4_tokens_generated_total {tokens}\n"),
+        state.metrics.render_prometheus(),
     )
 }
 
@@ -269,7 +479,6 @@ async fn chat_completions(
     let model_name = request.model.unwrap_or_else(|| state.model_id.clone());
     let (engine, lease) = state.acquire().await?;
     let messages = prepare_prompt(engine.clone(), messages).await?;
-    state.requests.fetch_add(1, Ordering::Relaxed);
     if request.stream {
         let stream = stream_generation(
             engine,
@@ -278,14 +487,19 @@ async fn chat_completions(
             options,
             request.stop,
             model_name,
-            state.generated_tokens.clone(),
+            Arc::clone(&state.metrics),
         );
         return Ok(stream.into_response());
     }
-    let generation = run_generation(engine, messages, options, request.stop).await?;
-    state
-        .generated_tokens
-        .fetch_add(generation.completion_tokens as u64, Ordering::Relaxed);
+    let _lease = lease;
+    let generation = run_generation(
+        engine,
+        messages,
+        options,
+        request.stop,
+        Arc::clone(&state.metrics),
+    )
+    .await?;
     let usage = Usage::from(&generation);
     Ok(Json(json!({
         "id": format!("chatcmpl-gemma4-{}", unix_timestamp()),
@@ -319,7 +533,6 @@ async fn anthropic_messages(
     let model_name = request.model.unwrap_or_else(|| state.model_id.clone());
     let (engine, lease) = state.acquire().await?;
     let messages = prepare_prompt(engine.clone(), messages).await?;
-    state.requests.fetch_add(1, Ordering::Relaxed);
     if request.stream {
         let stream = anthropic_stream_generation(
             engine,
@@ -328,14 +541,19 @@ async fn anthropic_messages(
             options,
             request.stop_sequences,
             model_name,
-            state.generated_tokens.clone(),
+            Arc::clone(&state.metrics),
         );
         return Ok(stream.into_response());
     }
-    let generation = run_generation(engine, messages, options, request.stop_sequences).await?;
-    state
-        .generated_tokens
-        .fetch_add(generation.completion_tokens as u64, Ordering::Relaxed);
+    let _lease = lease;
+    let generation = run_generation(
+        engine,
+        messages,
+        options,
+        request.stop_sequences,
+        Arc::clone(&state.metrics),
+    )
+    .await?;
     Ok(Json(json!({
         "id": format!("msg_gemma4_{}", unix_timestamp()),
         "type": "message",
@@ -354,15 +572,39 @@ async fn run_generation(
     messages: ChatPrompt,
     options: GenerationOptions,
     stops: Vec<String>,
+    metrics: Arc<Gemma4Metrics>,
 ) -> Result<GenerationResult, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        engine
-            .model
-            .generate_prepared(messages, options, &stops, |_| Ok(()))
-            .map_err(|e| ApiError::internal(e.to_string()))
+    let metrics_task = Arc::clone(&metrics);
+    let join_res = tokio::task::spawn_blocking(move || {
+        let _in_flight = metrics_task.start_request();
+        let result = engine.model.generate_prepared_with_progress(
+            messages,
+            options,
+            &stops,
+            |_| Ok(()),
+            |progress| metrics_task.record_progress(progress),
+        );
+        match result {
+            Ok(generation) => {
+                metrics_task.record_generation(&generation);
+                Ok(generation)
+            }
+            Err(error) => {
+                metrics_task.record_failure();
+                Err(ApiError::internal(error.to_string()))
+            }
+        }
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("Gemma4 generation task failed: {e}")))?
+    .await;
+    match join_res {
+        Ok(res) => res,
+        Err(error) => {
+            metrics.record_failure();
+            Err(ApiError::internal(format!(
+                "Gemma4 generation task failed: {error}"
+            )))
+        }
+    }
 }
 
 fn stream_generation(
@@ -372,25 +614,35 @@ fn stream_generation(
     options: GenerationOptions,
     stops: Vec<String>,
     model: String,
-    counter: Arc<AtomicU64>,
+    metrics: Arc<Gemma4Metrics>,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::task::spawn_blocking(move || {
-        let result = engine
-            .model
-            .generate_prepared(messages, options, &stops, |delta| {
+        let _in_flight = metrics.start_request();
+        let result = engine.model.generate_prepared_with_progress(
+            messages,
+            options,
+            &stops,
+            |delta| {
                 tx.send(StreamMessage::Token(delta.to_owned()))
                     .map_err(|_| {
                         gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned())
                     })
-            });
+            },
+            |progress| metrics.record_progress(progress),
+        );
         match result {
             Ok(generation) => {
-                counter.fetch_add(generation.completion_tokens as u64, Ordering::Relaxed);
+                metrics.record_generation(&generation);
                 let _ = tx.send(StreamMessage::Done(generation));
             }
             Err(error) => {
-                let _ = tx.send(StreamMessage::Error(error.to_string()));
+                if tx.is_closed() {
+                    metrics.record_cancelled();
+                } else {
+                    metrics.record_failure();
+                    let _ = tx.send(StreamMessage::Error(error.to_string()));
+                }
             }
         }
         drop(lease);
@@ -437,27 +689,37 @@ fn anthropic_stream_generation(
     options: GenerationOptions,
     stops: Vec<String>,
     model: String,
-    counter: Arc<AtomicU64>,
+    metrics: Arc<Gemma4Metrics>,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel();
     let message_id = format!("msg_gemma4_{}", unix_timestamp());
     let start = json!({"type":"message_start","message":{"id":message_id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":Value::Null,"stop_sequence":Value::Null,"usage":{"input_tokens":0,"output_tokens":0}}});
     tokio::task::spawn_blocking(move || {
-        let result = engine
-            .model
-            .generate_prepared(messages, options, &stops, |delta| {
+        let _in_flight = metrics.start_request();
+        let result = engine.model.generate_prepared_with_progress(
+            messages,
+            options,
+            &stops,
+            |delta| {
                 tx.send(StreamMessage::Token(delta.to_owned()))
                     .map_err(|_| {
                         gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned())
                     })
-            });
+            },
+            |progress| metrics.record_progress(progress),
+        );
         match result {
             Ok(generation) => {
-                counter.fetch_add(generation.completion_tokens as u64, Ordering::Relaxed);
+                metrics.record_generation(&generation);
                 let _ = tx.send(StreamMessage::Done(generation));
             }
             Err(error) => {
-                let _ = tx.send(StreamMessage::Error(error.to_string()));
+                if tx.is_closed() {
+                    metrics.record_cancelled();
+                } else {
+                    metrics.record_failure();
+                    let _ = tx.send(StreamMessage::Error(error.to_string()));
+                }
             }
         }
         drop(lease);
@@ -706,5 +968,56 @@ mod tests {
                 matches!(result, Err(error) if error.status == axum::http::StatusCode::BAD_REQUEST)
             );
         }
+    }
+
+    #[test]
+    fn test_should_render_live_and_completed_gemma4_metrics() {
+        let metrics = Arc::new(Gemma4Metrics::new());
+        metrics.set_active_gpu_bytes(4_294_967_296);
+
+        let guard = metrics.start_request();
+        metrics.record_progress(GenerationProgress {
+            prompt_tokens: 120,
+            completion_tokens: 1,
+            ttft_secs: 0.25,
+            decode_secs: 0.0,
+            live_decode_tps: 0.0,
+            prefill_tps: 480.0,
+        });
+        metrics.record_progress(GenerationProgress {
+            prompt_tokens: 120,
+            completion_tokens: 2,
+            ttft_secs: 0.25,
+            decode_secs: 0.02,
+            live_decode_tps: 52.5,
+            prefill_tps: 480.0,
+        });
+
+        let live_text = metrics.render_prometheus();
+        assert!(live_text.contains("gemma4_in_flight_requests 1\n"));
+        assert!(live_text.contains("gemma4_tokens_generated_total 2\n"));
+        assert!(live_text.contains("gemma4_live_decode_tok_per_sec 52.50\n"));
+        assert!(live_text.contains("gemma4_prefill_tok_per_sec 480.00\n"));
+        assert!(live_text.contains("gemma4_last_ttft_seconds 0.250000\n"));
+        assert!(live_text.contains("gemma4_active_gpu_bytes 4294967296\n"));
+
+        metrics.record_generation(&GenerationResult {
+            text: "ok".to_owned(),
+            prompt_tokens: 120,
+            completion_tokens: 2,
+            ttft_secs: 0.25,
+            decode_secs: 0.04,
+            generation_tps: 50.0,
+            finish_reason: "stop".to_owned(),
+        });
+        drop(guard);
+
+        let idle_text = metrics.render_prometheus();
+        assert!(idle_text.contains("gemma4_in_flight_requests 0\n"));
+        assert!(idle_text.contains("gemma4_requests_total 1\n"));
+        assert!(idle_text.contains("gemma4_prompt_tokens_total 120\n"));
+        assert!(idle_text.contains("gemma4_live_decode_tok_per_sec 0.00\n"));
+        assert!(idle_text.contains("gemma4_last_decode_tok_per_sec 50.00\n"));
+        assert!(idle_text.contains("gemma4_decode_tok_per_sec 50.00\n"));
     }
 }

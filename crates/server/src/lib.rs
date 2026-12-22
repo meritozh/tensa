@@ -290,15 +290,61 @@ pub fn build_unified_router_with_extensions(
         .with_state(state)
         .nest("/v1", v1);
 
-    #[cfg(feature = "qwen4")]
-    if let Some(chat_state) = chat_for_metrics {
-        let metrics_router = Router::new()
-            .route("/metrics", get(qwen4::routes::metrics))
-            .with_state(chat_state);
-        router = router.merge(metrics_router);
+    #[cfg(all(feature = "qwen4", feature = "gemma4"))]
+    match (chat_for_metrics, gemma_for_metrics) {
+        (Some(chat_state), Some(gemma_state)) => {
+            let combined = (chat_state, gemma_state);
+            router = router.merge(
+                Router::new()
+                    .route(
+                        "/metrics",
+                        get(
+                            |axum::extract::State((qwen, gemma)): axum::extract::State<(
+                                qwen4::AppState,
+                                gemma4::AppState,
+                            )>| async move {
+                                let mut body = qwen.metrics.render_prometheus();
+                                body.push_str(&gemma.metrics.render_prometheus());
+                                (
+                                    [(
+                                        axum::http::header::CONTENT_TYPE,
+                                        "text/plain; version=0.0.4; charset=utf-8",
+                                    )],
+                                    body,
+                                )
+                            },
+                        ),
+                    )
+                    .with_state(combined),
+            );
+        }
+        (Some(chat_state), None) => {
+            router = router.merge(
+                Router::new()
+                    .route("/metrics", get(qwen4::routes::metrics))
+                    .with_state(chat_state),
+            );
+        }
+        (None, Some(gemma_state)) => {
+            router = router.merge(
+                Router::new()
+                    .route("/metrics", get(gemma4::metrics))
+                    .with_state(gemma_state),
+            );
+        }
+        (None, None) => {}
     }
 
-    #[cfg(feature = "gemma4")]
+    #[cfg(all(feature = "qwen4", not(feature = "gemma4")))]
+    if let Some(chat_state) = chat_for_metrics {
+        router = router.merge(
+            Router::new()
+                .route("/metrics", get(qwen4::routes::metrics))
+                .with_state(chat_state),
+        );
+    }
+
+    #[cfg(all(feature = "gemma4", not(feature = "qwen4")))]
     if let Some(gemma_state) = gemma_for_metrics {
         router = router.merge(
             Router::new()
