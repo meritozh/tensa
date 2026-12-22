@@ -12,6 +12,7 @@ use strands_decider::{
     PreparedImage, StrandsDeciderBackend, StrandsDeciderError, StrandsDeciderModel,
     codes::{IMAGE_CLOSE_TOKEN_ID, IMAGE_OPEN_TOKEN_ID, IMAGE_SOFT_TOKEN_ID},
     decode_and_prepare_image,
+    model::Sampling,
     vision::MAX_IMAGE_BYTES,
 };
 use tensa_core::Backend;
@@ -397,92 +398,94 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
             Some(self.inner.image_prefix(state_ids, &images)?)
         };
         drop(images);
+        let mut last_token_at = started;
+        let mut pending = String::new();
+        let mut decoder = self.tokenizer().decode_stream(false);
+        let mut stopped = false;
+        let mut incomplete = false;
         for _ in 0..max_tokens {
-            let next = if temperature == 0.0 && !generated_ids.is_empty() {
-                if let Some(key) = &prefix {
-                    self.inner.image_prefix_greedy(key, &question_ids)?
+            let sampling = Sampling {
+                temperature,
+                top_p,
+                top_k: options.top_k,
+                draw: if temperature > 0.0 {
+                    rand::rng().random()
                 } else {
-                    self.inner
-                        .greedy_token_with_state_prefix_incremental(state_ids, &question_ids)?
-                }
+                    0.0
+                },
+            };
+            let next = if let Some(key) = &prefix {
+                self.inner
+                    .image_prefix_token(key, &question_ids, sampling)?
+            } else if generated_ids.is_empty() {
+                let hidden = self
+                    .inner
+                    .forward_hidden_with_state_prefix(state_ids, &question_ids)?;
+                self.inner.token_from_hidden(&hidden, sampling)?
             } else {
-                let hidden = if let Some(key) = &prefix {
-                    self.inner.image_prefix_hidden(key, &question_ids)?
-                } else if generated_ids.is_empty() {
-                    self.inner
-                        .forward_hidden_with_state_prefix(state_ids, &question_ids)?
-                } else {
-                    self.inner
-                        .forward_hidden_with_state_prefix_incremental(state_ids, &question_ids)?
-                };
-                if temperature == 0.0 {
-                    self.inner.greedy_token_from_hidden(&hidden)?
-                } else {
-                    let logits = self.inner.logits_from_hidden(&hidden)?;
-                    sample_token(
-                        &logits,
-                        temperature,
-                        top_p,
-                        options.top_k,
-                        self.inner.config().text.final_logit_softcapping,
-                    )?
-                }
+                self.inner.token_with_state_prefix_incremental(
+                    state_ids,
+                    &question_ids,
+                    sampling,
+                )?
             };
             if is_stop_token(next) {
                 finish_reason = "stop".to_owned();
                 break;
             }
+            last_token_at = Instant::now();
+            first_token_at.get_or_insert(last_token_at);
             generated_ids.push(next);
-            if stop_sequences.is_empty() {
-                // Gemma's tokenizer is append-only when no stop sequence is active. Decode only
-                // the new token so streaming stays O(1) per token instead of rebuilding the whole
-                // completion on every iteration.
-                let piece = self
-                    .tokenizer()
-                    .decode(std::slice::from_ref(&next), false)
-                    .map_err(|e| Error::Tokenizer(e.to_string()))?;
-                if !piece.is_empty() {
-                    on_token(&piece)?;
-                    emitted.push_str(&piece);
-                    first_token_at.get_or_insert_with(Instant::now);
-                }
-                question_ids.push(next);
-                continue;
-            }
             question_ids.push(next);
-            let decoded = self
-                .tokenizer()
-                .decode(&generated_ids, false)
+            let piece = decoder
+                .step(next)
                 .map_err(|e| Error::Tokenizer(e.to_string()))?;
-            let mut visible = decoded.as_str();
-            let mut stopped_by_sequence = false;
-            for stop in stop_sequences {
-                if let Some(pos) = visible.find(stop) {
-                    visible = &visible[..pos];
-                    stopped_by_sequence = true;
+            incomplete = piece.is_none();
+            if let Some(piece) = piece {
+                pending.push_str(&piece);
+                stopped = flush_visible(
+                    &mut pending,
+                    stop_sequences,
+                    false,
+                    &mut emitted,
+                    &mut on_token,
+                )?;
+                if stopped {
+                    finish_reason = "stop".to_owned();
                     break;
                 }
             }
-            if let Some(delta) = visible.strip_prefix(&emitted) {
-                if !delta.is_empty() {
-                    on_token(delta)?;
-                    emitted.push_str(delta);
-                    first_token_at.get_or_insert_with(Instant::now);
+        }
+        if !stopped {
+            // DecodeStream withholds incomplete UTF-8 at EOS.
+            if incomplete {
+                let full = self
+                    .tokenizer()
+                    .decode(&generated_ids, false)
+                    .map_err(|e| Error::Tokenizer(e.to_string()))?;
+                if let Some(tail) = full.strip_prefix(&emitted) {
+                    pending = tail.to_owned();
                 }
-            } else {
-                emitted = visible.to_owned();
             }
-            if stopped_by_sequence {
+            if flush_visible(
+                &mut pending,
+                stop_sequences,
+                true,
+                &mut emitted,
+                &mut on_token,
+            )? {
                 finish_reason = "stop".to_owned();
-                break;
             }
         }
-        let elapsed = started.elapsed().as_secs_f64();
         let ttft_secs = first_token_at
-            .map(|at| at.duration_since(started).as_secs_f64())
-            .unwrap_or(elapsed);
+            .unwrap_or_else(Instant::now)
+            .duration_since(started)
+            .as_secs_f64();
+        let elapsed = last_token_at
+            .duration_since(first_token_at.unwrap_or(last_token_at))
+            .as_secs_f64();
         let generation_tps = if elapsed > 0.0 {
-            generated_ids.len() as f64 / elapsed
+            generated_ids.len().saturating_sub(1) as f64 / elapsed
         } else {
             0.0
         };
@@ -515,128 +518,30 @@ fn is_stop_token(token: u32) -> bool {
     matches!(token, 1 | 50 | 106)
 }
 
-fn sample_token(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
-    softcap: f32,
-) -> Result<u32> {
-    if logits.is_empty() {
-        return Err(Error::InvalidInput("model returned no logits".to_owned()));
-    }
-    if temperature == 0.0 {
-        return logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(idx, _)| idx)
-            .and_then(|idx| u32::try_from(idx).ok())
-            .ok_or_else(|| Error::InvalidInput("token id exceeds u32".to_owned()));
-    }
-    let softcap = if softcap.is_finite() && softcap > 0.0 {
-        softcap
-    } else {
-        30.0
-    };
-    let transform = |logit: f32| (logit / softcap).tanh() * softcap;
-
-    // With no nucleus cutoff, categorical sampling needs only a max, a sum, and one scan.
-    // This avoids materializing or sorting the full 262k vocabulary on every decode step.
-    if top_k == 0 && top_p >= 1.0 {
-        let max_logit = logits
-            .iter()
-            .copied()
-            .map(transform)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let inv_temp = 1.0 / temperature.max(f32::EPSILON);
-        let sum: f32 = logits
-            .iter()
-            .copied()
-            .map(|logit| ((transform(logit) - max_logit) * inv_temp).exp())
-            .sum();
-        if !sum.is_finite() || sum <= 0.0 {
-            return logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(idx, _)| idx)
-                .and_then(|idx| u32::try_from(idx).ok())
-                .ok_or_else(|| Error::InvalidInput("token id exceeds u32".to_owned()));
+// Keep only a suffix that could still become a stop string on the next step.
+fn flush_visible(
+    pending: &mut String,
+    stops: &[String],
+    end: bool,
+    emitted: &mut String,
+    on_token: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<bool> {
+    let hit = stops.iter().filter_map(|stop| pending.find(stop)).min();
+    let visible = hit.unwrap_or_else(|| {
+        if end || stops.is_empty() {
+            return pending.len();
         }
-        let draw = rand::rng().random::<f32>() * sum;
-        let mut cumulative = 0.0_f32;
-        for (idx, &logit) in logits.iter().enumerate() {
-            cumulative += ((transform(logit) - max_logit) * inv_temp).exp();
-            if cumulative >= draw {
-                return u32::try_from(idx)
-                    .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
-            }
-        }
-        return u32::try_from(logits.len().saturating_sub(1))
-            .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
+        pending
+            .char_indices()
+            .find(|(i, _)| stops.iter().any(|stop| stop.starts_with(&pending[*i..])))
+            .map_or(pending.len(), |(i, _)| i)
+    });
+    if visible > 0 {
+        on_token(&pending[..visible])?;
+        emitted.push_str(&pending[..visible]);
+        pending.drain(..visible);
     }
-
-    let mut ranked: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(idx, &logit)| (idx, transform(logit)))
-        .collect();
-    if top_k > 0 {
-        let keep = top_k.min(ranked.len()).max(1);
-        if keep < ranked.len() {
-            ranked.select_nth_unstable_by(keep - 1, |a, b| b.1.total_cmp(&a.1));
-            ranked.truncate(keep);
-        }
-    }
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let max_logit = ranked[0].1;
-    let inv_temp = 1.0 / temperature.max(f32::EPSILON);
-    let mut weights: Vec<(usize, f32)> = ranked
-        .into_iter()
-        .map(|(idx, logit)| (idx, ((logit - max_logit) * inv_temp).exp()))
-        .collect();
-    let sum: f32 = weights.iter().map(|(_, weight)| *weight).sum();
-    if sum <= 0.0 || !sum.is_finite() {
-        return u32::try_from(weights[0].0)
-            .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
-    }
-    for (_, weight) in &mut weights {
-        *weight /= sum;
-    }
-    if top_p < 1.0 {
-        let mut cumulative = 0.0_f32;
-        let mut cutoff = weights.len();
-        for (idx, (_, weight)) in weights.iter().enumerate() {
-            cumulative += *weight;
-            if cumulative >= top_p.max(f32::EPSILON) {
-                cutoff = idx + 1;
-                break;
-            }
-        }
-        weights.truncate(cutoff.max(1));
-        let renorm: f32 = weights.iter().map(|(_, weight)| *weight).sum();
-        for (_, weight) in &mut weights {
-            *weight /= renorm;
-        }
-    }
-    let draw = rand::rng().random::<f32>();
-    let mut cumulative = 0.0_f32;
-    for (idx, weight) in weights {
-        cumulative += weight;
-        if draw <= cumulative {
-            return u32::try_from(idx)
-                .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()));
-        }
-    }
-    u32::try_from(
-        logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(idx, _)| idx),
-    )
-    .map_err(|_| Error::InvalidInput("token id exceeds u32".to_owned()))
+    Ok(hit.is_some())
 }
 
 #[cfg(test)]
@@ -652,23 +557,30 @@ mod tests {
     }
 
     #[test]
-    fn test_should_select_greedy_logit() {
-        assert_eq!(
-            sample_token(&[0.0, 2.0, 1.0], 0.0, 1.0, 0, 30.0).ok(),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn test_should_use_configured_softcap_for_sampling() {
-        let logits = [1.0, 2.0, 3.0];
-        assert_eq!(sample_token(&logits, 0.0, 1.0, 0, 7.5).ok(), Some(2));
-    }
-
-    #[test]
-    fn test_should_keep_top_k_without_full_sort_partition() {
-        let logits = [0.0, 5.0, 2.0, 4.0, 1.0];
-        let token = sample_token(&logits, 0.5, 1.0, 2, 30.0).ok();
-        assert!(matches!(token, Some(1 | 3)));
+    fn stops_withhold_partial_matches_and_flush_unfinished_text() -> Result<()> {
+        let stops = ["你好".to_owned(), "END".to_owned()];
+        for (pieces, expected) in [
+            (vec!["a你", "好b"], "a"),
+            (vec!["aE", "N", "D!"], "a"),
+            (vec!["aE", "xEN"], "aExEN"),
+        ] {
+            let mut pending = String::new();
+            let mut emitted = String::new();
+            let mut streamed = String::new();
+            let mut cb = |piece: &str| {
+                streamed.push_str(piece);
+                Ok(())
+            };
+            for piece in pieces {
+                pending.push_str(piece);
+                if flush_visible(&mut pending, &stops, false, &mut emitted, &mut cb)? {
+                    break;
+                }
+            }
+            flush_visible(&mut pending, &stops, true, &mut emitted, &mut cb)?;
+            assert_eq!(emitted, expected);
+            assert_eq!(streamed, expected);
+        }
+        Ok(())
     }
 }

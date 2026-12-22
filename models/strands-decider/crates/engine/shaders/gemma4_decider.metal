@@ -2123,3 +2123,146 @@ kernel void vision_pool_scale_bf16(
     }
     out[size_t(soft_idx) * size_t(p.hidden_size) + size_t(d)] = bfloat(pooled);
 }
+
+// BF16 has only 65536 bit patterns. Map them to descending numerical order so
+// truncation never rounds a k or nucleus boundary to an approximate logit bin.
+struct GemmaSample { uint vocab, k; float cap, inv_temp, p, draw; };
+
+inline uint gemma_rank(uint bits) {
+    return (bits & 32768u) ? bits : (32767u - bits);
+}
+
+inline float gemma_score(uint rank, float cap) {
+    uint bits = rank >= 32768u ? rank : 32767u - rank;
+    return cap * tanh(as_type<float>(bits << 16) / cap);
+}
+
+kernel void gemma_clear(
+    device uint* hist [[buffer(0)]],
+    uint i [[thread_position_in_grid]]) {
+    hist[i] = 0;
+    hist[i + 65536] = 0xffffffffu;
+}
+
+kernel void gemma_count(
+    device const ushort* logits [[buffer(0)]],
+    device atomic_uint* hist [[buffer(1)]],
+    constant GemmaSample& s [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i < s.vocab) {
+        uint rank = gemma_rank(logits[i]);
+        atomic_fetch_add_explicit(&hist[rank], 1u, memory_order_relaxed);
+        atomic_fetch_min_explicit(&hist[65536 + rank], i, memory_order_relaxed);
+    }
+}
+
+// One lane per consecutive block of 256 distinct BF16 values. Compute the
+// exact top-k mass, round the nucleus up to a whole token, then draw by mass.
+// Equal logits are ordered by token ID, including at both cutoffs.
+kernel void gemma_sample(
+    device const ushort* logits [[buffer(0)]],
+    device const uint* hist [[buffer(1)]],
+    device uint* out [[buffer(2)]],
+    constant GemmaSample& s [[buffer(3)]],
+    uint lane [[thread_position_in_grid]]) {
+    threadgroup uint counts[256], first[256], selected, ordinal;
+    threadgroup float masses[256], peak, target, total_mass;
+    uint base = lane * 256;
+    uint n = 0, best = 65536;
+    for (uint j = base; j < base + 256; ++j) {
+        uint c = hist[j];
+        if (c && !n) best = j;
+        n += c;
+    }
+    counts[lane] = n;
+    first[lane] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        uint left = s.k, top = 65536;
+        for (uint j = 0; j < 256; ++j) {
+            top = min(top, first[j]);
+            counts[j] = min(left, counts[j]);
+            left -= counts[j];
+        }
+        peak = gemma_score(top, s.cap);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mass = 0;
+    uint left = counts[lane];
+    for (uint j = base; left && j < base + 256; ++j) {
+        uint c = min(left, hist[j]);
+        if (c) mass += float(c) * exp((gemma_score(j, s.cap) - peak) * s.inv_temp);
+        left -= c;
+    }
+    masses[lane] = mass;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        float total = 0;
+        for (uint j = 0; j < 256; ++j) total += masses[j];
+        total_mass = total; target = total * s.p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint pass = 0; pass < 2; ++pass) {
+        if (!lane) {
+            float before = 0, offset = 0;
+            for (uint j = 0; j < 256; ++j) {
+                if (masses[j] > 0) {
+                    selected = j;
+                    offset = before;
+                    if (before + masses[j] >= target) break;
+                }
+                before += masses[j];
+            }
+            uint remain = counts[selected];
+            uint start = first[selected];
+            uint limit = selected * 256 + 256;
+            for (uint j = start; remain && j < limit; ++j) {
+                uint c = min(remain, hist[j]);
+                if (!c) continue;
+                remain -= c;
+                float w = exp((gemma_score(j, s.cap) - peak) * s.inv_temp);
+                if (w <= 0) break;
+                selected = j;
+                ordinal = c - 1;
+                if (offset + float(c) * w >= target) {
+                    float num = clamp(ceil((target - offset) / w), 1.0f, float(c));
+                    ordinal = uint(num) - 1;
+                    offset += num * w;
+                    break;
+                }
+                offset += float(c) * w;
+            }
+            if (!pass) target = (s.p >= 1.0f ? total_mass : offset) * s.draw;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // The first token of a bin (including all unique scores) is already known.
+    if (!ordinal) {
+        if (!lane) out[0] = hist[65536 + selected];
+        return;
+    }
+    uint begin = lane * ((s.vocab + 255) / 256);
+    uint end = min(s.vocab, begin + (s.vocab + 255) / 256);
+    n = 0;
+    for (uint j = begin; j < end; ++j) n += uint(gemma_rank(logits[j]) == selected);
+    counts[lane] = n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) {
+        uint skip = ordinal;
+        for (uint j = 0; j < 256; ++j) {
+            uint c = counts[j];
+            counts[j] = skip;
+            skip = skip >= c ? skip - c : 0xffffffffu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint skip = counts[lane];
+    if (skip < n) {
+        for (uint j = begin; j < end; ++j) {
+            if (gemma_rank(logits[j]) == selected && skip-- == 0) {
+                out[0] = j;
+                break;
+            }
+        }
+    }
+}

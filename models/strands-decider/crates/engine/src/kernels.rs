@@ -7,7 +7,8 @@
 
 use qwen4_rs_backend::{EmbedParams, Qwen4Backend, Qwen4Kernels};
 use tensa_core::{
-    Backend, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
+    Backend, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    Result as CoreResult,
 };
 
 use crate::params::{
@@ -98,6 +99,20 @@ mod cuda_impl {
     }
 }
 
+// One counter and one minimum token ID for every possible BF16 bit pattern.
+pub(crate) const HISTOGRAM_BYTES: usize = (1 << 16) * 2 * size_of::<u32>();
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct GemmaSample {
+    pub vocab: u32,
+    pub k: u32,
+    pub cap: f32,
+    pub inv_temp: f32,
+    pub p: f32,
+    pub draw: f32,
+}
+
 /// Compiled GPU kernels for Gemma 4 Strands Decider v2 (text decoder + vision tower).
 pub struct Gemma4DeciderKernels<B: Backend> {
     is_cuda: bool,
@@ -134,6 +149,7 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     residual_add_scaled_bf16: B::Kernel,
     scale_inplace_bf16: B::Kernel,
     gather_rows_bf16: B::Kernel,
+    sampler: [B::Kernel; 3],
     scatter_rows_bf16: B::Kernel,
     prefix_bidir_sdpa_bf16: B::Kernel,
     prefix_bidir_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
@@ -224,6 +240,11 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             residual_add_scaled_bf16: lib.kernel("residual_add_scaled_bf16")?,
             scale_inplace_bf16: lib.kernel("scale_inplace_bf16")?,
             gather_rows_bf16: lib.kernel("gather_rows_bf16")?,
+            sampler: [
+                lib.kernel("gemma_clear")?,
+                lib.kernel("gemma_count")?,
+                lib.kernel("gemma_sample")?,
+            ],
             scatter_rows_bf16: lib.kernel("scatter_rows_bf16")?,
             prefix_bidir_sdpa_bf16: lib.kernel("prefix_bidir_sdpa_bf16")?,
             prefix_bidir_sdpa_mqa8_d256_tc_bf16: has_matrix_units
@@ -332,6 +353,32 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             },
         )?;
         self.scale_inplace(batch, out, rows.saturating_mul(weight.in_dim), scale)
+    }
+
+    pub(crate) fn sample(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        hist: B::View<'_>,
+        token: B::View<'_>,
+        params: GemmaSample,
+    ) -> CoreResult<()> {
+        batch.set_kernel(&self.sampler[0])?;
+        batch.set_buffer(0, hist)?;
+        batch.dispatch_threadgroups((256, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+        batch.set_kernel(&self.sampler[1])?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, hist)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threadgroups(((params.vocab as usize).div_ceil(256), 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+        batch.set_kernel(&self.sampler[2])?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, hist)?;
+        batch.set_buffer(2, token)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
     }
 
     /// Encodes a GPU argmax over BF16 logits and writes the token ID to a four-byte buffer.
@@ -1374,4 +1421,63 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_bytes(4, &params)?;
         batch.dispatch_threads((d, num_soft, 1), (d.min(256), 1, 1))
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn gpu_sampling_matches_softcapped_nucleus() -> Result<(), Box<dyn std::error::Error>> {
+    use half::bf16;
+    use tensa_metal::MetalContext;
+    let dev = MetalContext::new()?;
+    let kernels = Gemma4DeciderKernels::load(&dev)?;
+    let values = [-1.0_f32, 4.0, 2.0, 2.0, 0.0];
+    let logits = dev.buffer_from_slice(&values.map(bf16::from_f32))?;
+    let hist = dev.alloc_buffer(HISTOGRAM_BYTES, Placement::Device)?;
+    let token = dev.buffer_from_slice(&[0_u32])?;
+    for (cap, temp, k, p) in [
+        (1.0_f32, 1.0_f32, 5_u32, 0.95_f32),
+        (30., 0.7, 5, 0.95),
+        (1., 2., 2, 1.),
+        (1., 1., 3, 0.5),
+        (30., 1., 1, 0.),
+        (1., 3., 5, 1.),
+    ] {
+        let mut ranked = vec![1_usize, 2, 3, 4, 0];
+        ranked.truncate(k as usize);
+        let weight = |i: usize| ((values[i] / cap).tanh() * cap / temp).exp();
+        let target = p * ranked.iter().map(|&i| weight(i)).sum::<f32>();
+        let mut sum = 0.;
+        for (n, &i) in ranked.iter().enumerate() {
+            sum += weight(i);
+            if sum >= target {
+                ranked.truncate(n + 1);
+                break;
+            }
+        }
+        for draw in [0.0_f32, 0.34, 0.62, 0.85, 0.999] {
+            let mut batch = dev.begin_batch()?;
+            kernels.sample(
+                &mut batch,
+                logits.view(),
+                hist.view(),
+                token.view(),
+                GemmaSample {
+                    vocab: 5,
+                    k,
+                    cap,
+                    inv_temp: temp.recip(),
+                    p,
+                    draw,
+                },
+            )?;
+            batch.commit_and_wait()?;
+            let mut mass = 0.;
+            let expected = ranked.iter().copied().find(|&i| {
+                mass += weight(i);
+                mass >= draw * sum
+            });
+            assert_eq!(Some(token.read_scalar::<u32>(0)? as usize), expected);
+        }
+    }
+    Ok(())
 }
