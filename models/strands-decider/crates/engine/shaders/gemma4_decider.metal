@@ -1386,6 +1386,84 @@ kernel void shared_prefix_sdpa_gqa4_bf16(
 // assigns one key-range split to each SIMD group and combines the partial log-sum-exp state in a
 // second small dispatch. The partial layout is
 // `[head, split, max, sum, head_dim values]` in FP32.
+// Specialize the register arrays and unroll the vector loads for each head width.
+template <uint Vectors>
+inline void split_sdpa_range(
+    const device bfloat* q, const device bfloat* k_state, const device bfloat* v_state,
+    const device bfloat* k_q, const device bfloat* v_q, device float* partial,
+    constant SharedPrefixSdpaParams& p, uint lane, uint h, uint split, uint splits,
+    uint state_begin, uint state_end, uint q_key_begin, uint q_key_end)
+{
+    uint gqa_ratio = p.n_heads / p.kv_heads;
+    uint kvh = h / gqa_ratio;
+
+    const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
+        q + size_t(h) * (Vectors * 128u)
+    );
+    float4 q_reg[Vectors];
+    float4 acc[Vectors];
+    for (uint j = 0u; j < Vectors; ++j) {
+        q_reg[j] = float4(q_ptr[lane + j * 32u]);
+        acc[j] = float4(0.0f);
+    }
+
+    uint state_count = state_end - state_begin;
+    uint q_count = q_key_end - q_key_begin;
+    uint total_keys = state_count + q_count;
+    uint split_begin = (total_keys * split) / splits;
+    uint split_end = (total_keys * (split + 1u)) / splits;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    bool has_any = false;
+    for (uint logical = split_begin; logical < split_end; ++logical) {
+        bool from_state = logical < state_count;
+        uint ki = from_state
+            ? state_begin + logical
+            : q_key_begin + logical - state_count;
+        size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh)) * (Vectors * 128u);
+        const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(
+            from_state ? k_state + kv_off : k_q + kv_off
+        );
+        const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(
+            from_state ? v_state + kv_off : v_q + kv_off
+        );
+        float dot_val = 0.0f;
+        for (uint j = 0u; j < Vectors; ++j) {
+            float4 kv = float4(k_ptr[lane + j * 32u]);
+            dot_val = fma(q_reg[j].x, kv.x, dot_val);
+            dot_val = fma(q_reg[j].y, kv.y, dot_val);
+            dot_val = fma(q_reg[j].z, kv.z, dot_val);
+            dot_val = fma(q_reg[j].w, kv.w, dot_val);
+        }
+        float score = simd_sum(dot_val) * p.scale;
+        float m_new = has_any ? max(m_max, score) : score;
+        float alpha = has_any ? fast::exp(m_max - m_new) : 0.0f;
+        float weight = fast::exp(score - m_new);
+        l_sum = fma(l_sum, alpha, weight);
+        m_max = m_new;
+        has_any = true;
+        for (uint j = 0u; j < Vectors; ++j) {
+            float4 vv = float4(v_ptr[lane + j * 32u]);
+            acc[j] = fma(acc[j], alpha, weight * vv);
+        }
+    }
+
+    constexpr uint STRIDE = 2u + 512u;
+    size_t base = (size_t(h) * splits + split) * STRIDE;
+    if (lane == 0u) {
+        partial[base] = m_max;
+        partial[base + 1u] = l_sum;
+    }
+    for (uint j = 0u; j < Vectors; ++j) {
+        float4 a = acc[j];
+        size_t out = base + 2u + size_t(j * 32u + lane) * 4u;
+        partial[out] = a.x;
+        partial[out + 1u] = a.y;
+        partial[out + 2u] = a.z;
+        partial[out + 3u] = a.w;
+    }
+}
+
 kernel void shared_prefix_sdpa_split_bf16(
     const device bfloat* q [[buffer(0)]],
     const device bfloat* k_state [[buffer(1)]],
@@ -1397,29 +1475,16 @@ kernel void shared_prefix_sdpa_split_bf16(
     const device uint* q_lens [[buffer(7)]],
     device float* partial [[buffer(8)]],
     constant SharedPrefixSdpaParams& p [[buffer(9)]],
+    uint3 grid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    constexpr uint SPLITS = 8u;
+    uint splits = grid.z;
     uint q_idx = tgid.x;
     uint h = tgid.y;
     uint split = tgid.z;
-    if (q_idx >= p.total_q_tokens || h >= p.n_heads || split >= SPLITS) {
+    if (q_idx >= p.total_q_tokens || h >= p.n_heads || split >= splits) {
         return;
-    }
-
-    uint gqa_ratio = p.n_heads / p.kv_heads;
-    uint kvh = h / gqa_ratio;
-    uint d4 = p.head_dim >> 2;
-    uint v4_per_lane = d4 >> 5;
-    const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
-        q + (size_t(q_idx) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim)
-    );
-    float4 q_reg[4];
-    float4 acc[4];
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        q_reg[j] = float4(q_ptr[lane + j * 32u]);
-        acc[j] = float4(0.0f);
     }
 
     uint owner = q_owner[q_idx];
@@ -1461,60 +1526,12 @@ kernel void shared_prefix_sdpa_split_bf16(
         q_key_begin = min(q_key_begin, q_key_end);
     }
 
-    uint state_count = state_end - state_begin;
-    uint q_count = q_key_end - q_key_begin;
-    uint total_keys = state_count + q_count;
-    uint split_begin = (total_keys * split) / SPLITS;
-    uint split_end = (total_keys * (split + 1u)) / SPLITS;
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    bool has_any = false;
-    for (uint logical = split_begin; logical < split_end; ++logical) {
-        bool from_state = logical < state_count;
-        uint ki = from_state
-            ? state_begin + logical
-            : q_key_begin + logical - state_count;
-        size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh)) * size_t(p.head_dim);
-        const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(
-            from_state ? k_state + kv_off : k_q + kv_off
-        );
-        const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(
-            from_state ? v_state + kv_off : v_q + kv_off
-        );
-        float dot_val = 0.0f;
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            float4 kv = float4(k_ptr[lane + j * 32u]);
-            dot_val = fma(q_reg[j].x, kv.x, dot_val);
-            dot_val = fma(q_reg[j].y, kv.y, dot_val);
-            dot_val = fma(q_reg[j].z, kv.z, dot_val);
-            dot_val = fma(q_reg[j].w, kv.w, dot_val);
-        }
-        float score = simd_sum(dot_val) * p.scale;
-        float m_new = has_any ? max(m_max, score) : score;
-        float alpha = has_any ? fast::exp(m_max - m_new) : 0.0f;
-        float weight = fast::exp(score - m_new);
-        l_sum = fma(l_sum, alpha, weight);
-        m_max = m_new;
-        has_any = true;
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            float4 vv = float4(v_ptr[lane + j * 32u]);
-            acc[j] = fma(acc[j], alpha, weight * vv);
-        }
-    }
-
-    constexpr uint STRIDE = 2u + 512u;
-    size_t base = (size_t(h) * SPLITS + split) * STRIDE;
-    if (lane == 0u) {
-        partial[base] = m_max;
-        partial[base + 1u] = l_sum;
-    }
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        float4 a = acc[j];
-        size_t out = base + 2u + size_t(j * 32u + lane) * 4u;
-        partial[out] = a.x;
-        partial[out + 1u] = a.y;
-        partial[out + 2u] = a.z;
-        partial[out + 3u] = a.w;
+    if (p.head_dim == 256u) {
+        split_sdpa_range<2>(q, k_state, v_state, k_q, v_q, partial, p, lane, h, split, splits,
+                            state_begin, state_end, q_key_begin, q_key_end);
+    } else {
+        split_sdpa_range<4>(q, k_state, v_state, k_q, v_q, partial, p, lane, h, split, splits,
+                            state_begin, state_end, q_key_begin, q_key_end);
     }
 }
 
@@ -1522,38 +1539,43 @@ kernel void shared_prefix_sdpa_split_reduce_bf16(
     const device float* partial [[buffer(0)]],
     device bfloat* out [[buffer(1)]],
     constant SharedPrefixSdpaParams& p [[buffer(2)]],
+    constant uint& splits [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]])
 {
-    constexpr uint SPLITS = 8u;
     constexpr uint STRIDE = 2u + 512u;
     uint h = tgid.x;
     if (h >= p.n_heads) {
         return;
     }
-    threadgroup float global_m;
+    // One SIMD group computes the normalizer and caches the rescaling factors
+    // for all output dimensions. Empty partitions contribute zero mass.
+    threadgroup float weights[128];
     threadgroup float global_l;
-    if (tid == 0u) {
+    if (tid < 32u) {
         float m = -1e30f;
-        for (uint split = 0u; split < SPLITS; ++split) {
-            m = max(m, partial[(size_t(h) * SPLITS + split) * STRIDE]);
+        for (uint split = tid; split < splits; split += 32u) {
+            m = max(m, partial[(size_t(h) * splits + split) * STRIDE]);
         }
+        m = simd_max(m);
         float l = 0.0f;
-        for (uint split = 0u; split < SPLITS; ++split) {
-            size_t base = (size_t(h) * SPLITS + split) * STRIDE;
-            l += partial[base + 1u] * fast::exp(partial[base] - m);
+        for (uint split = tid; split < splits; split += 32u) {
+            size_t base = (size_t(h) * splits + split) * STRIDE;
+            float w = fast::exp(partial[base] - m);
+            weights[split] = w;
+            l += partial[base + 1u] * w;
         }
-        global_m = m;
-        global_l = l;
+        l = simd_sum(l);
+        if (tid == 0u) global_l = l;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_l = global_l > 0.0f ? 1.0f / global_l : 0.0f;
     size_t out_base = size_t(h) * size_t(p.head_dim);
     for (uint i = tid; i < p.head_dim; i += 256u) {
         float value = 0.0f;
-        for (uint split = 0u; split < SPLITS; ++split) {
-            size_t base = (size_t(h) * SPLITS + split) * STRIDE;
-            value += partial[base + 2u + i] * fast::exp(partial[base] - global_m);
+        for (uint split = 0u; split < splits; ++split) {
+            size_t base = (size_t(h) * splits + split) * STRIDE;
+            value += partial[base + 2u + i] * weights[split];
         }
         out[out_base + i] = bfloat(value * inv_l);
     }

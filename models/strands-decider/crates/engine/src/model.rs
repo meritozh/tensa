@@ -358,10 +358,8 @@ impl<B: Backend> TextScratch<B> {
             ple_gate,
             vision_embeds,
             out_host: dev.alloc_buffer(cap_q * d * 2, Placement::Host)?,
-            attn_partial: dev.alloc_buffer(
-                8 * 8 * (512 + 2) * std::mem::size_of::<f32>(),
-                Placement::Device,
-            )?,
+            attn_partial: dev
+                .alloc_buffer(crate::kernels::SDPA_PARTIAL_BYTES, Placement::Device)?,
         })
     }
 

@@ -99,6 +99,11 @@ mod cuda_impl {
     }
 }
 
+// One FP32 maximum, denominator and numerator vector per query head and split.
+const MAX_SDPA_SPLITS: u32 = 128;
+pub(crate) const SDPA_PARTIAL_BYTES: usize =
+    8 * MAX_SDPA_SPLITS as usize * (512 + 2) * size_of::<f32>();
+
 // One counter and one minimum token ID for every possible BF16 bit pattern.
 pub(crate) const HISTOGRAM_BYTES: usize = (1 << 16) * 2 * size_of::<u32>();
 
@@ -1224,6 +1229,14 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         {
             return Ok(false);
         }
+        // Keep the serial online softmax loop short. Only the cached prefix length is
+        // known on the host, so partition the actual masked range in the shader.
+        let keys = if params.sliding_window == 0 {
+            params.state_len
+        } else {
+            params.state_len.min(params.sliding_window)
+        };
+        let splits = keys.div_ceil(16).clamp(8, MAX_SDPA_SPLITS);
         batch.set_kernel(split_kernel)?;
         batch.set_buffer(0, q)?;
         batch.set_buffer(1, k_state)?;
@@ -1235,12 +1248,13 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_buffer(7, q_lens)?;
         batch.set_buffer(8, partial)?;
         batch.set_bytes(9, &params)?;
-        batch.dispatch_threadgroups((1, 8, 8), (32, 1, 1))?;
+        batch.dispatch_threadgroups((1, 8, splits as usize), (32, 1, 1))?;
 
         batch.set_kernel(reduce_kernel)?;
         batch.set_buffer(0, partial)?;
         batch.set_buffer(1, out)?;
         batch.set_bytes(2, &params)?;
+        batch.set_bytes(3, &splits)?;
         batch.dispatch_threadgroups((8, 1, 1), (256, 1, 1))?;
         Ok(true)
     }
@@ -1477,6 +1491,108 @@ fn gpu_sampling_matches_softcapped_nucleus() -> Result<(), Box<dyn std::error::E
                 mass >= draw * sum
             });
             assert_eq!(Some(token.read_scalar::<u32>(0)? as usize), expected);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn split_decode_matches_reference_sdpa() -> Result<(), Box<dyn std::error::Error>> {
+    use half::bf16;
+    use tensa_metal::MetalContext;
+
+    let dev = MetalContext::new()?;
+    let mut kernels = Gemma4DeciderKernels::load(&dev)?;
+    // Force the portable reference, bypassing the separate GQA prefill optimization.
+    kernels.shared_prefix_sdpa_gqa4_bf16 = None;
+    let partial = dev.alloc_buffer(SDPA_PARTIAL_BYTES, Placement::Device)?;
+    let zero = dev.buffer_from_slice(&[0_u32])?;
+    let lens = dev.buffer_from_slice(&[17_u32])?;
+    let mut seed = 42_u32;
+    let mut data = |len: usize| {
+        let values: Vec<_> = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                bf16::from_f32(f32::from(seed.to_be_bytes()[0]) / 256.0 - 0.5)
+            })
+            .collect();
+        dev.buffer_from_slice(&values)
+    };
+    for head_dim in [256, 512] {
+        for kv_heads in [1, 2] {
+            let width = (head_dim * kv_heads) as usize;
+            let count = 8 * head_dim as usize;
+            let q = data(count)?;
+            let k = data(32768 * width)?;
+            let v = data(32768 * width)?;
+            let tail_k = data(17 * width)?;
+            let tail_v = data(17 * width)?;
+            let reference = dev.alloc_buffer(count * 2, Placement::Host)?;
+            let actual = dev.alloc_buffer(count * 2, Placement::Host)?;
+            for (state_len, sliding_window) in
+                [(32, 0), (512, 512), (4096, 0), (8192, 0), (32768, 0)]
+            {
+                let params = SharedPrefixSdpaParams {
+                    total_q_tokens: 1,
+                    state_len,
+                    n_heads: 8,
+                    kv_heads,
+                    head_dim,
+                    scale: 1.0,
+                    state_start: 0,
+                    q_base: state_len,
+                    causal: 1,
+                    sliding_window,
+                    query_from_owner: 1,
+                };
+                let mut batch = dev.begin_batch()?;
+                kernels.shared_prefix_sdpa(
+                    &mut batch,
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    tail_k.view(),
+                    tail_v.view(),
+                    zero.view(),
+                    zero.view(),
+                    lens.view(),
+                    reference.view(),
+                    params,
+                )?;
+                assert!(kernels.shared_prefix_sdpa_split(
+                    &mut batch,
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    tail_k.view(),
+                    tail_v.view(),
+                    zero.view(),
+                    zero.view(),
+                    lens.view(),
+                    actual.view(),
+                    partial.view(),
+                    params,
+                )?);
+                batch.commit_and_wait()?;
+                let mut expected = vec![bf16::ZERO; count];
+                let mut observed = vec![bf16::ZERO; count];
+                reference.read_into(&mut expected)?;
+                actual.read_into(&mut observed)?;
+                let (mut max_err, mut dot, mut xx, mut yy) = (0.0_f64, 0.0, 0.0, 0.0);
+                for (x, y) in expected.iter().zip(&observed) {
+                    let (x, y) = (x.to_f64(), y.to_f64());
+                    max_err = max_err.max((x - y).abs());
+                    dot += x * y;
+                    xx += x * x;
+                    yy += y * y;
+                }
+                let cosine = dot / (xx * yy).sqrt();
+                assert!(
+                    max_err <= 0.002 && cosine >= 0.99999,
+                    "{params:?}: max error {max_err}, cosine {cosine}"
+                );
+            }
         }
     }
     Ok(())
