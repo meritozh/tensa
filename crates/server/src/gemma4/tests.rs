@@ -140,6 +140,32 @@ fn test_should_emit_openai_reasoning_tools_usage_and_responses() {
     assert!(stream.contains(r#""text":"ok""#) && stream.ends_with("data: [DONE]\n\n"));
 }
 
+fn render_content(content: &ChatContent) -> String {
+    match content {
+        ChatContent::Text(s) => s.clone(),
+        ChatContent::Parts(parts) => parts
+            .iter()
+            .map(|p| match p {
+                ContentPart::Text(t) | ContentPart::Control(t) => t.as_str(),
+                ContentPart::Image(_) => "<|image|>",
+            })
+            .collect(),
+    }
+}
+
+fn control_tokens(content: &ChatContent) -> Vec<&str> {
+    match content {
+        ChatContent::Text(_) => vec![],
+        ChatContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Control(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn test_should_render_tool_declarations_and_history() -> Result<(), ApiError> {
     let req = Request {
@@ -155,11 +181,32 @@ fn test_should_render_tool_declarations_and_history() -> Result<(), ApiError> {
         ..Request::default()
     };
     let turns = prompt::messages(&req, Api::Chat, false)?;
-    assert!(
-        matches!(&turns[0].content,ChatContent::Text(s) if s.contains(r#"<|tool>declaration:lookup{description:<|"|>find<|"|>,parameters:{properties:{city:{type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}<tool|>"#))
+    assert!(render_content(&turns[0].content).contains(
+        r#"<|tool>declaration:lookup{description:<|"|>find<|"|>,parameters:{properties:{city:{type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}<tool|>"#
+    ));
+    assert_eq!(
+        control_tokens(&turns[0].content),
+        vec![
+            "<|tool>", r#"<|"|>"#, r#"<|"|>"#, r#"<|"|>"#, r#"<|"|>"#, r#"<|"|>"#, r#"<|"|>"#,
+            "<tool|>"
+        ]
     );
-    assert!(
-        matches!(&turns[2].content,ChatContent::Text(s) if s==r#"<|tool_response>response:lookup{value:<|"|>done<|"|>}<tool_response|>"#)
+    assert_eq!(
+        control_tokens(&turns[1].content),
+        vec!["<|tool_call>", "<tool_call|>"]
+    );
+    assert_eq!(
+        render_content(&turns[2].content),
+        r#"<|tool_response>response:lookup{value:<|"|>done<|"|>}<tool_response|>"#
+    );
+    assert_eq!(
+        control_tokens(&turns[2].content),
+        vec![
+            "<|tool_response>",
+            r#"<|"|>"#,
+            r#"<|"|>"#,
+            "<tool_response|>"
+        ]
     );
     let anthropic = Request {
         messages: vec![
@@ -170,6 +217,10 @@ fn test_should_render_tool_declarations_and_history() -> Result<(), ApiError> {
     };
     let history = prompt::messages(&anthropic, Api::Count, false)?;
     assert_eq!(history[2].role, "tool");
+    assert_eq!(
+        control_tokens(&history[1].content),
+        vec!["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>"]
+    );
     Ok(())
 }
 
@@ -300,17 +351,19 @@ fn test_should_apply_guidance_and_named_tool_choice() -> Result<(), ApiError> {
         ..Request::default()
     };
     let turns = prompt::messages(&req, Api::Responses, false)?;
+    let system = render_content(&turns[0].content);
     assert!(
-        matches!(&turns[0].content,ChatContent::Text(t) if t.contains("city")&&t.contains("declaration:second")&&!t.contains("declaration:first"))
+        system.contains("city")
+            && system.contains("declaration:second")
+            && !system.contains("declaration:first")
     );
     req.text["format"]["strict"] = true.into();
     assert!(prompt::messages(&req, Api::Responses, false).is_err());
     req.text = json!({"format":{"type":"json_object"}});
     req.tool_choice = json!("none");
     let turns = prompt::messages(&req, Api::Responses, false)?;
-    assert!(
-        matches!(&turns[0].content,ChatContent::Text(t) if t.contains("JSON object")&&!t.contains("declaration:"))
-    );
+    let system = render_content(&turns[0].content);
+    assert!(system.contains("JSON object") && !system.contains("declaration:"));
     Ok(())
 }
 
@@ -373,10 +426,11 @@ fn test_should_strip_json_schema_noise_and_keep_template_boundary_for_required_t
         ..Request::default()
     };
     let turns = prompt::messages(&req, Api::Chat, false)?;
-    let ChatContent::Text(system) = &turns[0].content else {
-        panic!("expected system text turn");
-    };
+    let system = render_content(&turns[0].content);
     assert!(system.starts_with("Extract metadata.<|tool>declaration:submit{"));
+    assert!(control_tokens(&turns[0].content).contains(&"<|tool>"));
+    assert!(control_tokens(&turns[0].content).contains(&"<tool|>"));
+    assert!(control_tokens(&turns[0].content).contains(&r#"<|"|>"#));
     assert!(!system.contains("$schema"));
     assert!(!system.contains("LlmContentMetadata"));
     assert!(!system.contains("default:"));

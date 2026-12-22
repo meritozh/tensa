@@ -83,10 +83,12 @@ pub enum ChatContent {
 /// One segment of a message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ContentPart {
-    /// Literal text.
+    /// Literal text (encoded without matching special control tokens).
     Text(String),
     /// Inline base64 image or data URI.
     Image(String),
+    /// Exact Gemma 4 special control token (e.g. `<|tool>`, `<tool|>`, `<|"|>`, `<|think|>`).
+    Control(String),
 }
 
 /// Tokenized prompt and image patches ready for prefill.
@@ -373,11 +375,20 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                 ChatContent::Parts(parts) => {
                     for part in parts {
                         match part {
-                            ContentPart::Text(value) => text.push_str(value.trim()),
+                            ContentPart::Text(value) => text.push_str(value),
+                            ContentPart::Control(token) => {
+                                if !text.is_empty() {
+                                    append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
+                                    text.clear();
+                                }
+                                ids.push(special_token_id(self.tokenizer(), token)?);
+                            }
                             ContentPart::Image(data) => {
                                 let mut image = self.prepare_image(data, images.len())?;
-                                append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
-                                text.clear();
+                                if !text.is_empty() {
+                                    append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
+                                    text.clear();
+                                }
                                 ids.push(IMAGE_OPEN_TOKEN_ID);
                                 image.span_start = ids.len();
                                 ids.extend(std::iter::repeat_n(
@@ -391,7 +402,9 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                     }
                 }
             }
-            append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
+            if !text.is_empty() {
+                append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
+            }
             let next = messages.get(index + 1);
             if (role == "model" && next.is_some_and(|m| m.role == "tool"))
                 || (role == "tool"
@@ -749,6 +762,49 @@ mod tests {
         assert!(is_stop_token(50));
         assert!(is_stop_token(106));
         assert!(!is_stop_token(2));
+    }
+
+    #[test]
+    fn test_should_emit_exact_special_token_ids_for_control_parts() -> Result<()> {
+        let tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 2, "content": "<bos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 3, "content": "<|tool>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 4, "content": "<tool|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 5, "content": "<|\"|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "ok": 1
+                },
+                "unk_token": "<unk>"
+            }
+        }"#;
+        let mut tokenizer = Tokenizer::from_bytes(tok_json.as_bytes())
+            .map_err(|e| Error::Tokenizer(e.to_string()))?;
+        // Mirror StrandsDeciderModel::load, which prevents untrusted text from forging control tokens.
+        tokenizer.set_encode_special_tokens(true);
+
+        let tool_open = special_token_id(&tokenizer, "<|tool>")?;
+        let tool_close = special_token_id(&tokenizer, "<tool|>")?;
+        let quote = special_token_id(&tokenizer, r#"<|"|>"#)?;
+        assert_eq!((tool_open, tool_close, quote), (3, 4, 5));
+
+        // Plain text must never forge control tokens when encode_special_tokens is enabled.
+        let mut plain_ids = Vec::new();
+        append_plain_tokens(&tokenizer, &mut plain_ids, "<|tool> ok <tool|>")?;
+        assert!(!plain_ids.contains(&tool_open));
+        assert!(!plain_ids.contains(&tool_close));
+        Ok(())
     }
 
     #[test]

@@ -7,6 +7,15 @@ use serde_json::{Value, json};
 use super::{Api, ApiError, Request, parse_part};
 
 pub(super) const QUOTE: &str = r#"<|"|>"#;
+const THINK: &str = "<|think|>";
+const TOOL_OPEN: &str = "<|tool>";
+const TOOL_CLOSE: &str = "<tool|>";
+const CALL_OPEN: &str = "<|tool_call>";
+const CALL_CLOSE: &str = "<tool_call|>";
+const RESP_OPEN: &str = "<|tool_response>";
+const RESP_CLOSE: &str = "<tool_response|>";
+const CHANNEL_OPEN: &str = "<|channel>";
+const CHANNEL_CLOSE: &str = "<channel|>";
 
 pub(super) fn name(value: &Value) -> Result<&str, ApiError> {
     value
@@ -20,21 +29,54 @@ pub(super) fn name(value: &Value) -> Result<&str, ApiError> {
         .ok_or_else(|| ApiError::bad_request("invalid function name"))
 }
 
-fn native(value: &Value) -> String {
+fn push_text(parts: &mut Vec<ContentPart>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(ContentPart::Text(last)) = parts.last_mut() {
+        last.push_str(text);
+    } else {
+        parts.push(ContentPart::Text(text.to_owned()));
+    }
+}
+
+fn push_control(parts: &mut Vec<ContentPart>, token: &str) {
+    parts.push(ContentPart::Control(token.to_owned()));
+}
+
+fn push_native(parts: &mut Vec<ContentPart>, value: &Value) {
     match value {
-        Value::String(s) => format!("{QUOTE}{s}{QUOTE}"),
+        Value::String(s) => {
+            push_control(parts, QUOTE);
+            push_text(parts, s);
+            push_control(parts, QUOTE);
+        }
         Value::Object(obj) => {
             // Gemma's template uses dictsort even when serde_json preserves insertion order.
+            push_text(parts, "{");
             let mut pairs = obj.iter().collect::<Vec<_>>();
             pairs.sort_unstable_by_key(|(key, _)| *key);
-            let fields = pairs
-                .into_iter()
-                .map(|(k, v)| format!("{k}:{}", native(v)))
-                .collect::<Vec<_>>();
-            format!("{{{}}}", fields.join(","))
+            for (i, (k, v)) in pairs.into_iter().enumerate() {
+                if i > 0 {
+                    push_text(parts, ",");
+                }
+                push_text(parts, k);
+                push_text(parts, ":");
+                push_native(parts, v);
+            }
+            push_text(parts, "}");
         }
-        Value::Array(arr) => format!("[{}]", arr.iter().map(native).collect::<Vec<_>>().join(",")),
-        _ => value.to_string(),
+        Value::Array(arr) => {
+            push_text(parts, "[");
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    push_text(parts, ",");
+                }
+                push_native(parts, v);
+            }
+            push_text(parts, "]");
+        }
+        _ => push_text(parts, &value.to_string()),
     }
 }
 
@@ -154,14 +196,14 @@ fn sanitize_parameters(params: &Value) -> Value {
     Value::Object(out)
 }
 
-fn declarations(req: &Request) -> Result<String, ApiError> {
+fn append_declarations(req: &Request, parts: &mut Vec<ContentPart>) -> Result<(), ApiError> {
     let choice = &req.tool_choice;
     let mode = choice
         .as_str()
         .or_else(|| choice["type"].as_str())
         .unwrap_or("auto");
     let selected = match mode {
-        "none" => return Ok(String::new()),
+        "none" => return Ok(()),
         "auto" | "required" | "any" => None,
         "function" | "tool" => Some(name(
             choice
@@ -172,10 +214,10 @@ fn declarations(req: &Request) -> Result<String, ApiError> {
         )?),
         _ => return Err(ApiError::bad_request("invalid tool_choice")),
     };
-    let mut result = String::new();
     if req.tools.len() > 256 {
         return Err(ApiError::bad_request("too many tools"));
     }
+    let mut emitted = 0usize;
     for tool in &req.tools {
         let f = tool.get("function").unwrap_or(tool);
         let n = name(&f["name"])?;
@@ -189,36 +231,34 @@ fn declarations(req: &Request) -> Result<String, ApiError> {
             }
             definition["parameters"] = sanitize_parameters(params);
         }
-        result.push_str(&format!(
-            "<|tool>declaration:{n}{}<tool|>",
-            native(&definition)
-        ));
+        push_control(parts, TOOL_OPEN);
+        push_text(parts, &format!("declaration:{n}"));
+        push_native(parts, &definition);
+        push_control(parts, TOOL_CLOSE);
+        emitted += 1;
     }
-    if mode != "auto" && result.is_empty() {
+    if mode != "auto" && emitted == 0 {
         return Err(ApiError::bad_request(
             "tool_choice requires a matching function",
         ));
     }
-    Ok(result)
+    Ok(())
 }
 
-fn system_prompt(req: &Request) -> Result<String, ApiError> {
+fn system_prompt(req: &Request) -> Result<(bool, String), ApiError> {
+    let thinking = req.thinking["type"] == "enabled"
+        || req.enable_thinking == Some(true)
+        || req
+            .reasoning_effort
+            .as_deref()
+            .or_else(|| req.reasoning["effort"].as_str())
+            .is_some_and(|s| s != "none");
     let mut system = String::new();
     let format = req
         .response_format
         .as_ref()
         .or_else(|| req.text.get("format"))
         .or_else(|| req.output_config.get("format"));
-    if req.thinking["type"] == "enabled"
-        || req.enable_thinking == Some(true)
-        || req
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| req.reasoning["effort"].as_str())
-            .is_some_and(|s| s != "none")
-    {
-        system.push_str("<|think|>\n");
-    }
     if let Some(value) = req.system.as_ref().or(req.instructions.as_ref()) {
         system.push_str(&text_content(value)?);
     }
@@ -243,7 +283,7 @@ fn system_prompt(req: &Request) -> Result<String, ApiError> {
             _ => return Err(ApiError::bad_request("unsupported response format")),
         }
     }
-    Ok(system)
+    Ok((thinking, system))
 }
 
 fn text_content(value: &Value) -> Result<String, ApiError> {
@@ -283,7 +323,7 @@ pub(super) fn messages(
     } else {
         &req.messages
     };
-    let mut system = system_prompt(req)?;
+    let (thinking, mut system) = system_prompt(req)?;
     let mut turns = parse_messages(values, no_vision)?;
     while turns.first().is_some_and(|m| m.role == "system") {
         let message = turns.remove(0);
@@ -294,24 +334,22 @@ pub(super) fn messages(
             system.push_str(&text);
         }
     }
-    let tools = declarations(req)?;
-    if !tools.is_empty() {
-        // Match Gemma 4's official chat_template.jinja: trim trailing whitespace on the
-        // system text (preserving `<|think|>\n` when nothing follows it) before `<|tool>`.
-        if let Some(rest) = system.strip_prefix("<|think|>\n") {
-            let trimmed = rest.trim();
-            system = format!("<|think|>\n{trimmed}");
-        } else {
-            system = system.trim().to_owned();
-        }
-        system.push_str(&tools);
+    let mut system_parts = Vec::new();
+    if thinking {
+        push_control(&mut system_parts, THINK);
+        push_text(&mut system_parts, "\n");
     }
-    if !system.is_empty() {
+    let trimmed = system.trim();
+    if !trimmed.is_empty() {
+        push_text(&mut system_parts, trimmed);
+    }
+    append_declarations(req, &mut system_parts)?;
+    if !system_parts.is_empty() {
         turns.insert(
             0,
             ChatMessage {
                 role: "system".into(),
-                content: ChatContent::Text(system),
+                content: ChatContent::Parts(system_parts),
             },
         );
     }
@@ -326,7 +364,7 @@ struct History {
 }
 
 impl History {
-    fn call(&mut self, call: &Value) -> Result<ContentPart, ApiError> {
+    fn push_call(&mut self, call: &Value, parts: &mut Vec<ContentPart>) -> Result<(), ApiError> {
         let f = call.get("function").unwrap_or(call);
         let n = name(&f["name"])?;
         let id = call
@@ -349,10 +387,11 @@ impl History {
                 "function arguments must be an object",
             ));
         }
-        Ok(ContentPart::Text(format!(
-            "<|tool_call>call:{n}{}<tool_call|>",
-            native(args)
-        )))
+        push_control(parts, CALL_OPEN);
+        push_text(parts, &format!("call:{n}"));
+        push_native(parts, args);
+        push_control(parts, CALL_CLOSE);
+        Ok(())
     }
 
     fn result(&mut self, item: &Value) -> Result<(), ApiError> {
@@ -365,16 +404,18 @@ impl History {
             None => name(&item["name"])?,
         };
         let value = item.get("output").unwrap_or(&item["content"]);
-        let body = if value.is_object() {
-            native(value)
+        let mut parts = Vec::new();
+        push_control(&mut parts, RESP_OPEN);
+        push_text(&mut parts, &format!("response:{n}"));
+        if value.is_object() {
+            push_native(&mut parts, value);
         } else {
-            native(&json!({"value":text_content(value)?}))
-        };
+            push_native(&mut parts, &json!({"value":text_content(value)?}));
+        }
+        push_control(&mut parts, RESP_CLOSE);
         self.turns.push(ChatMessage {
             role: "tool".into(),
-            content: ChatContent::Text(format!(
-                "<|tool_response>response:{n}{body}<tool_response|>"
-            )),
+            content: ChatContent::Parts(parts),
         });
         Ok(())
     }
@@ -395,10 +436,11 @@ pub(super) fn parse_messages(
                 continue;
             }
             (Some("function_call"), _) => {
-                let call = history.call(item)?;
+                let mut parts = Vec::new();
+                history.push_call(item, &mut parts)?;
                 history.turns.push(ChatMessage {
                     role: "assistant".into(),
-                    content: ChatContent::Parts(vec![call]),
+                    content: ChatContent::Parts(parts),
                 });
                 continue;
             }
@@ -418,7 +460,7 @@ pub(super) fn parse_messages(
                 .as_str()
                 .or_else(|| item["reasoning"].as_str())
         {
-            parts.push(thought(t));
+            push_thought(&mut parts, t);
         }
         if let Some(calls) = item.get("tool_calls").filter(|v| !v.is_null()) {
             for call in calls
@@ -426,22 +468,25 @@ pub(super) fn parse_messages(
                 .filter(|a| a.len() <= 128 && role == "assistant")
                 .ok_or_else(|| ApiError::bad_request("invalid tool_calls"))?
             {
-                parts.push(history.call(call)?);
+                history.push_call(call, &mut parts)?;
             }
         }
         match &item["content"] {
             Value::Null if !parts.is_empty() => {}
-            Value::String(s) => parts.push(ContentPart::Text(s.clone())),
+            Value::String(s) => parts.push(ContentPart::Text(s.trim().to_owned())),
             Value::Array(blocks) if !blocks.is_empty() && blocks.len() <= 128 => {
                 for block in blocks {
                     match block["type"].as_str() {
                         Some("tool_result") if role == "user" => history.result(block)?,
-                        Some("tool_use") if role == "assistant" => parts.push(history.call(block)?),
-                        Some("thinking") if role == "assistant" => parts.push(thought(
+                        Some("tool_use") if role == "assistant" => {
+                            history.push_call(block, &mut parts)?
+                        }
+                        Some("thinking") if role == "assistant" => push_thought(
+                            &mut parts,
                             block["thinking"]
                                 .as_str()
                                 .ok_or_else(|| ApiError::bad_request("expected thinking text"))?,
-                        )),
+                        ),
                         _ => parts.push(parse_part(block, no_vision, &mut history.images)?),
                     }
                 }
@@ -458,6 +503,8 @@ pub(super) fn parse_messages(
     Ok(history.turns)
 }
 
-fn thought(t: &str) -> ContentPart {
-    ContentPart::Text(format!("<|channel>thought\n{t}\n<channel|>"))
+fn push_thought(parts: &mut Vec<ContentPart>, t: &str) {
+    push_control(parts, CHANNEL_OPEN);
+    push_text(parts, &format!("thought\n{t}\n"));
+    push_control(parts, CHANNEL_CLOSE);
 }
