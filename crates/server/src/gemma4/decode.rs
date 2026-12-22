@@ -114,7 +114,8 @@ fn parse_call(body: &str) -> Option<Delta> {
     value.is_object().then_some(Delta::Call(name, value))
 }
 
-// Quote bare object keys and escape Gemma strings before handing nesting and numbers to serde.
+// Quote bare object keys, escape Gemma `<|"|>` strings, and recover unquoted scalar strings
+// (e.g. `[玄幻,系统]` when small checkpoints omit `<|"|>` inside arrays) before handing to serde.
 fn native_json(mut input: &str) -> Option<Value> {
     let mut json = String::new();
     while !input.is_empty() {
@@ -122,27 +123,56 @@ fn native_json(mut input: &str) -> Option<Value> {
             let (text, tail) = rest.split_once(QUOTE)?;
             json.push_str(&serde_json::to_string(text).ok()?);
             input = tail;
+        } else if input.starts_with('"') {
+            let mut escaped = false;
+            let mut end = None;
+            for (idx, ch) in input.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end = Some(idx + 1);
+                    break;
+                }
+            }
+            let end = end?;
+            json.push_str(&input[..end]);
+            input = &input[end..];
         } else {
             let c = input.chars().next()?;
-            if c.is_ascii_alphabetic() || c == '_' {
-                let len = input
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
-                    .count();
-                let (word, rest) = input.split_at(len);
-                if rest.trim_start().starts_with(':') {
-                    json.push('"');
-                    json.push_str(word);
-                    json.push('"');
-                } else {
-                    json.push_str(word);
-                }
-                input = rest;
-            } else {
+            if matches!(c, '{' | '}' | '[' | ']' | ':' | ',') || c.is_whitespace() {
                 json.push(c);
                 input = &input[c.len_utf8()..];
+            } else {
+                let mut len = 0;
+                for (idx, ch) in input.char_indices() {
+                    if matches!(ch, '{' | '}' | '[' | ']' | ':' | ',' | '"')
+                        || input[idx..].starts_with(QUOTE)
+                    {
+                        break;
+                    }
+                    len = idx + ch.len_utf8();
+                }
+                let (raw, rest) = input.split_at(len);
+                let token = raw.trim_end();
+                if rest.trim_start().starts_with(':') || !is_json_primitive(token) {
+                    json.push_str(&serde_json::to_string(token).ok()?);
+                } else {
+                    json.push_str(token);
+                }
+                input = rest;
             }
         }
     }
     serde_json::from_str(&json).ok()
+}
+
+fn is_json_primitive(token: &str) -> bool {
+    matches!(token, "true" | "false" | "null")
+        || (token
+            .bytes()
+            .next()
+            .is_some_and(|b| b == b'-' || b.is_ascii_digit())
+            && serde_json::from_str::<serde_json::Number>(token).is_ok())
 }

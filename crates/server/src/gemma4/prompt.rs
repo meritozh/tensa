@@ -38,18 +38,120 @@ fn native(value: &Value) -> String {
     }
 }
 
-fn normalize_schema(schema: &mut Value) {
-    if let Some(Value::String(kind)) = schema.get_mut("type") {
-        kind.make_ascii_uppercase();
+fn sanitize_type(value: &Value) -> (Option<Value>, bool) {
+    match value {
+        Value::String(kind) => (Some(Value::String(kind.to_ascii_uppercase())), false),
+        Value::Array(items) => {
+            let mut nullable = false;
+            let mut types = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if s.eq_ignore_ascii_case("null") {
+                        nullable = true;
+                    } else {
+                        types.push(s.to_ascii_uppercase());
+                    }
+                }
+            }
+            let normalized = match types.as_slice() {
+                [] => None,
+                [single] => Some(Value::String(single.clone())),
+                _ => Some(Value::Array(types.into_iter().map(Value::String).collect())),
+            };
+            (normalized, nullable)
+        }
+        _ => (None, false),
     }
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        for prop in props.values_mut() {
-            normalize_schema(prop);
+}
+
+// Mirror Gemma 4's official `format_parameters` template by keeping only the schema
+// fields Gemma was trained on and stripping JSON-Schema metadata like `$schema`/`title`/`default`.
+fn sanitize_schema_node(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(desc) = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("description".into(), Value::String(desc.to_owned()));
+    }
+    let mut nullable = obj
+        .get("nullable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(raw_type) = obj.get("type") {
+        let (kind, from_union) = sanitize_type(raw_type);
+        nullable |= from_union;
+        if let Some(kind) = kind {
+            out.insert("type".into(), kind);
         }
     }
-    if let Some(items) = schema.get_mut("items") {
-        normalize_schema(items);
+    if nullable {
+        out.insert("nullable".into(), Value::Bool(true));
     }
+    if let Some(variants) = obj
+        .get("enum")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.insert("enum".into(), Value::Array(variants.clone()));
+    }
+    if let Some(items) = obj.get("items").filter(|v| v.is_object()) {
+        out.insert("items".into(), sanitize_schema_node(items));
+    }
+    if let Some(props) = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|p| !p.is_empty())
+    {
+        let clean_props = props
+            .iter()
+            .map(|(k, v)| (k.clone(), sanitize_schema_node(v)))
+            .collect();
+        out.insert("properties".into(), Value::Object(clean_props));
+    }
+    if let Some(required) = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.insert("required".into(), Value::Array(required.clone()));
+    }
+    Value::Object(out)
+}
+
+fn sanitize_parameters(params: &Value) -> Value {
+    let Some(obj) = params.as_object() else {
+        return params.clone();
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(props) = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|p| !p.is_empty())
+    {
+        let clean_props = props
+            .iter()
+            .map(|(k, v)| (k.clone(), sanitize_schema_node(v)))
+            .collect();
+        out.insert("properties".into(), Value::Object(clean_props));
+    }
+    if let Some(required) = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        out.insert("required".into(), Value::Array(required.clone()));
+    }
+    if let Some(raw_type) = obj.get("type")
+        && let (Some(kind), _) = sanitize_type(raw_type)
+    {
+        out.insert("type".into(), kind);
+    }
+    Value::Object(out)
 }
 
 fn declarations(req: &Request) -> Result<String, ApiError> {
@@ -85,22 +187,17 @@ fn declarations(req: &Request) -> Result<String, ApiError> {
             if !params.is_object() {
                 return Err(ApiError::bad_request("expected object schema"));
             }
-            let mut schema = params.clone();
-            normalize_schema(&mut schema);
-            definition["parameters"] = schema;
+            definition["parameters"] = sanitize_parameters(params);
         }
         result.push_str(&format!(
             "<|tool>declaration:{n}{}<tool|>",
             native(&definition)
         ));
     }
-    if mode != "auto" {
-        if result.is_empty() {
-            return Err(ApiError::bad_request(
-                "tool_choice requires a matching function",
-            ));
-        }
-        result.insert_str(0, "\nYou must call one of the declared functions.\n");
+    if mode != "auto" && result.is_empty() {
+        return Err(ApiError::bad_request(
+            "tool_choice requires a matching function",
+        ));
     }
     Ok(result)
 }
@@ -198,7 +295,17 @@ pub(super) fn messages(
         }
     }
     let tools = declarations(req)?;
-    system.push_str(&tools);
+    if !tools.is_empty() {
+        // Match Gemma 4's official chat_template.jinja: trim trailing whitespace on the
+        // system text (preserving `<|think|>\n` when nothing follows it) before `<|tool>`.
+        if let Some(rest) = system.strip_prefix("<|think|>\n") {
+            let trimmed = rest.trim();
+            system = format!("<|think|>\n{trimmed}");
+        } else {
+            system = system.trim().to_owned();
+        }
+        system.push_str(&tools);
+    }
     if !system.is_empty() {
         turns.insert(
             0,

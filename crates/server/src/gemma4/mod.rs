@@ -455,15 +455,16 @@ impl Request {
     }
 
     fn options(&self) -> Result<GenerationOptions, ApiError> {
+        let defaults = GenerationOptions::default();
         let options = GenerationOptions {
             max_tokens: self
                 .max_completion_tokens
                 .or(self.max_output_tokens)
                 .or(self.max_tokens)
-                .unwrap_or(256),
-            temperature: self.temperature.unwrap_or(0.0),
-            top_p: self.top_p.unwrap_or(1.0),
-            top_k: self.top_k.unwrap_or(0),
+                .unwrap_or(defaults.max_tokens),
+            temperature: self.temperature.unwrap_or(defaults.temperature),
+            top_p: self.top_p.unwrap_or(defaults.top_p),
+            top_k: self.top_k.unwrap_or(defaults.top_k),
         };
         if self.n.is_some_and(|n| n != 1)
             || options.max_tokens == 0

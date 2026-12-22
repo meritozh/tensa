@@ -313,3 +313,102 @@ fn test_should_apply_guidance_and_named_tool_choice() -> Result<(), ApiError> {
     );
     Ok(())
 }
+
+#[test]
+fn test_should_use_gemma4_sampling_defaults_and_allow_greedy_override() -> Result<(), ApiError> {
+    let defaults = Request::default().options()?;
+    assert!((defaults.temperature - 1.0).abs() < f32::EPSILON);
+    assert!((defaults.top_p - 0.95).abs() < f32::EPSILON);
+    assert_eq!(defaults.top_k, 64);
+
+    let greedy = Request {
+        temperature: Some(0.0),
+        top_p: Some(1.0),
+        top_k: Some(0),
+        ..Request::default()
+    }
+    .options()?;
+    assert!((greedy.temperature - 0.0).abs() < f32::EPSILON);
+    assert!((greedy.top_p - 1.0).abs() < f32::EPSILON);
+    assert_eq!(greedy.top_k, 0);
+    Ok(())
+}
+
+#[test]
+fn test_should_strip_json_schema_noise_and_keep_template_boundary_for_required_tool_choice()
+-> Result<(), ApiError> {
+    let req = Request {
+        messages: vec![
+            json!({"role":"system","content":"Extract metadata.\n"}),
+            json!({"role":"user","content":"sample"}),
+        ],
+        tools: vec![json!({
+            "type": "function",
+            "function": {
+                "name": "submit",
+                "description": "Submit extracted data.",
+                "parameters": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "title": "LlmContentMetadata",
+                    "description": "Schema for Call 2",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "tags": {
+                            "default": [],
+                            "description": "Genre/theme tags",
+                            "items": {"type": "string"},
+                            "type": "array"
+                        },
+                        "display_name": {
+                            "type": ["string", "null"],
+                            "description": "Clean title"
+                        }
+                    },
+                    "required": ["tags"]
+                }
+            }
+        })],
+        tool_choice: json!("required"),
+        ..Request::default()
+    };
+    let turns = prompt::messages(&req, Api::Chat, false)?;
+    let ChatContent::Text(system) = &turns[0].content else {
+        panic!("expected system text turn");
+    };
+    assert!(system.starts_with("Extract metadata.<|tool>declaration:submit{"));
+    assert!(!system.contains("$schema"));
+    assert!(!system.contains("LlmContentMetadata"));
+    assert!(!system.contains("default:"));
+    assert!(!system.contains("additionalProperties"));
+    assert!(!system.contains("You must call one of the declared functions."));
+    assert!(system.contains(
+        r#"display_name:{description:<|"|>Clean title<|"|>,nullable:true,type:<|"|>STRING<|"|>}"#
+    ));
+    assert!(system.contains(r#"tags:{description:<|"|>Genre/theme tags<|"|>,items:{type:<|"|>STRING<|"|>},type:<|"|>ARRAY<|"|>}"#));
+    assert!(system.contains(r#"required:[<|"|>tags<|"|>]"#));
+    Ok(())
+}
+
+#[test]
+fn test_should_recover_unquoted_scalar_strings_inside_gemma_tool_calls() {
+    let mut decoder = Decoder::default();
+    let deltas = decoder.push(
+        r#"<|tool_call>call:submit{tags:[玄幻,系统,穿越],count:3,ratio:-1.5,ok:true,note:<|"|>a:b,c<|"|>,empty:null}<tool_call|>"#,
+        true,
+    );
+    assert_eq!(
+        deltas,
+        vec![Delta::Call(
+            "submit".into(),
+            json!({
+                "tags": ["玄幻", "系统", "穿越"],
+                "count": 3,
+                "ratio": -1.5,
+                "ok": true,
+                "note": "a:b,c",
+                "empty": null,
+            })
+        )]
+    );
+}

@@ -140,9 +140,9 @@ impl Default for GenerationOptions {
     fn default() -> Self {
         Self {
             max_tokens: 256,
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 64,
         }
     }
 }
