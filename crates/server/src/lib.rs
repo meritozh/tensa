@@ -226,7 +226,7 @@ pub fn build_unified_router_with_extensions(
         .route("/history", get(routes::list_history))
         .with_state(state.clone());
 
-    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "qwen4", feature = "gemma4")), allow(unused_mut))]
     let mut max_body_bytes = extensions
         .max_body_bytes
         .map_or(DEFAULT_MAX_BODY_BYTES, |limit| {
@@ -242,11 +242,30 @@ pub fn build_unified_router_with_extensions(
     #[cfg(feature = "qwen4")]
     if let Some(ref chat_state) = state.chat {
         max_body_bytes = max_body_bytes.max(chat_state.config.load().max_body_bytes);
-        v1 = v1.merge(qwen4::build_chat_v1_router(chat_state.clone()));
+        #[cfg(feature = "gemma4")]
+        if let Some(gemma) = state.gemma_chat.clone() {
+            max_body_bytes = max_body_bytes.max(gemma.config.max_body_bytes);
+            v1 = v1.merge(qwen4::chat_routes(chat_state.clone(), |routes| {
+                routes.route_layer(axum::middleware::from_fn_with_state(
+                    gemma,
+                    gemma4::dispatch,
+                ))
+            }));
+        } else {
+            v1 = v1.merge(qwen4::build_chat_v1_router(chat_state.clone()));
+        }
+        #[cfg(not(feature = "gemma4"))]
+        {
+            v1 = v1.merge(qwen4::build_chat_v1_router(chat_state.clone()));
+        }
     }
 
     #[cfg(feature = "gemma4")]
-    if let Some(ref chat_state) = state.gemma_chat {
+    let gemma_only = state.gemma_chat.as_ref();
+    #[cfg(all(feature = "qwen4", feature = "gemma4"))]
+    let gemma_only = gemma_only.filter(|_| state.chat.is_none());
+    #[cfg(feature = "gemma4")]
+    if let Some(chat_state) = gemma_only {
         max_body_bytes = max_body_bytes.max(chat_state.config.max_body_bytes);
         v1 = v1.merge(gemma4::build_chat_v1_router(chat_state.clone()));
     }
@@ -654,5 +673,214 @@ mod tests {
             .expect("server hung while draining open SSE connection")
             .expect("server task panicked");
         assert!(res.is_ok(), "server returned error: {res:?}");
+    }
+    #[cfg(feature = "gemma4")]
+    mod gemma_routes {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+
+        use super::*;
+
+        fn config() -> gemma4::Config {
+            gemma4::Config {
+                model_id: "gemma-test".into(),
+                model_dir: Default::default(),
+                max_body_bytes: 1 << 20,
+                no_vision: true,
+            }
+        }
+
+        fn post(path: &str, body: &Value) -> anyhow::Result<Request<Body>> {
+            Ok(Request::post(format!("/v1/{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?)
+        }
+
+        #[cfg(feature = "qwen4")]
+        #[tokio::test]
+        async fn test_should_dispatch_all_shared_routes_by_model() -> anyhow::Result<()> {
+            use arc_swap::ArcSwap;
+            use qwen4_rs_core::ServerConfig;
+            use qwen4_rs_tokenizer::Qwen4Tokenizer;
+            use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
+            use tokio::sync::Semaphore;
+            let dir = tempfile::tempdir()?;
+            let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+            let qwen = qwen4::AppState {
+                config: Arc::new(ArcSwap::from_pointee(ServerConfig::default())),
+                backend: qwen4::ChatBackend::OnDemand {
+                    manager: models.clone(),
+                    model_id: "qwen".into(),
+                },
+                tokenizer: Qwen4Tokenizer::from_parts(
+                    Tokenizer::new(WordLevel::default()),
+                    "{{ messages }}",
+                )?,
+                guidance: None,
+                metrics: Arc::new(qwen4::metrics::ServerMetrics::new()),
+                concurrency: Arc::new(Semaphore::new(1)),
+                rate_limiter: Arc::new(ArcSwap::from_pointee(None)),
+                store: None,
+            };
+            let gemma = gemma4::AppState {
+                manager: models.clone(),
+                model_id: config().model_id,
+                config: Arc::new(config()),
+                metrics: Arc::default(),
+            };
+            let state = TensaServerState::new(
+                models,
+                JobManager::new(),
+                ArtifactStore::open(dir.path())?,
+                "test",
+            )
+            .with_chat(qwen)
+            .with_gemma_chat(gemma);
+            let app = build_unified_router(state, None);
+            for route in [
+                "chat/completions",
+                "completions",
+                "messages",
+                "messages/count_tokens",
+                "responses",
+            ] {
+                for model in ["gemma-test", "qwen4-instant"] {
+                    let response = app
+                        .clone()
+                        .oneshot(post(route, &json!({"model":model}))?)
+                        .await?;
+                    assert!(response.status().is_client_error());
+                    let body =
+                        String::from_utf8(to_bytes(response.into_body(), 1 << 20).await?.to_vec())?;
+                    assert_eq!(
+                        body.contains("gemma4_error"),
+                        model == "gemma-test",
+                        "{route} {model} {body}"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        #[tokio::test]
+        #[ignore = "requires Metal and GEMMA4_MODEL_DIR"]
+        async fn test_should_count_generate_and_cancel_on_metal() -> anyhow::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+            let mut cfg = config();
+            cfg.model_dir = std::env::var("GEMMA4_MODEL_DIR")?.into();
+            let gemma = gemma4::AppState::register(
+                models.clone(),
+                cfg,
+                Arc::new(tensa::DefaultBackend::new()?),
+            );
+            let metrics = gemma.metrics.clone();
+            let state = TensaServerState::new(
+                models,
+                JobManager::new(),
+                ArtifactStore::open(dir.path())?,
+                "test",
+            )
+            .with_gemma_chat(gemma);
+            let app = build_unified_router(state, None);
+            let mut body = json!({"model":"gemma-test","messages":[{"role":"user","content":"Count from 1 to 1000."}],"system":[{"type":"text","text":"Be precise."}],"max_tokens":4});
+            let mut count = Value::Null;
+            for path in [
+                "messages/count_tokens",
+                "messages",
+                "chat/completions",
+                "completions",
+                "responses",
+            ] {
+                body["prompt"] = json!("One two");
+                body["input"] = json!("Count to 10");
+                let response = app.clone().oneshot(post(path, &body)?).await?;
+                let status = response.status();
+                let result: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await?)?;
+                assert_eq!(status, StatusCode::OK, "{path} {result}");
+                match path {
+                    "messages/count_tokens" => {
+                        count = result["input_tokens"].clone();
+                        assert!(count.as_u64().is_some_and(|n| n > 0));
+                    }
+                    "messages" => assert_eq!(result["usage"]["input_tokens"], count),
+                    "responses" => assert_eq!(result["object"], "response"),
+                    _ => assert!(result["choices"].is_array()),
+                }
+            }
+            assert!(
+                metrics
+                    .render_prometheus()
+                    .contains("gemma4_requests_total 4\n")
+            );
+            let tool = json!({"model":"gemma-test","messages":[{"role":"user","content":"Use lookup to find the weather in Paris."}],"tools":[{"type":"function","function":{"name":"lookup","description":"Check weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"required","max_tokens":64});
+            let response = app
+                .clone()
+                .oneshot(post("chat/completions", &tool)?)
+                .await?;
+            let result: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await?)?;
+            assert_eq!(
+                result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup",
+                "{result}"
+            );
+            let mut streamed_tool = tool.clone();
+            streamed_tool["stream"] = true.into();
+            streamed_tool["tools"] = json!([{"name":"lookup","description":"Check weather","input_schema":tool["tools"][0]["function"]["parameters"]}]);
+            streamed_tool["tool_choice"] = json!({"type":"any"});
+            let response = app
+                .clone()
+                .oneshot(post("messages", &streamed_tool)?)
+                .await?;
+            let events =
+                String::from_utf8(to_bytes(response.into_body(), 1 << 20).await?.to_vec())?;
+            assert!(
+                events.contains("input_json_delta") && events.contains("message_stop"),
+                "{events}"
+            );
+            body["stream"] = true.into();
+            body["max_tokens"] = 1000.into();
+            let response = app.clone().oneshot(post("messages", &body)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            drop(response);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !metrics
+                    .render_prometheus()
+                    .contains("gemma4_requests_cancelled_total 1\n")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            body["stream"] = false.into();
+            let task = tokio::spawn(app.oneshot(post("chat/completions", &body)?));
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !metrics
+                    .render_prometheus()
+                    .contains("gemma4_in_flight_requests 1\n")
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            task.abort();
+            assert!(task.await.is_err());
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !metrics
+                    .render_prometheus()
+                    .contains("gemma4_requests_cancelled_total 2\n")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            Ok(())
+        }
     }
 }

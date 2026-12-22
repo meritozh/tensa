@@ -181,7 +181,14 @@ fn map_runtime_err(err: RuntimeError) -> ApiError {
 /// Messages, `/v1/state/*`, `/v1/sandbox/run`, `/v1/conversations*`, `/v1/studio/settings`)
 /// without `/v1/models` (which is unified at the `tensa-server` layer).
 pub fn build_chat_v1_router(state: AppState) -> Router {
-    Router::new()
+    chat_routes(state, std::convert::identity)
+}
+
+pub(crate) fn chat_routes(
+    state: AppState,
+    wrap: impl FnOnce(Router<AppState>) -> Router<AppState>,
+) -> Router {
+    let shared = Router::new()
         .route("/chat/completions", post(routes::openai::chat_completions))
         .route("/completions", post(routes::openai::completions))
         .route("/responses", post(routes::responses::create_response))
@@ -189,7 +196,8 @@ pub fn build_chat_v1_router(state: AppState) -> Router {
         .route(
             "/messages/count_tokens",
             post(routes::anthropic::count_tokens),
-        )
+        );
+    wrap(shared)
         .route("/state/snapshot", post(routes::state::snapshot_state))
         .route("/state/fork", post(routes::state::fork_state))
         .route("/state/load", post(routes::state::load_state_snapshot))

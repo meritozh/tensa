@@ -4,9 +4,16 @@
 //! reduction are provided by the `strands-decider` Gemma 4 implementation.
 #![forbid(unsafe_code)]
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
-use rand::Rng;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use strands_decider::{
     PreparedImage, StrandsDeciderBackend, StrandsDeciderError, StrandsDeciderModel,
@@ -32,6 +39,9 @@ pub enum Error {
     /// Underlying Gemma 4 GPU engine failure.
     #[error("Gemma 4 engine error: {0}")]
     Engine(#[from] StrandsDeciderError),
+    /// The caller cancelled generation.
+    #[error("generation cancelled")]
+    Cancelled,
     /// Tokenizer failure.
     #[error("Gemma 4 tokenizer error: {0}")]
     Tokenizer(String),
@@ -42,6 +52,9 @@ pub enum Error {
 
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Conservative context budget shared by the native engine and HTTP routes.
+pub const MAX_CONTEXT_TOKENS: usize = 131_072;
 
 /// Maximum number of images across all turns in one prompt.
 pub const MAX_IMAGES: usize = 4;
@@ -81,6 +94,33 @@ pub enum ContentPart {
 pub struct ChatPrompt {
     ids: Vec<u32>,
     images: Vec<PreparedImage>,
+    cancel: Arc<AtomicBool>,
+    seed: Option<u64>,
+}
+
+impl ChatPrompt {
+    /// Token count including image placeholders and template controls.
+    #[must_use]
+    pub fn token_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Set per-request cancellation and an optional deterministic sampling seed.
+    #[must_use]
+    pub fn with_controls(mut self, cancel: Arc<AtomicBool>, seed: Option<u64>) -> Self {
+        self.cancel = cancel;
+        self.seed = seed;
+        self
+    }
+
+    fn new(ids: Vec<u32>, images: Vec<PreparedImage>) -> Self {
+        Self {
+            ids,
+            images,
+            cancel: Arc::default(),
+            seed: None,
+        }
+    }
 }
 
 /// Sampling parameters for one generation.
@@ -284,6 +324,16 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         )?)
     }
 
+    /// Tokenize a raw completion prefix without applying the chat template.
+    ///
+    /// # Errors
+    /// Returns an error if the tokenizer lacks BOS or cannot encode the prefix.
+    pub fn prepare_completion(&self, text: &str) -> Result<ChatPrompt> {
+        let mut ids = vec![special_token_id(self.tokenizer(), "<bos>")?];
+        append_plain_tokens(self.tokenizer(), &mut ids, text)?;
+        Ok(ChatPrompt::new(ids, Vec::new()))
+    }
+
     /// Prepares image patches before starting a stream.
     ///
     /// # Errors
@@ -298,9 +348,9 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         let turn_open = special_token_id(self.tokenizer(), "<|turn>")?;
         let turn_close = special_token_id(self.tokenizer(), "<turn|>")?;
         ids.push(bos);
-        for message in messages {
+        for (index, message) in messages.iter().enumerate() {
             let role = match message.role.as_str() {
-                "system" | "user" | "assistant" => message.role.as_str(),
+                "system" | "user" | "assistant" | "tool" => message.role.as_str(),
                 other => {
                     return Err(Error::InvalidInput(format!(
                         "unsupported message role `{other}`"
@@ -308,8 +358,16 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                 }
             };
             let role = if role == "assistant" { "model" } else { role };
-            ids.push(turn_open);
-            let mut text = format!("{role}\n");
+            let continuation = index
+                .checked_sub(1)
+                .and_then(|i| messages.get(i))
+                .is_some_and(|prev| prev.role == "tool" && role == "model");
+            let mut text = if role == "tool" || continuation {
+                String::new()
+            } else {
+                ids.push(turn_open);
+                format!("{role}\n")
+            };
             match &message.content {
                 ChatContent::Text(value) => text.push_str(value.trim()),
                 ChatContent::Parts(parts) => {
@@ -334,15 +392,24 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                 }
             }
             append_plain_tokens(self.tokenizer(), &mut ids, &text)?;
+            let next = messages.get(index + 1);
+            if (role == "model" && next.is_some_and(|m| m.role == "tool"))
+                || (role == "tool"
+                    && next.is_none_or(|m| matches!(m.role.as_str(), "assistant" | "tool")))
+            {
+                continue;
+            }
             ids.push(turn_close);
             append_plain_tokens(self.tokenizer(), &mut ids, "\n")?;
         }
-        ids.push(turn_open);
-        append_plain_tokens(self.tokenizer(), &mut ids, "model\n")?;
+        if !messages.last().is_some_and(|m| m.role == "tool") {
+            ids.push(turn_open);
+            append_plain_tokens(self.tokenizer(), &mut ids, "model\n")?;
+        }
         if ids.is_empty() {
             return Err(Error::InvalidInput("rendered prompt is empty".to_owned()));
         }
-        Ok(ChatPrompt { ids, images })
+        Ok(ChatPrompt::new(ids, images))
     }
 
     /// Generates tokens and invokes `on_token` after each UTF-8-safe text delta.
@@ -393,13 +460,34 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         prompt: ChatPrompt,
         options: GenerationOptions,
         stop_sequences: &[String],
-        mut on_token: F,
-        mut on_progress: P,
+        on_token: F,
+        on_progress: P,
     ) -> Result<GenerationResult>
     where
         F: FnMut(&str) -> Result<()>,
         P: FnMut(GenerationProgress),
     {
+        self.generate_with_stop(prompt, options, stop_sequences, on_token, on_progress)
+            .map(|(generation, _)| generation)
+    }
+
+    /// Generate while reporting the exact user stop sequence that matched, if any.
+    ///
+    /// # Errors
+    /// Returns cancellation, sampling, GPU and callback errors.
+    pub fn generate_with_stop<F, P>(
+        &self,
+        prompt: ChatPrompt,
+        options: GenerationOptions,
+        stop_sequences: &[String],
+        mut on_token: F,
+        mut on_progress: P,
+    ) -> Result<(GenerationResult, Option<String>)>
+    where
+        F: FnMut(&str) -> Result<()>,
+        P: FnMut(GenerationProgress),
+    {
+        check_cancelled(&prompt.cancel)?;
         // All clones share a single append-only suffix cache.
         let _session = self
             .generation
@@ -408,8 +496,17 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         let ChatPrompt {
             ids: prompt_ids,
             images,
+            cancel,
+            seed,
         } = prompt;
-        let max_tokens = options.max_tokens.clamp(1, 4096);
+        check_cancelled(&cancel)?;
+        let mut rng = seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64);
+        let max_tokens = options.max_tokens;
+        if max_tokens == 0 || prompt_ids.len().saturating_add(max_tokens) > MAX_CONTEXT_TOKENS {
+            return Err(Error::InvalidInput(
+                "expected positive max_tokens within 131072 token context".into(),
+            ));
+        }
         let temperature = if options.temperature.is_finite() {
             options.temperature.max(0.0)
         } else {
@@ -443,15 +540,12 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         let mut stopped = false;
         let mut incomplete = false;
         for _ in 0..max_tokens {
+            check_cancelled(&cancel)?;
             let sampling = Sampling {
                 temperature,
                 top_p,
                 top_k: options.top_k,
-                draw: if temperature > 0.0 {
-                    rand::rng().random()
-                } else {
-                    0.0
-                },
+                draw: if temperature > 0.0 { rng.random() } else { 0.0 },
             };
             let next = if let Some(key) = &prefix {
                 self.inner
@@ -468,6 +562,7 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
                     sampling,
                 )?
             };
+            check_cancelled(&cancel)?;
             if is_stop_token(next) {
                 finish_reason = "stop".to_owned();
                 break;
@@ -559,15 +654,30 @@ impl<B: StrandsDeciderBackend> Gemma4Model<B> {
         } else {
             0.0
         };
-        Ok(GenerationResult {
-            text: emitted,
-            prompt_tokens: prompt_ids.len(),
-            completion_tokens: generated_ids.len(),
-            ttft_secs,
-            decode_secs: elapsed,
-            generation_tps,
-            finish_reason,
-        })
+        let matched = stop_sequences
+            .iter()
+            .find(|stop| pending.starts_with(stop.as_str()))
+            .cloned();
+        Ok((
+            GenerationResult {
+                text: emitted,
+                prompt_tokens: prompt_ids.len(),
+                completion_tokens: generated_ids.len(),
+                ttft_secs,
+                decode_secs: elapsed,
+                generation_tps,
+                finish_reason,
+            },
+            matched,
+        ))
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -618,6 +728,20 @@ fn flush_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_observe_prompt_cancellation_before_decoding() -> Result<()> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prompt = ChatPrompt::new(vec![2, 105], vec![]).with_controls(cancel.clone(), Some(42));
+        assert_eq!(prompt.token_count(), 2);
+        check_cancelled(&prompt.cancel)?;
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            check_cancelled(&prompt.cancel),
+            Err(Error::Cancelled)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_should_stop_on_all_gemma_eos_ids() {

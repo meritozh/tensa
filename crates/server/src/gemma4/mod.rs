@@ -11,30 +11,38 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::State,
     response::{IntoResponse, Response},
     routing::post,
 };
+#[cfg(feature = "qwen4")]
+use axum::{RequestExt, extract::FromRequest};
 use futures_util::stream;
 use gemma4_rs::{
-    ChatContent, ChatMessage, ChatPrompt, ContentPart, Gemma4Model, GenerationOptions,
-    GenerationProgress, GenerationResult,
+    ContentPart, Gemma4Model, GenerationOptions, GenerationProgress, GenerationResult,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLease, ModelLoader,
     ModelManager, RuntimeError,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+
+mod decode;
+mod output;
+mod prompt;
+
+use decode::{Decoder, Delta};
+use output::Output;
 
 /// HTTP and generation limits for one Gemma 4 server instance.
 #[derive(Debug, Clone)]
@@ -99,6 +107,7 @@ impl Gemma4Metrics {
     }
 
     fn start_request(self: &Arc<Self>) -> InFlightGuard {
+        self.live_decode_tps_milli.store(0, Ordering::Relaxed);
         self.in_flight_requests.fetch_add(1, Ordering::Relaxed);
         InFlightGuard {
             metrics: Arc::clone(self),
@@ -145,7 +154,7 @@ impl Gemma4Metrics {
             self.last_prefill_tps_milli
                 .store(rate_to_milli(prefill_tps), Ordering::Relaxed);
         }
-        if generation.generation_tps.is_finite() && generation.generation_tps > 0.0 {
+        if generation.generation_tps.is_finite() {
             self.last_decode_tps_milli
                 .store(rate_to_milli(generation.generation_tps), Ordering::Relaxed);
         }
@@ -157,7 +166,7 @@ impl Gemma4Metrics {
         self.requests_failed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records a client-cancelled streaming request.
+    /// Records a client-cancelled generation request.
     pub fn record_cancelled(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
@@ -322,6 +331,7 @@ impl AppState {
 
 #[derive(Debug, Clone)]
 struct Gemma4Engine {
+    slot: Arc<Semaphore>,
     model: Gemma4Model<tensa::DefaultBackend>,
 }
 
@@ -367,86 +377,333 @@ impl ModelLoader for Gemma4EngineLoader {
             id: desc.id.clone(),
             reason: e.to_string(),
         })?;
-        Ok(Box::new(Gemma4Engine { model }))
+        Ok(Box::new(Gemma4Engine {
+            model,
+            slot: Arc::new(Semaphore::new(1)),
+        }))
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ChatRequest {
-    #[serde(default)]
-    model: Option<String>,
-    messages: Vec<Value>,
-    #[serde(default)]
-    max_tokens: Option<usize>,
-    #[serde(default)]
-    max_completion_tokens: Option<usize>,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    top_k: Option<usize>,
-    #[serde(default)]
-    stop: Vec<String>,
-    #[serde(default)]
-    stream: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Api {
+    Chat,
+    Completion,
+    Messages,
+    Count,
+    Responses,
 }
 
-#[derive(Debug, Deserialize)]
-struct AnthropicRequest {
-    #[serde(default)]
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct Request {
     model: Option<String>,
-    #[serde(default)]
+    messages: Vec<Value>,
+    prompt: Value,
+    input: Value,
+    previous_response_id: Option<String>,
     system: Option<Value>,
-    messages: Vec<Value>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
-    #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    stop_sequences: Vec<String>,
-    #[serde(default)]
+    instructions: Option<Value>,
+    tools: Vec<Value>,
+    tool_choice: Value,
+    response_format: Option<Value>,
+    text: Value,
+    output_config: Value,
+    thinking: Value,
+    enable_thinking: Option<bool>,
+    reasoning: Value,
+    reasoning_effort: Option<String>,
     stream: bool,
+    stream_options: Value,
+    stop: Value,
+    stop_sequences: Vec<String>,
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+    max_output_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    seed: Option<u64>,
+    n: Option<usize>,
+    echo: bool,
 }
 
-const fn default_max_tokens() -> usize {
-    256
-}
-
-#[derive(Debug, Serialize)]
-struct Usage {
-    prompt_tokens: usize,
-    completion_tokens: usize,
-    total_tokens: usize,
-}
-
-impl From<&GenerationResult> for Usage {
-    fn from(result: &GenerationResult) -> Self {
-        Self {
-            prompt_tokens: result.prompt_tokens,
-            completion_tokens: result.completion_tokens,
-            total_tokens: result
-                .prompt_tokens
-                .saturating_add(result.completion_tokens),
-        }
+impl Request {
+    fn completion_prefix(&self) -> Result<String, ApiError> {
+        let prefix = match &self.prompt {
+            Value::Array(a) if a.len() == 1 => a.first().and_then(Value::as_str),
+            value => value.as_str(),
+        };
+        prefix
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ApiError::bad_request("expected one nonempty prompt"))
     }
-}
 
-#[derive(Debug)]
-enum StreamMessage {
-    Token(String),
-    Done(GenerationResult),
-    Error(String),
+    fn stops(&self) -> Result<Vec<String>, ApiError> {
+        let stops = match &self.stop {
+            Value::Null => self.stop_sequences.clone(),
+            Value::String(s) => vec![s.clone()],
+            other => serde_json::from_value(other.clone())
+                .map_err(|_| ApiError::bad_request("expected stop string or string array"))?,
+        };
+        if stops.len() > 64 || stops.iter().any(|s| s.is_empty() || s.len() > 4096) {
+            return Err(ApiError::bad_request(
+                "expected at most 64 nonempty stop strings of up to 4096 bytes",
+            ));
+        }
+        Ok(stops)
+    }
+
+    fn options(&self) -> Result<GenerationOptions, ApiError> {
+        let options = GenerationOptions {
+            max_tokens: self
+                .max_completion_tokens
+                .or(self.max_output_tokens)
+                .or(self.max_tokens)
+                .unwrap_or(256),
+            temperature: self.temperature.unwrap_or(0.0),
+            top_p: self.top_p.unwrap_or(1.0),
+            top_k: self.top_k.unwrap_or(0),
+        };
+        if self.n.is_some_and(|n| n != 1)
+            || options.max_tokens == 0
+            || !(0.0..=2.0).contains(&options.temperature)
+            || !(0.0..=1.0).contains(&options.top_p)
+        {
+            return Err(ApiError::bad_request("invalid sampling options or n != 1"));
+        }
+        Ok(options)
+    }
 }
 
 /// Builds the Gemma 4 OpenAI and Anthropic-compatible routes.
 pub fn build_chat_v1_router(state: AppState) -> Router {
     Router::new()
-        .route("/chat/completions", post(chat_completions))
-        .route("/messages", post(anthropic_messages))
+        .route(
+            "/chat/completions",
+            post(handle).layer(Extension(Api::Chat)),
+        )
+        .route(
+            "/completions",
+            post(handle).layer(Extension(Api::Completion)),
+        )
+        .route("/messages", post(handle).layer(Extension(Api::Messages)))
+        .route(
+            "/messages/count_tokens",
+            post(handle).layer(Extension(Api::Count)),
+        )
+        .route("/responses", post(handle).layer(Extension(Api::Responses)))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            state.config.max_body_bytes,
+        ))
         .with_state(state)
+}
+
+#[cfg(feature = "qwen4")]
+pub(crate) async fn dispatch(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    #[derive(Deserialize)]
+    struct Target {
+        model: Option<String>,
+    }
+    // Preserve the outer router's body limit while peeking at the model. Replay the
+    // original bytes to Qwen so its extractors retain their normal validation.
+    let (parts, body) = request.with_limited_body().into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let gemma = serde_json::from_slice::<Target>(&bytes)
+        .is_ok_and(|t| t.model.as_ref() == Some(&state.model_id));
+    if gemma && bytes.len() > state.config.max_body_bytes {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let request = axum::extract::Request::from_parts(parts, Body::from(bytes));
+    if !gemma {
+        return next.run(request).await;
+    }
+    let api = match request.uri().path() {
+        "/chat/completions" => Api::Chat,
+        "/completions" => Api::Completion,
+        "/messages" => Api::Messages,
+        "/messages/count_tokens" => Api::Count,
+        "/responses" => Api::Responses,
+        _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
+    };
+    match Json::<Request>::from_request(request, &()).await {
+        Ok(json) => handle(State(state), Extension(api), json)
+            .await
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+struct RequestGuard(Arc<AtomicBool>);
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn handle(
+    State(state): State<AppState>,
+    Extension(api): Extension<Api>,
+    Json(req): Json<Request>,
+) -> Result<Response, ApiError> {
+    if api == Api::Responses && req.previous_response_id.is_some() {
+        return Err(ApiError::bad_request(
+            "Gemma requires the complete history in input",
+        ));
+    }
+    let stops = req.stops()?;
+    let options = req.options()?;
+    let raw = if api == Api::Completion {
+        Some(req.completion_prefix()?)
+    } else {
+        None
+    };
+    let messages = if raw.is_none() {
+        prompt::messages(&req, api, state.config.no_vision)?
+    } else {
+        vec![]
+    };
+    let (engine, lease) = state.acquire().await?;
+    // Queue asynchronously before entering the engine with its single suffix cache.
+    let permit = engine
+        .slot
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let echo = raw.as_ref().filter(|_| req.echo).cloned();
+    let model = engine.model.clone();
+    let prompt = tokio::task::spawn_blocking(move || match raw {
+        Some(prefix) => model.prepare_completion(&prefix),
+        None => model.prepare_prompt(&messages),
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let input = prompt.token_count();
+    if api == Api::Count {
+        return Ok(Json(json!({"input_tokens":input})).into_response());
+    }
+    if input.saturating_add(options.max_tokens) > gemma4_rs::MAX_CONTEXT_TOKENS {
+        return Err(ApiError::bad_request(
+            "prompt and output exceed Gemma context",
+        ));
+    }
+    let guard = RequestGuard(Arc::default());
+    let prompt = prompt.with_controls(guard.0.clone(), req.seed);
+    let streaming = req.stream;
+    let mut output = Output::new(
+        api,
+        req.model.unwrap_or(state.model_id),
+        input,
+        req.stream_options["include_usage"] == true,
+        streaming,
+    );
+    if let Some(text) = &echo {
+        output.push(Delta::Text(text.clone()));
+    }
+    // The worker owns the lease until GPU work ends. The HTTP future (or response
+    // stream) owns the guard, so dropping either cancels even during silent tokens.
+    let (tx, rx) = mpsc::channel::<String>(32);
+    let metrics = state.metrics;
+    let worker = metrics.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let _resources = (permit, lease, worker.start_request());
+        let mut decoder = Decoder::default();
+        let send = |output: &mut Output| {
+            let events = output.take();
+            if !events.is_empty() {
+                tx.blocking_send(events)
+                    .map_err(|_| gemma4_rs::Error::Cancelled)?;
+            }
+            Ok::<_, gemma4_rs::Error>(())
+        };
+        let result = send(&mut output).and_then(|()| {
+            engine.model.generate_with_stop(
+                prompt,
+                options,
+                &stops,
+                |piece| {
+                    if api == Api::Completion {
+                        output.push(Delta::Text(piece.to_owned()));
+                    } else {
+                        for delta in decoder.push(piece, false) {
+                            output.push(delta);
+                        }
+                    }
+                    send(&mut output)
+                },
+                |progress| worker.record_progress(progress),
+            )
+        });
+        match result {
+            Ok((mut generation, stop)) => {
+                for delta in decoder.push("", true) {
+                    output.push(delta);
+                }
+                if let Some(prefix) = echo {
+                    generation.text.insert_str(0, &prefix);
+                }
+                let json = output.finish(&generation, stop.as_deref());
+                if send(&mut output).is_err() {
+                    worker.record_cancelled();
+                    return Err(ApiError::internal("client disconnected"));
+                }
+                worker.record_generation(&generation);
+                Ok(json)
+            }
+            Err(e) => {
+                if matches!(e, gemma4_rs::Error::Cancelled) {
+                    worker.record_cancelled();
+                } else {
+                    worker.record_failure();
+                }
+                Err(ApiError::internal(e.to_string()))
+            }
+        }
+    });
+    let finish = async move {
+        task.await.map_err(|e| {
+            metrics.record_failure();
+            ApiError::internal(e.to_string())
+        })?
+    };
+    if !streaming {
+        let value = finish.await?;
+        drop(guard);
+        return Ok(Json(value).into_response());
+    }
+    let body = stream::unfold(Some((rx, guard, finish)), |state| async move {
+        let (mut rx, guard, finish) = state?;
+        if let Some(chunk) = rx.recv().await {
+            return Some((
+                Ok::<_, std::convert::Infallible>(chunk),
+                Some((rx, guard, finish)),
+            ));
+        }
+        finish.await.err().map(|error| {
+            let body = json!({"type":"error","error":{"type":"api_error","message":error.message}});
+            (Ok(format!("event: error\ndata: {body}\n\n")), None)
+        })
+    });
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/event-stream"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response())
 }
 
 /// Prometheus-compatible Gemma 4 counters and live gauges.
@@ -460,340 +717,20 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-async fn chat_completions(
-    State(state): State<AppState>,
-    Json(request): Json<ChatRequest>,
-) -> Result<Response, ApiError> {
-    let messages = parse_messages(&request.messages, state.config.no_vision)?;
-    let max_tokens = request
-        .max_completion_tokens
-        .or(request.max_tokens)
-        .unwrap_or(256)
-        .clamp(1, 4096);
-    let options = GenerationOptions {
-        max_tokens,
-        temperature: request.temperature.unwrap_or(0.0),
-        top_p: request.top_p.unwrap_or(1.0),
-        top_k: request.top_k.unwrap_or(0),
-    };
-    let model_name = request.model.unwrap_or_else(|| state.model_id.clone());
-    let (engine, lease) = state.acquire().await?;
-    let messages = prepare_prompt(engine.clone(), messages).await?;
-    if request.stream {
-        let stream = stream_generation(
-            engine,
-            lease,
-            messages,
-            options,
-            request.stop,
-            model_name,
-            Arc::clone(&state.metrics),
-        );
-        return Ok(stream.into_response());
-    }
-    let _lease = lease;
-    let generation = run_generation(
-        engine,
-        messages,
-        options,
-        request.stop,
-        Arc::clone(&state.metrics),
-    )
-    .await?;
-    let usage = Usage::from(&generation);
-    Ok(Json(json!({
-        "id": format!("chatcmpl-gemma4-{}", unix_timestamp()),
-        "object": "chat.completion",
-        "created": unix_timestamp(),
-        "model": model_name,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": generation.text}, "finish_reason": generation.finish_reason}],
-        "usage": usage,
-        "x_tensa_generation_tps": generation.generation_tps,
-        "x_tensa_ttft_secs": generation.ttft_secs,
-    }))
-    .into_response())
-}
-
-async fn anthropic_messages(
-    State(state): State<AppState>,
-    Json(request): Json<AnthropicRequest>,
-) -> Result<Response, ApiError> {
-    let mut values = Vec::with_capacity(request.messages.len().saturating_add(1));
-    if let Some(system) = request.system {
-        values.push(json!({"role": "system", "content": system}));
-    }
-    values.extend(request.messages);
-    let messages = parse_messages(&values, state.config.no_vision)?;
-    let options = GenerationOptions {
-        max_tokens: request.max_tokens.clamp(1, 4096),
-        temperature: request.temperature.unwrap_or(0.0),
-        top_p: request.top_p.unwrap_or(1.0),
-        top_k: 0,
-    };
-    let model_name = request.model.unwrap_or_else(|| state.model_id.clone());
-    let (engine, lease) = state.acquire().await?;
-    let messages = prepare_prompt(engine.clone(), messages).await?;
-    if request.stream {
-        let stream = anthropic_stream_generation(
-            engine,
-            lease,
-            messages,
-            options,
-            request.stop_sequences,
-            model_name,
-            Arc::clone(&state.metrics),
-        );
-        return Ok(stream.into_response());
-    }
-    let _lease = lease;
-    let generation = run_generation(
-        engine,
-        messages,
-        options,
-        request.stop_sequences,
-        Arc::clone(&state.metrics),
-    )
-    .await?;
-    Ok(Json(json!({
-        "id": format!("msg_gemma4_{}", unix_timestamp()),
-        "type": "message",
-        "role": "assistant",
-        "model": model_name,
-        "content": [{"type": "text", "text": generation.text}],
-        "stop_reason": if generation.finish_reason == "stop" { "end_turn" } else { "max_tokens" },
-        "stop_sequence": Value::Null,
-        "usage": {"input_tokens": generation.prompt_tokens, "output_tokens": generation.completion_tokens},
-    }))
-    .into_response())
-}
-
-async fn run_generation(
-    engine: Arc<Gemma4Engine>,
-    messages: ChatPrompt,
-    options: GenerationOptions,
-    stops: Vec<String>,
-    metrics: Arc<Gemma4Metrics>,
-) -> Result<GenerationResult, ApiError> {
-    let metrics_task = Arc::clone(&metrics);
-    let join_res = tokio::task::spawn_blocking(move || {
-        let _in_flight = metrics_task.start_request();
-        let result = engine.model.generate_prepared_with_progress(
-            messages,
-            options,
-            &stops,
-            |_| Ok(()),
-            |progress| metrics_task.record_progress(progress),
-        );
-        match result {
-            Ok(generation) => {
-                metrics_task.record_generation(&generation);
-                Ok(generation)
-            }
-            Err(error) => {
-                metrics_task.record_failure();
-                Err(ApiError::internal(error.to_string()))
-            }
-        }
-    })
-    .await;
-    match join_res {
-        Ok(res) => res,
-        Err(error) => {
-            metrics.record_failure();
-            Err(ApiError::internal(format!(
-                "Gemma4 generation task failed: {error}"
-            )))
-        }
-    }
-}
-
-fn stream_generation(
-    engine: Arc<Gemma4Engine>,
-    lease: ModelLease,
-    messages: ChatPrompt,
-    options: GenerationOptions,
-    stops: Vec<String>,
-    model: String,
-    metrics: Arc<Gemma4Metrics>,
-) -> Response {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::task::spawn_blocking(move || {
-        let _in_flight = metrics.start_request();
-        let result = engine.model.generate_prepared_with_progress(
-            messages,
-            options,
-            &stops,
-            |delta| {
-                tx.send(StreamMessage::Token(delta.to_owned()))
-                    .map_err(|_| {
-                        gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned())
-                    })
-            },
-            |progress| metrics.record_progress(progress),
-        );
-        match result {
-            Ok(generation) => {
-                metrics.record_generation(&generation);
-                let _ = tx.send(StreamMessage::Done(generation));
-            }
-            Err(error) => {
-                if tx.is_closed() {
-                    metrics.record_cancelled();
-                } else {
-                    metrics.record_failure();
-                    let _ = tx.send(StreamMessage::Error(error.to_string()));
-                }
-            }
-        }
-        drop(lease);
-    });
-    let id = format!("chatcmpl-gemma4-{}", unix_timestamp());
-    let body_stream = stream::unfold((rx, id, model), |(mut rx, id, model)| async move {
-        let message = rx.recv().await?;
-        match message {
-            StreamMessage::Token(delta) => {
-                let chunk = json!({"id": id, "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": Value::Null}]});
-                Some((
-                    Ok::<_, std::convert::Infallible>(format!("data: {chunk}\n\n")),
-                    (rx, id, model),
-                ))
-            }
-            StreamMessage::Done(generation) => {
-                let chunk = json!({"id": id, "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": generation.finish_reason}], "usage": Usage::from(&generation)});
-                Some((
-                    Ok(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
-                    (rx, id, model),
-                ))
-            }
-            StreamMessage::Error(error) => {
-                let chunk = json!({"error": {"message": error, "type": "gemma4_error"}});
-                Some((
-                    Ok(format!("data: {chunk}\n\ndata: [DONE]\n\n")),
-                    (rx, id, model),
-                ))
-            }
-        }
-    });
-    let mut response = Response::new(Body::from_stream(body_stream));
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("text/event-stream"),
-    );
-    response
-}
-
-fn anthropic_stream_generation(
-    engine: Arc<Gemma4Engine>,
-    lease: ModelLease,
-    messages: ChatPrompt,
-    options: GenerationOptions,
-    stops: Vec<String>,
-    model: String,
-    metrics: Arc<Gemma4Metrics>,
-) -> Response {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let message_id = format!("msg_gemma4_{}", unix_timestamp());
-    let start = json!({"type":"message_start","message":{"id":message_id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":Value::Null,"stop_sequence":Value::Null,"usage":{"input_tokens":0,"output_tokens":0}}});
-    tokio::task::spawn_blocking(move || {
-        let _in_flight = metrics.start_request();
-        let result = engine.model.generate_prepared_with_progress(
-            messages,
-            options,
-            &stops,
-            |delta| {
-                tx.send(StreamMessage::Token(delta.to_owned()))
-                    .map_err(|_| {
-                        gemma4_rs::Error::InvalidInput("stream receiver closed".to_owned())
-                    })
-            },
-            |progress| metrics.record_progress(progress),
-        );
-        match result {
-            Ok(generation) => {
-                metrics.record_generation(&generation);
-                let _ = tx.send(StreamMessage::Done(generation));
-            }
-            Err(error) => {
-                if tx.is_closed() {
-                    metrics.record_cancelled();
-                } else {
-                    metrics.record_failure();
-                    let _ = tx.send(StreamMessage::Error(error.to_string()));
-                }
-            }
-        }
-        drop(lease);
-    });
-    let body_stream = stream::unfold(
-        (rx, message_id, model, true, start),
-        |(mut rx, id, model, first, start)| async move {
-            if first {
-                let event = format!("event: message_start\ndata: {start}\n\n");
-                return Some((
-                    Ok::<_, std::convert::Infallible>(event),
-                    (rx, id, model, false, start),
-                ));
-            }
-            let message = rx.recv().await?;
-            match message {
-                StreamMessage::Token(delta) => {
-                    let event = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":delta}});
-                    Some((
-                        Ok(format!("event: content_block_delta\ndata: {event}\n\n")),
-                        (rx, id, model, false, start),
-                    ))
-                }
-                StreamMessage::Done(generation) => {
-                    let event = json!({"type":"message_delta","delta":{"stop_reason":if generation.finish_reason == "stop" { "end_turn" } else { "max_tokens" },"stop_sequence":Value::Null},"usage":{"output_tokens":generation.completion_tokens}});
-                    let stop = json!({"type":"message_stop"});
-                    Some((
-                        Ok(format!(
-                            "event: message_delta\ndata: {event}\n\nevent: message_stop\ndata: {stop}\n\n"
-                        )),
-                        (rx, id, model, false, start),
-                    ))
-                }
-                StreamMessage::Error(error) => {
-                    let event =
-                        json!({"type":"error","error":{"type":"internal_error","message":error}});
-                    Some((
-                        Ok(format!("event: error\ndata: {event}\n\n")),
-                        (rx, id, model, false, start),
-                    ))
-                }
-            }
-        },
-    );
-    let mut response = Response::new(Body::from_stream(body_stream));
-    response.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("text/event-stream"),
-    );
-    response
-}
-
-async fn prepare_prompt(
-    engine: Arc<Gemma4Engine>,
-    messages: Vec<ChatMessage>,
-) -> Result<ChatPrompt, ApiError> {
-    tokio::task::spawn_blocking(move || engine.model.prepare_prompt(&messages))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .map_err(|e| ApiError::bad_request(e.to_string()))
-}
-
 fn parse_part(part: &Value, no_vision: bool, count: &mut usize) -> Result<ContentPart, ApiError> {
     if let Some(text) = part.as_str() {
         return Ok(ContentPart::Text(text.to_owned()));
     }
     let kind = part["type"].as_str();
-    if kind == Some("text") || (kind.is_none() && part.get("text").is_some()) {
+    if matches!(kind, Some("text" | "input_text" | "output_text"))
+        || (kind.is_none() && part.get("text").is_some())
+    {
         return part["text"]
             .as_str()
             .map(|s| ContentPart::Text(s.to_owned()))
             .ok_or_else(|| ApiError::bad_request("text part requires a string"));
     }
-    if !matches!(kind, Some("image_url" | "image")) {
+    if !matches!(kind, Some("image_url" | "image" | "input_image")) {
         return Err(ApiError::bad_request("unsupported message part"));
     }
     if no_vision {
@@ -803,7 +740,7 @@ fn parse_part(part: &Value, no_vision: bool, count: &mut usize) -> Result<Conten
     if *count > gemma4_rs::MAX_IMAGES {
         return Err(ApiError::bad_request("at most four images per request"));
     }
-    let data = if kind == Some("image_url") {
+    let data = if matches!(kind, Some("image_url" | "input_image")) {
         let url = &part["image_url"];
         url.as_str().or_else(|| url["url"].as_str())
             .filter(|s| s.starts_with("data:image/") && s.contains(";base64,"))
@@ -828,44 +765,6 @@ fn parse_part(part: &Value, no_vision: bool, count: &mut usize) -> Result<Conten
         return Err(ApiError::bad_request("image exceeds 16 MiB limit"));
     }
     Ok(ContentPart::Image(data.to_owned()))
-}
-
-fn parse_messages(values: &[Value], no_vision: bool) -> Result<Vec<ChatMessage>, ApiError> {
-    if values.is_empty() || values.len() > 256 {
-        return Err(ApiError::bad_request(
-            "messages must contain between 1 and 256 entries",
-        ));
-    }
-    let mut count = 0;
-    values
-        .iter()
-        .map(|value| {
-            let object = value
-                .as_object()
-                .ok_or_else(|| ApiError::bad_request("every message must be an object"))?;
-            let role = object
-                .get("role")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ApiError::bad_request("message role must be a string"))?;
-            let content = object
-                .get("content")
-                .ok_or_else(|| ApiError::bad_request("message content is required"))?;
-            let content = match content {
-                Value::String(text) => ChatContent::Text(text.clone()),
-                Value::Array(parts) => ChatContent::Parts(
-                    parts
-                        .iter()
-                        .map(|p| parse_part(p, no_vision, &mut count))
-                        .collect::<Result<_, _>>()?,
-                ),
-                _ => return Err(ApiError::bad_request("content must be text or an array")),
-            };
-            Ok(ChatMessage {
-                role: role.to_owned(),
-                content,
-            })
-        })
-        .collect()
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -930,94 +829,4 @@ impl IntoResponse for ApiError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_interleaved_image_formats() -> Result<(), ApiError> {
-        let uri = "data:image/png;base64,YQ==";
-        let messages = parse_messages(
-            &[json!({"role":"user","content":[
-                {"type":"text","text":"before"},
-                {"type":"image_url","image_url":{"url":uri}},
-                {"type":"text","text":"between"},
-                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"Yg=="}},
-                {"type":"image_url","image_url":uri}
-            ]})],
-            false,
-        )?;
-        assert!(
-            matches!(messages.first().map(|m| &m.content), Some(ChatContent::Parts(parts))
-            if matches!(parts.as_slice(), [ContentPart::Text(a),ContentPart::Image(b),ContentPart::Text(c),ContentPart::Image(d),ContentPart::Image(e)]
-                if a == "before" && b == uri && c == "between" && d == "Yg==" && e == uri))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_remote_disabled_and_excess_images_before_loading() {
-        let image = json!({"type":"image_url","image_url":"data:image/png;base64,YQ=="});
-        let remote = json!({"type":"image_url","image_url":{"url":"https://example.org/a.png"}});
-        for (parts, disabled) in [
-            (vec![remote], false),
-            (vec![image.clone()], true),
-            (vec![image; 5], false),
-        ] {
-            let result = parse_messages(&[json!({"role":"user","content":parts})], disabled);
-            assert!(
-                matches!(result, Err(error) if error.status == axum::http::StatusCode::BAD_REQUEST)
-            );
-        }
-    }
-
-    #[test]
-    fn test_should_render_live_and_completed_gemma4_metrics() {
-        let metrics = Arc::new(Gemma4Metrics::new());
-        metrics.set_active_gpu_bytes(4_294_967_296);
-
-        let guard = metrics.start_request();
-        metrics.record_progress(GenerationProgress {
-            prompt_tokens: 120,
-            completion_tokens: 1,
-            ttft_secs: 0.25,
-            decode_secs: 0.0,
-            live_decode_tps: 0.0,
-            prefill_tps: 480.0,
-        });
-        metrics.record_progress(GenerationProgress {
-            prompt_tokens: 120,
-            completion_tokens: 2,
-            ttft_secs: 0.25,
-            decode_secs: 0.02,
-            live_decode_tps: 52.5,
-            prefill_tps: 480.0,
-        });
-
-        let live_text = metrics.render_prometheus();
-        assert!(live_text.contains("gemma4_in_flight_requests 1\n"));
-        assert!(live_text.contains("gemma4_tokens_generated_total 2\n"));
-        assert!(live_text.contains("gemma4_live_decode_tok_per_sec 52.50\n"));
-        assert!(live_text.contains("gemma4_prefill_tok_per_sec 480.00\n"));
-        assert!(live_text.contains("gemma4_last_ttft_seconds 0.250000\n"));
-        assert!(live_text.contains("gemma4_active_gpu_bytes 4294967296\n"));
-
-        metrics.record_generation(&GenerationResult {
-            text: "ok".to_owned(),
-            prompt_tokens: 120,
-            completion_tokens: 2,
-            ttft_secs: 0.25,
-            decode_secs: 0.04,
-            generation_tps: 50.0,
-            finish_reason: "stop".to_owned(),
-        });
-        drop(guard);
-
-        let idle_text = metrics.render_prometheus();
-        assert!(idle_text.contains("gemma4_in_flight_requests 0\n"));
-        assert!(idle_text.contains("gemma4_requests_total 1\n"));
-        assert!(idle_text.contains("gemma4_prompt_tokens_total 120\n"));
-        assert!(idle_text.contains("gemma4_live_decode_tok_per_sec 0.00\n"));
-        assert!(idle_text.contains("gemma4_last_decode_tok_per_sec 50.00\n"));
-        assert!(idle_text.contains("gemma4_decode_tok_per_sec 50.00\n"));
-    }
-}
+mod tests;
