@@ -20,18 +20,23 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
-    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
+    CommandList, DFlashCaptureParams, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
-    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, PendingWork, Placement, PleGateParams,
-    PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight, Qwen4Backend,
-    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
+    PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
+    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
 use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
+    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2Model, dflash2_dir_from_env},
     error::{EngineError, Result},
+    expert_cache::{
+        ExpertCacheStats, ExpertSlabCache, LayerExpertDiskLayout, expert_cache_mib_from_env,
+    },
     mtp::{
         GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats, matched_draft_len,
@@ -79,12 +84,13 @@ impl GenReport {
     }
 }
 
-/// Linear projection weight stored either in MLX raw affine format (Metal / pre-SM80 CUDA) or
-/// GPU-repacked SM80+ Marlin Zero-SMEM MMA format (`marlin_ops.cu`).
+/// Linear projection weight stored in MLX raw affine format, SM80+ Marlin Zero-SMEM MMA format
+/// (`marlin_ops.cu`), or OCP MXFP4/MXFP8/Int4Row micro-scaling format (`mxfp_nax.metal`).
 #[derive(Debug)]
 pub(crate) enum LinearWeight<B: Backend> {
     Raw(QuantWeight<B>),
     Marlin(MarlinWeight<B>),
+    Mxfp(MxfpWeight<B>),
 }
 
 impl<B: Backend> LinearWeight<B> {
@@ -93,6 +99,10 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => q.bits,
             Self::Marlin(m) => m.bits,
+            Self::Mxfp(m) => match m.format {
+                MxfpFormat::Mxfp8 => 8,
+                MxfpFormat::Native | MxfpFormat::Mxfp4 | MxfpFormat::Int4Row => 4,
+            },
         }
     }
 
@@ -101,6 +111,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => q.w_q.len_bytes() + q.scales.len_bytes() + q.biases.len_bytes(),
             Self::Marlin(m) => m.w_marlin.len_bytes() + m.sb_marlin.len_bytes(),
+            Self::Mxfp(m) => m.total_bytes(),
         }
     }
 
@@ -109,6 +120,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => q.out_dim,
             Self::Marlin(m) => m.out_dim,
+            Self::Mxfp(m) => m.out_dim,
         }
     }
 
@@ -116,7 +128,7 @@ impl<B: Backend> LinearWeight<B> {
     pub(crate) fn as_raw_mut(&mut self) -> Option<&mut QuantWeight<B>> {
         match self {
             Self::Raw(q) => Some(q),
-            Self::Marlin(_) => None,
+            Self::Marlin(_) | Self::Mxfp(_) => None,
         }
     }
 
@@ -131,6 +143,10 @@ impl<B: Backend> LinearWeight<B> {
             Self::Marlin(m) => {
                 v.push(&m.w_marlin);
                 v.push(&m.sb_marlin);
+            }
+            Self::Mxfp(m) => {
+                v.push(&m.w_q);
+                v.push(&m.scales);
             }
         }
     }
@@ -147,6 +163,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => Ok(pipes.qmv_or_qmm(batch, x, q.as_view(), y, m)?),
             Self::Marlin(mw) => Ok(pipes.qmm_marlin(batch, x, mw.as_view(), y, m)?),
+            Self::Mxfp(mx) => Ok(pipes.mxfp_matmul(batch, x, mx.as_view(), y, m)?),
         }
     }
 }
@@ -170,6 +187,9 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
         gu: MarlinWeight<B>,
         down: MarlinWeight<B>,
     },
+    /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
+    /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
+    Paged { layer_idx: usize },
 }
 
 impl<B: Backend> MoeRoutedWeights<B> {
@@ -202,6 +222,7 @@ impl<B: Backend> MoeRoutedWeights<B> {
                 v.push(&down.w_marlin);
                 v.push(&down.sb_marlin);
             }
+            Self::Paged { .. } => {}
         }
     }
 }
@@ -700,6 +721,7 @@ pub struct Qwen4Model<B: Backend> {
     lm_head: LinearWeight<B>,
     vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
+    dflash2: Option<Arc<DFlash2Model<B>>>,
     eos_token_id: i32,
     gdn_state_dtype: GdnStateDtype,
     paged_kv_policy: PagedKvPolicy,
@@ -709,6 +731,7 @@ pub struct Qwen4Model<B: Backend> {
     paged_kv_spill_dir: Option<std::path::PathBuf>,
     kv_snapshot_dir: std::path::PathBuf,
     snapshot_fingerprint: ModelFingerprint,
+    expert_cache: Option<Arc<ExpertSlabCache<B>>>,
     _residency: Option<B::Residency>,
 }
 
@@ -810,6 +833,12 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             }
         };
 
+        let expert_cache_budget_mib = opts
+            .expert_cache_mib
+            .or_else(expert_cache_mib_from_env)
+            .filter(|_| pipes.has_paged_moe());
+        let mut paged_disk_layouts: Vec<LayerExpertDiskLayout> = Vec::new();
+        let mut paged_slot_layout = None;
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
 
         for i in 0..tc.num_hidden_layers {
@@ -859,7 +888,26 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 true,
             )?;
 
-            let mlp = load_moe(&*ctx, &repo, &format!("{lp}.mlp"), tc)?;
+            let mlp = if expert_cache_budget_mib.is_some() {
+                let (disk, layout) = LayerExpertDiskLayout::from_repo(
+                    &repo,
+                    &format!("{lp}.mlp"),
+                    tc.num_experts as usize,
+                )?;
+                if let Some(prev) = paged_slot_layout {
+                    if prev != layout {
+                        return Err(EngineError::InvalidConfig(format!(
+                            "layer {i} switch_mlp expert layout differs from layer 0"
+                        )));
+                    }
+                } else {
+                    paged_slot_layout = Some(layout);
+                }
+                paged_disk_layouts.push(disk);
+                load_moe_paged(&*ctx, &repo, &format!("{lp}.mlp"), tc, i)?
+            } else {
+                load_moe(&*ctx, &repo, &format!("{lp}.mlp"), tc)?
+            };
 
             layers.push(Layer {
                 ple,
@@ -1115,6 +1163,147 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             0.0
         };
 
+        // Optional on-load GPU requantization of eligible shared dense projections to OCP
+        // MXFP4 / MXFP8 / Int4Row (W4A8) via `TENSA_DENSE_FORMAT=mxfp4|mxfp8|int4-row`
+        // (`clade:RES-236` P0-3). Layer-by-layer so raw source buffers drop immediately with
+        // zero peak-memory blowup; defaults to `MxfpFormat::Native` (lossless no-op).
+        let mxfp_fmt = MxfpFormat::from_env();
+        if mxfp_fmt != MxfpFormat::Native && pipes.has_mxfp() {
+            let t_mx = Instant::now();
+            let mut converted = 0_usize;
+            for (li, l) in layers.iter_mut().enumerate() {
+                let mut batch = ctx.begin_batch()?;
+                let (new_in, new_out) = match &l.mixer {
+                    Mixer::Gdn(g) => (
+                        match &g.in_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.linear_attn.in_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                        match &g.out_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.linear_attn.out_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                    ),
+                    Mixer::Qsa(qsa) => (
+                        match &qsa.in_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.self_attn.in_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                        match &qsa.o_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.self_attn.o_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                    ),
+                };
+                let new_sh_gu = match &l.mlp.shared_gate_up {
+                    LinearWeight::Raw(q)
+                        if should_requantize_shared_tensor(
+                            &format!("model.layers.{li}.mlp.shared_expert.gate_up_proj"),
+                            q.out_dim,
+                            q.in_dim,
+                            mxfp_fmt,
+                            false,
+                        ) =>
+                    {
+                        Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                    }
+                    _ => None,
+                };
+                let new_sh_down = match &l.mlp.shared_down {
+                    LinearWeight::Raw(q)
+                        if should_requantize_shared_tensor(
+                            &format!("model.layers.{li}.mlp.shared_expert.down_proj"),
+                            q.out_dim,
+                            q.in_dim,
+                            mxfp_fmt,
+                            false,
+                        ) =>
+                    {
+                        Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                    }
+                    _ => None,
+                };
+                batch.commit_and_wait()?;
+                match &mut l.mixer {
+                    Mixer::Gdn(g) => {
+                        if let Some(m) = new_in {
+                            g.in_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                        if let Some(m) = new_out {
+                            g.out_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                    }
+                    Mixer::Qsa(qsa) => {
+                        if let Some(m) = new_in {
+                            qsa.in_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                        if let Some(m) = new_out {
+                            qsa.o_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                    }
+                }
+                if let Some(m) = new_sh_gu {
+                    l.mlp.shared_gate_up = LinearWeight::Mxfp(m);
+                    converted += 1;
+                }
+                if let Some(m) = new_sh_down {
+                    l.mlp.shared_down = LinearWeight::Mxfp(m);
+                    converted += 1;
+                }
+            }
+            tracing::info!(
+                format = ?mxfp_fmt,
+                metal41_nax = pipes.has_metal41_mxfp_nax(),
+                converted_tensors = converted,
+                elapsed_ms = t_mx.elapsed().as_secs_f64() * 1e3,
+                "selective on-load MXFP/Int4Row shared projection requantization complete"
+            );
+        }
+
         // Detect and load embedded 1-layer Lightning MTP draft head + 3-bit shortlist
         // `draft_lm_head` BEFORE optional 4-bit `lm_head` requantization so 3-bit drafting
         // quantizes straight from the higher-precision 6-bit source (`clade:DES-399`).
@@ -1159,6 +1348,48 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             LinearWeight::Marlin(m)
         } else {
             LinearWeight::Raw(lm_head)
+        };
+
+        let (dflash2_dir_eff, dflash2_fmt_eff) = if let Some(dir) = opts.dflash2_dir.clone() {
+            (Some(dir), opts.dflash2_format)
+        } else {
+            (
+                dflash2_dir_from_env(),
+                crate::dflash2::DFlash2WeightFormat::from_env(),
+            )
+        };
+        let dflash2 = if let Some(df_dir) = dflash2_dir_eff
+            && pipes.has_dflash2()
+        {
+            let df_cfg = DFlash2Config::from_dir(&df_dir, tc)?;
+            let mask_emb =
+                extract_quant_embed_row(&*ctx, &pipes, &embed, tc, df_cfg.mask_token_id)?;
+            Some(Arc::new(DFlash2Model::load(
+                &*ctx,
+                &df_dir,
+                tc,
+                mask_emb,
+                dflash2_fmt_eff,
+            )?))
+        } else {
+            None
+        };
+
+        let expert_cache = if let (Some(budget_mib), Some(layout)) =
+            (expert_cache_budget_mib, paged_slot_layout)
+        {
+            let min_experts = (tc.num_experts_per_tok as usize).max(8);
+            Some(Arc::new(ExpertSlabCache::new(
+                &*ctx,
+                repo,
+                paged_disk_layouts,
+                layout,
+                tc.num_experts as usize,
+                budget_mib,
+                min_experts,
+            )?))
+        } else {
+            None
         };
 
         // Keep all active model weight buffers resident through the backend residency set (a
@@ -1229,7 +1460,16 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 l.mlp.shared_down.push_buffers(&mut bufs);
                 push_qw(&mut bufs, &l.mlp.shared_gate);
             }
-            ctx.wire_buffers(&bufs).ok()
+            if let Some(ec) = &expert_cache {
+                ec.with_residency_buffers(|ec_bufs| {
+                    let mut all: Vec<&B::Buffer> = Vec::with_capacity(bufs.len() + ec_bufs.len());
+                    all.extend_from_slice(&bufs);
+                    all.extend_from_slice(ec_bufs);
+                    ctx.wire_buffers(&all).ok()
+                })
+            } else {
+                ctx.wire_buffers(&bufs).ok()
+            }
         };
 
         let lm_head_mib = lm_head.len_bytes() / (1024 * 1024);
@@ -1353,6 +1593,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lm_head,
             vocab_map,
             mtp,
+            dflash2,
             eos_token_id,
             gdn_state_dtype,
             paged_kv_policy,
@@ -1362,12 +1603,41 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             paged_kv_spill_dir,
             kv_snapshot_dir,
             snapshot_fingerprint,
+            expert_cache,
             _residency: residency,
         })
     }
 }
 
 impl<B: Backend> Qwen4Model<B> {
+    /// Returns the attached DFlash2 parallel block draft model, if loaded.
+    #[must_use]
+    pub fn dflash2(&self) -> Option<&DFlash2Model<B>> {
+        self.dflash2.as_deref()
+    }
+
+    /// Extracts one dequantized FP32 embedding vector `[hidden_size]` for `token_id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU backend or out-of-range errors.
+    pub fn embed_row_f32(&self, token_id: u32) -> Result<Vec<f32>> {
+        extract_quant_embed_row(
+            &*self.ctx,
+            &self.pipes,
+            &self.embed,
+            &self.config.text_config,
+            token_id,
+        )
+    }
+
+    /// Returns live statistics of the optional bounded SLRU GPU Slab Expert Cache (`None` when
+    /// running in full-resident mode).
+    #[must_use]
+    pub fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_deref().map(ExpertSlabCache::stats)
+    }
+
     /// Returns the active output vocabulary size (`<= config.text_config.vocab_size`).
     #[must_use]
     pub const fn active_vocab(&self) -> u32 {
@@ -1813,6 +2083,7 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 true,
                 false, // `prefill_only` skips final_hc + lm_head + argmax completely!
+                None,
             )?;
             if let (Some(mtp), Some(mtp_c), Some(ph), Some(ph_prev)) = (
                 self.mtp.as_ref(),
@@ -9756,6 +10027,7 @@ impl<B: Backend> Qwen4Model<B> {
             grammar_mask,
             last_only,
             true,
+            None,
         )
     }
 
@@ -9777,6 +10049,7 @@ impl<B: Backend> Qwen4Model<B> {
         grammar_mask: Option<(B::View<'_>, u32)>,
         last_only: bool,
         compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
             return Err(EngineError::InvalidInput(format!(
@@ -9995,6 +10268,25 @@ impl<B: Backend> Qwen4Model<B> {
             }
             pending_inj = next_inj;
 
+            // Optional DFlash2 target feature capture: layer `li`'s `attn_hc` mixed output is
+            // the post-layer hidden feature for target layer `li - 1` (`clade:RES-236`).
+            if li > 0
+                && let Some((cap_ids, cap_dst)) = dflash_capture
+                && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == li)
+            {
+                self.pipes.dflash_capture_slice_f32(
+                    batch,
+                    mixed_v,
+                    cap_dst,
+                    DFlashCaptureParams {
+                        s,
+                        d,
+                        num_captures: cap_ids.len() as u32,
+                        cap_idx: cap_idx as u32,
+                    },
+                )?;
+            }
+
             // Sequence Mixer (Gated DeltaNet or QSA) -> block_out[S, D]
             match (&layer.mixer, lcache) {
                 (
@@ -10162,13 +10454,84 @@ impl<B: Backend> Qwen4Model<B> {
             has_pending = true;
 
             // End-to-End Fused 256-Expert MoE + Shared Expert -> block_out[S, D] / moe_accum_f32
-            pending_is_f32 = encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
+            pending_is_f32 = if let (MoeRoutedWeights::Paged { layer_idx }, Some(ec)) =
+                (&layer.mlp.routed, &self.expert_cache)
+            {
+                encode_moe_block_paged(
+                    &*self.ctx,
+                    batch,
+                    &self.pipes,
+                    tc,
+                    &layer.mlp,
+                    scratch,
+                    s,
+                    *layer_idx,
+                    ec,
+                )?;
+                false
+            } else {
+                encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?
+            };
         }
         cache.processed_tokens = cache.processed_tokens.saturating_add(s);
 
+        let final_cap_slot = dflash_capture.and_then(|(cap_ids, cap_dst)| {
+            cap_ids
+                .iter()
+                .position(|&id| id + 1 == self.layers.len())
+                .map(|slot| (cap_ids.len() as u32, slot as u32, cap_dst))
+        });
+
         // Fast exit for non-last prefill chunks & `prefill_only` (`clade:RFC-69`):
-        // skip `final_hc + lm_head + argmax` completely!
+        // skip `final_hc + lm_head + argmax` completely (unless DFlash2 captures the final layer)!
         if !compute_logits {
+            if let Some((num_captures, cap_idx, cap_dst)) = final_cap_slot {
+                let pend = if pending_is_f32 {
+                    PendingInject::F32(moe_accum_v, pending_inj)
+                } else {
+                    PendingInject::Bf16(block_out_v, pending_inj)
+                };
+                let final_h = encode_hc_block(
+                    batch,
+                    &self.pipes,
+                    &self.final_hc,
+                    h_view,
+                    h_alt_view,
+                    Some(pend),
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    inj_a_v,
+                    HcNormParams {
+                        s,
+                        hc,
+                        d,
+                        eps: tc.rms_norm_eps,
+                    },
+                    lr,
+                )?;
+                if final_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                self.pipes.dflash_capture_slice_f32(
+                    batch,
+                    mixed_v,
+                    cap_dst,
+                    DFlashCaptureParams {
+                        s,
+                        d,
+                        num_captures,
+                        cap_idx,
+                    },
+                )?;
+                if let Some(h_dst) = save_h_out {
+                    self.pipes
+                        .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
+                }
+                return Ok(());
+            }
             if let Some(h_dst) = save_h_out {
                 let mix_p = HcMixParams {
                     s,
@@ -10216,7 +10579,8 @@ impl<B: Backend> Qwen4Model<B> {
             true
         };
 
-        let (proj_s, h_tail, h_alt_tail, pending_tail) = if last_only && s > 1 {
+        let effective_last_only = last_only && final_cap_slot.is_none();
+        let (proj_s, h_tail, h_alt_tail, pending_tail) = if effective_last_only && s > 1 {
             let tail_err =
                 || EngineError::InvalidInput("final tail subslice byte offset overflow".to_owned());
             let last = s.saturating_sub(1) as usize;
@@ -10287,8 +10651,21 @@ impl<B: Backend> Qwen4Model<B> {
             },
             lr,
         )?;
-        if !(last_only && s > 1) && final_h == h_alt_view {
+        if !(effective_last_only && s > 1) && final_h == h_alt_view {
             std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
+        if let Some((num_captures, cap_idx, cap_dst)) = final_cap_slot {
+            self.pipes.dflash_capture_slice_f32(
+                batch,
+                mixed_v,
+                cap_dst,
+                DFlashCaptureParams {
+                    s: proj_s,
+                    d,
+                    num_captures,
+                    cap_idx,
+                },
+            )?;
         }
 
         // Concurrent: `[copy h_view -> save_h_out || lm_head]`!
@@ -10297,8 +10674,15 @@ impl<B: Backend> Qwen4Model<B> {
                 .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
         }
 
+        let (lm_in, lm_s) = if last_only && !effective_last_only && proj_s > 1 {
+            let last_off = ((proj_s - 1) as usize) * (d as usize) * 2;
+            (mixed_v.subslice(last_off, (d as usize) * 2)?, 1_u32)
+        } else {
+            (mixed_v, proj_s)
+        };
+        let proj_s = lm_s;
         self.lm_head
-            .encode_matmul(&self.pipes, batch, mixed_v, logits_v, proj_s)?;
+            .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
         batch.barrier()?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
@@ -10410,6 +10794,7 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 true,
                 is_last_chunk,
+                None,
             )?;
             batch.commit_and_wait()?;
         }
@@ -10643,6 +11028,9 @@ impl<B: Backend> Qwen4Model<B> {
         draft_depth: usize,
         sampling: SamplingConfig,
     ) -> Result<MtpReport> {
+        if self.dflash2.is_some() && draft_depth > 0 && sampling.temperature <= 0.0 {
+            return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
+        }
         let max_ctx = u32::try_from(
             prompt_ids
                 .len()
@@ -10668,6 +11056,319 @@ impl<B: Backend> Qwen4Model<B> {
         .map(|mut rep| {
             rep.token_ids = tokens;
             rep
+        })
+    }
+
+    /// Parallel block speculative generation using an attached external [`DFlash2Model`]
+    /// (`clade:RES-236`), proposing `1..=7` tokens per step with lossless full-vocabulary target
+    /// verification and exact `VerifyTrace` O(1) swap / partial rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if no DFlash2 model is loaded or on GPU execution errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn generate_dflash2(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        sampling: SamplingConfig,
+    ) -> Result<MtpReport> {
+        let Some(df) = &self.dflash2 else {
+            return Err(EngineError::InvalidConfig(
+                "generate_dflash2 called without an attached DFlash2 model".to_owned(),
+            ));
+        };
+        if prompt_ids.is_empty() {
+            return Err(EngineError::InvalidInput("empty prompt".to_owned()));
+        }
+        let max_ctx = u32::try_from(
+            prompt_ids
+                .len()
+                .saturating_add(max_new_tokens)
+                .saturating_add(64),
+        )
+        .unwrap_or(8192);
+        let mut cache = self.new_cache(max_ctx)?;
+        let tc = &self.config.text_config;
+        let max_chunk: usize = cache.max_prefill_chunk(512);
+        let max_block = df.config().block_size as usize;
+        let prefill_max_s = prompt_ids.len().clamp(1, max_chunk) as u32;
+        let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, max_ctx)?;
+        let verify_scratch = self.new_scratch_for_ctx(max_block as u32, max_ctx)?;
+        let mut trace = self.new_verify_trace(max_block as u32)?;
+        let mut df_sess = df.new_session(&*self.ctx, self.active_vocab())?;
+        df_sess.observe_prompt_tokens(prompt_ids);
+
+        let concat_dim = df.config().concat_dim() as usize;
+        let cap_ids = df.target_layer_ids();
+        let buf_max_s = (prefill_max_s as usize).max(max_block);
+        let cap_buf = self
+            .ctx
+            .alloc_zeroed_buffer(buf_max_s * concat_dim * 4, Placement::Host)?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_zeroed_buffer(buf_max_s * 4, Placement::Host)?;
+        let mut rollback_ids_buf = self
+            .ctx
+            .alloc_zeroed_buffer(max_block * 4, Placement::Host)?;
+        let out_tok_buf = self
+            .ctx
+            .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+
+        let t_start = Instant::now();
+        let mut out_tokens = Vec::with_capacity(max_new_tokens);
+        let mut first_tok = 0_u32;
+
+        // 1. Chunked prefill capturing ONLY prompt tokens inside DFlash2's sliding window.
+        let keep_ctx = (df.config().sliding_window as usize).saturating_sub(1);
+        let cap_start_pos = prompt_ids.len().saturating_sub(keep_ctx);
+        let mut pos = 0_usize;
+        while pos < prompt_ids.len() {
+            let chunk = (prompt_ids.len() - pos).min(max_chunk);
+            let is_last = pos + chunk == prompt_ids.len();
+            let need_cap = pos + chunk > cap_start_pos;
+            let chunk_i32: Vec<i32> = prompt_ids[pos..pos + chunk]
+                .iter()
+                .map(|&t| i32::try_from(t).unwrap_or(0))
+                .collect();
+            ids_buf.write_slice(&chunk_i32)?;
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
+                &mut batch,
+                ids_buf.view(),
+                chunk as u32,
+                &mut cache,
+                &prefill_scratch,
+                None,
+                None,
+                out_tok_buf.view(),
+                None,
+                sampling,
+                0,
+                None,
+                None,
+                true,
+                is_last,
+                need_cap.then_some((cap_ids, cap_buf.view())),
+            )?;
+            batch.commit_and_wait()?;
+            if need_cap {
+                let mut cap_host = vec![0.0_f32; chunk * concat_dim];
+                cap_buf.read_into(&mut cap_host)?;
+                let drop_prefix = cap_start_pos.saturating_sub(pos);
+                if drop_prefix > 0 {
+                    df_sess.skip_context(drop_prefix);
+                }
+                df_sess.push_captured_flat(&cap_host[drop_prefix * concat_dim..])?;
+            } else {
+                df_sess.skip_context(chunk);
+            }
+            if is_last {
+                let mut t0 = [0_u32; 1];
+                out_tok_buf.read_into(&mut t0)?;
+                first_tok = t0[0];
+            }
+            pos += chunk;
+        }
+        // Flush prompt context into DFlash2's sliding-window KV ring in ONE GPU submit before
+        // steady-state decode begins!
+        df.flush_prefill_context(&*self.ctx, &self.pipes, &mut df_sess)?;
+        drop(prefill_scratch);
+        let ttft_secs = t_start.elapsed().as_secs_f64();
+        let t_decode = Instant::now();
+
+        if max_new_tokens == 0 {
+            return Ok(MtpReport {
+                token_ids: out_tokens,
+                prompt_tokens: prompt_ids.len(),
+                ttft_secs,
+                decode_secs: 0.0,
+                verify_cycles: 0,
+                total_drafted: 0,
+                total_accepted: 0,
+                prompt_lookup_cycles: 0,
+                mean_encode_us: 0.0,
+            });
+        }
+        out_tokens.push(first_tok);
+        df_sess.observe_tokens(&[first_tok]);
+        if eos_ids.contains(&first_tok) || out_tokens.len() >= max_new_tokens {
+            return Ok(MtpReport {
+                token_ids: out_tokens,
+                prompt_tokens: prompt_ids.len(),
+                ttft_secs,
+                decode_secs: t_decode.elapsed().as_secs_f64(),
+                verify_cycles: 0,
+                total_drafted: 0,
+                total_accepted: 0,
+                prompt_lookup_cycles: 0,
+                mean_encode_us: 0.0,
+            });
+        }
+
+        // 2. DFlash2 Propose -> Multi-Token Target Verify -> O(1) Swap / Deferred Rollback!
+        let mut last_tok = first_tok;
+        let mut cycles = 0_usize;
+        let mut total_drafted = 0_usize;
+        let mut total_accepted = 0_usize;
+        let mut total_enc_us = 0.0_f64;
+        let mut pending_rollback: Option<u32> = None;
+
+        let mut total_draft_ms = 0.0_f64;
+        let mut total_verify_ms = 0.0_f64;
+
+        while out_tokens.len() < max_new_tokens {
+            let rem = max_new_tokens - out_tokens.len();
+            let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let t_d = Instant::now();
+            let proposed = if max_d > 0 {
+                let anchor_emb = self.embed_row_f32(last_tok)?;
+                df.propose(
+                    &*self.ctx,
+                    &self.pipes,
+                    &mut df_sess,
+                    last_tok,
+                    &anchor_emb,
+                    &self.lm_head,
+                    self.vocab_map.as_deref(),
+                    max_d,
+                )?
+            } else {
+                Vec::new()
+            };
+            total_draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
+            let k = proposed.len();
+            let verify_len = 1 + k;
+            let mut verify_ids = Vec::with_capacity(verify_len);
+            verify_ids.push(i32::try_from(last_tok).unwrap_or(0));
+            for &t in &proposed {
+                verify_ids.push(i32::try_from(t).unwrap_or(0));
+            }
+            ids_buf.write_slice(&verify_ids)?;
+
+            // Snapshot pre-verify offsets for exact partial-accept rewind.
+            let prev_processed = cache.processed_tokens;
+            let prev_qsa_offsets: Vec<u32> = cache
+                .layers
+                .iter()
+                .map(|lc| lc.qsa_offset().unwrap_or(0))
+                .collect();
+
+            let t_v = Instant::now();
+            let mut batch = self.begin_decode_batch()?;
+            if let Some(rb_len) = pending_rollback.take() {
+                self.encode_rollback_partial_verify(
+                    &mut batch,
+                    &mut cache,
+                    &trace,
+                    rollback_ids_buf.view(),
+                    rb_len,
+                )?;
+                batch.barrier()?;
+            }
+            self.encode_forward_impl(
+                &mut batch,
+                ids_buf.view(),
+                verify_len as u32,
+                &mut cache,
+                &verify_scratch,
+                (k > 0).then_some(&trace),
+                None,
+                out_tok_buf.view(),
+                None,
+                sampling,
+                u32::try_from(cycles).unwrap_or(0),
+                None,
+                None,
+                false,
+                true,
+                Some((cap_ids, cap_buf.view())),
+            )?;
+            total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
+            batch.commit_and_wait()?;
+            let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
+            total_verify_ms += f64::from(verify_ms);
+
+            let mut target_preds = vec![0_u32; verify_len];
+            out_tok_buf.read_into(&mut target_preds)?;
+            let mut accepted = 0_usize;
+            while accepted < k && target_preds[accepted] == proposed[accepted] {
+                accepted += 1;
+            }
+            let committed_len = accepted + 1;
+
+            if k > 0 {
+                if accepted == k {
+                    // Full accept: O(1) zero-copy DeltaNet handle swap!
+                    Self::swap_commit_verify_state(&mut cache, &mut trace);
+                } else {
+                    // Partial accept: O(1) QSA/processed rewind now + defer GDN/PLE GPU replay
+                    // into the start of the next verify command buffer (zero extra GPU sync!).
+                    Self::apply_partial_qsa_rollback(
+                        &mut cache,
+                        &prev_qsa_offsets,
+                        prev_processed,
+                        committed_len as u32,
+                    );
+                    rollback_ids_buf.write_slice(&verify_ids)?;
+                    pending_rollback = Some(committed_len as u32);
+                }
+                df_sess.observe_verify(k, accepted, verify_ms);
+            }
+
+            // Feed ONLY the `committed_len` accepted+bonus positions' target features into DFlash2!
+            let mut cap_host = vec![0.0_f32; committed_len * concat_dim];
+            cap_buf.read_into(&mut cap_host)?;
+            df_sess.push_captured_flat(&cap_host)?;
+
+            cycles += 1;
+            total_drafted += k;
+            total_accepted += accepted;
+
+            let mut hit_eos = false;
+            for &tok in target_preds.iter().take(committed_len) {
+                out_tokens.push(tok);
+                df_sess.observe_tokens(&[tok]);
+                last_tok = tok;
+                if eos_ids.contains(&tok) || out_tokens.len() >= max_new_tokens {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if hit_eos {
+                break;
+            }
+        }
+
+        if cycles > 0 {
+            tracing::debug!(
+                cycles,
+                avg_draft_ms = format_args!("{:.2}", total_draft_ms / (cycles as f64)),
+                avg_verify_ms = format_args!("{:.2}", total_verify_ms / (cycles as f64)),
+                mean_k = format_args!("{:.2}", (total_drafted as f64) / (cycles as f64)),
+                mean_al = format_args!(
+                    "{:.2}",
+                    ((total_accepted + cycles) as f64) / (cycles as f64)
+                ),
+                "DFlash2 generation telemetry"
+            );
+        }
+        let _ = tc;
+        Ok(MtpReport {
+            token_ids: out_tokens,
+            prompt_tokens: prompt_ids.len(),
+            ttft_secs,
+            decode_secs: t_decode.elapsed().as_secs_f64(),
+            verify_cycles: cycles,
+            total_drafted,
+            total_accepted,
+            prompt_lookup_cycles: 0,
+            mean_encode_us: if cycles > 0 {
+                total_enc_us / (cycles as f64)
+            } else {
+                0.0
+            },
         })
     }
 
@@ -10821,6 +11522,7 @@ impl<B: Backend> Qwen4Model<B> {
                 gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                 true,
                 is_last_chunk, // Skip final_hc + lm_head + argmax on non-last chunks!
+                None,
             )?;
 
             // Prime the 1-layer MTP QSA cache on this prompt chunk!
@@ -11139,6 +11841,10 @@ impl<B: Backend> Qwen4Model<B> {
         let mut last_committed_tok = first_tok;
         let mut lookup = PromptLookupDrafter::new(prompt_ids);
         lookup.extend(&[first_tok]);
+        let mut depth_model = crate::mtp::DinkelbachDepthModel::new(k_depth);
+        let mut draft_vocab = crate::mtp::AdaptiveDraftVocab::new();
+        draft_vocab.observe_tokens(prompt_ids, mtp.shortlist_vocab);
+        draft_vocab.observe_tokens(&[first_tok], mtp.shortlist_vocab);
 
         let mut total_drafted = 0_usize;
         let mut total_accepted = 0_usize;
@@ -11156,9 +11862,16 @@ impl<B: Backend> Qwen4Model<B> {
 
         while emitted_count < max_new_tokens {
             let rem = max_new_tokens - emitted_count;
-            let cur_k = k_depth.min(rem.saturating_sub(1));
+            let cap_k = k_depth.min(rem.saturating_sub(1));
+            let cur_k = if cap_k == 0 {
+                0
+            } else {
+                depth_model.choose_k(cap_k)
+            };
             if cur_k == 0 {
-                // Only 1 token left to emit — flush any deferred rollback + S=1 in ONE batch!
+                let t_cycle = Instant::now();
+                let sync_len = u32::try_from(pending_sync_toks.len()).unwrap_or(1);
+                pending_toks_buf.write_slice(&pending_sync_toks)?;
                 verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
                 let mut b = self.begin_decode_batch()?;
                 if let Some(rb_len) = pending_rollback.take() {
@@ -11171,6 +11884,37 @@ impl<B: Backend> Qwen4Model<B> {
                     )?;
                     b.barrier()?;
                 }
+                if cap_k > 0 {
+                    if let Some(mtp_c) = cache.mtp_layer.as_mut() {
+                        let h_slice =
+                            saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
+                        mtp.encode_step_nvme(
+                            &*self.ctx,
+                            &mut b,
+                            &self.pipes,
+                            tc,
+                            &self.embed,
+                            h_slice,
+                            pending_toks_buf.view(),
+                            sync_len,
+                            mtp_c,
+                            &verify_scratch,
+                            &mut cache.host_tok_idx_buf,
+                            &mut cache.q4_accum_buf,
+                            None,
+                            None,
+                        )?;
+                        mtp_synced_offset += sync_len;
+                    }
+                    if let Some(offset) = cache
+                        .mtp_layer
+                        .as_mut()
+                        .and_then(LayerCache::qsa_offset_mut)
+                    {
+                        *offset = mtp_synced_offset;
+                    }
+                    b.barrier()?;
+                }
                 self.encode_forward_core(
                     &mut b,
                     verify_ids_buf.view(),
@@ -11178,7 +11922,7 @@ impl<B: Backend> Qwen4Model<B> {
                     cache,
                     &verify_scratch,
                     None,
-                    None,
+                    (cap_k > 0).then(|| saved_verify_h.view()),
                     tok_out_buf.view(),
                     None,
                     sampling,
@@ -11188,9 +11932,23 @@ impl<B: Backend> Qwen4Model<B> {
                     true,
                 )?;
                 b.commit_and_wait()?;
+                if cap_k > 0 {
+                    depth_model.observe(0, 0, t_cycle.elapsed().as_secs_f32() * 1000.0);
+                }
                 let tok = tok_out_buf.read_scalar::<u32>(0)?;
-                let _ = on_token(tok);
-                break;
+                emitted_count += 1;
+                draft_vocab.observe_tokens(&[tok], mtp.shortlist_vocab);
+                pending_sync_toks.clear();
+                pending_sync_toks.push(i32::try_from(tok).unwrap_or(0));
+                last_committed_tok = tok;
+                lookup.extend(&[tok]);
+                if matches!(on_token(tok), ControlFlow::Break(()))
+                    || eos_ids.contains(&tok)
+                    || emitted_count >= max_new_tokens
+                {
+                    break;
+                }
+                continue;
             }
             let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
             let cur_m_usize = cur_m as usize;
@@ -11216,6 +11974,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
 
             let t_enc = Instant::now();
+            let active_draft_vocab = draft_vocab.active_vocab(mtp.shortlist_vocab);
             let mut batch = self.begin_decode_batch()?;
 
             // 0.00 ms Deferred Partial Rollback: runs 100% CONCURRENTLY with MTP drafting!
@@ -11258,7 +12017,7 @@ impl<B: Backend> Qwen4Model<B> {
                 })?;
 
                 let h_slice = saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                mtp.encode_step_nvme(
+                mtp.encode_step_nvme_with_vocab(
                     &*self.ctx,
                     &mut batch,
                     &self.pipes,
@@ -11273,6 +12032,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &mut cache.q4_accum_buf,
                     Some(mtp_chain_h[0].view()),
                     Some(draft_tok_bufs[0].view()),
+                    Some(active_draft_vocab),
                 )?;
                 mtp_synced_offset += sync_len;
                 self.pipes.mtp_pack_token(
@@ -11286,7 +12046,7 @@ impl<B: Backend> Qwen4Model<B> {
                 for j in 1..cur_k {
                     let prev_h_slot = (j - 1) & 1;
                     let next_h_slot = j & 1;
-                    mtp.encode_step_nvme(
+                    mtp.encode_step_nvme_with_vocab(
                         &*self.ctx,
                         &mut batch,
                         &self.pipes,
@@ -11301,6 +12061,7 @@ impl<B: Backend> Qwen4Model<B> {
                         &mut cache.q4_accum_buf,
                         Some(mtp_chain_h[next_h_slot].view()),
                         Some(draft_tok_bufs[j].view()),
+                        Some(active_draft_vocab),
                     )?;
                     self.pipes.mtp_pack_token(
                         &mut batch,
@@ -11347,6 +12108,7 @@ impl<B: Backend> Qwen4Model<B> {
             encode_secs_sum += t_enc.elapsed().as_secs_f64();
             encode_steps += 1;
             committed.wait()?;
+            let cycle_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
 
             verify_ids_buf.read_into(&mut verify_ids_arr[..cur_m_usize])?;
             tok_out_buf.read_into(&mut target_ids_arr[..cur_m_usize])?;
@@ -11355,6 +12117,9 @@ impl<B: Backend> Qwen4Model<B> {
                 &target_ids_arr[..cur_m_usize],
             );
 
+            if lookup_draft.is_none() {
+                depth_model.observe(cur_k, accepted, cycle_ms);
+            }
             total_drafted += cur_k;
             total_accepted += accepted;
             verify_cycles += 1;
@@ -11388,6 +12153,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
             last_committed_tok = bonus_tok;
             lookup.extend(&newly_emitted);
+            draft_vocab.observe_tokens(&newly_emitted, mtp.shortlist_vocab);
 
             let mut should_stop = false;
             for tok in newly_emitted {
@@ -12380,11 +13146,15 @@ impl<B: Backend> Qwen4Model<B> {
                     LinearWeight::Raw(q) => {
                         self.pipes.qmv_or_qmm(b, mixed_v, q.as_view(), sh_gu_v, s)?;
                     }
+                    LinearWeight::Mxfp(mx) => {
+                        self.pipes
+                            .mxfp_matmul(b, mixed_v, mx.as_view(), sh_gu_v, s)?;
+                    }
                 }
                 self.pipes
                     .qmv_or_qmm(b, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
                 b.barrier()?;
-                if matches!(mlp.shared_gate_up, LinearWeight::Raw(_)) {
+                if !matches!(mlp.shared_gate_up, LinearWeight::Marlin(_)) {
                     self.pipes.swiglu_split_last(
                         b,
                         sh_gu_v,
@@ -13911,6 +14681,10 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 pipes.qmv_or_qmm(batch, mixed_v, q.as_view(), sh_gu_v, s)?;
                 false
             }
+            LinearWeight::Mxfp(mx) => {
+                pipes.mxfp_matmul(batch, mixed_v, mx.as_view(), sh_gu_v, s)?;
+                false
+            }
         };
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
         batch.barrier()?;
@@ -13995,12 +14769,15 @@ pub(crate) fn encode_moe_block<B: Backend>(
         switch_down_b,
     } = &mlp.routed
     else {
-        unreachable!("Marlin routed MoE returned above");
+        return Err(EngineError::InvalidInput(
+            "paged MoE layer requires encode_moe_block_paged (solo decode/prefill/MTP path)"
+                .to_owned(),
+        ));
     };
 
     let use_fused_shared = match &mlp.shared_gate_up {
         LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
-        LinearWeight::Marlin(_) => false,
+        LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
     };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = use_fused_shared
@@ -14011,7 +14788,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 q.bits,
                 q.group_size,
             ),
-            LinearWeight::Marlin(_) => false,
+            LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
         };
 
     // Concurrent Stage 1: `[router(+topk) || shared_fused (or shared_gate_up || shared_gate)]`!
@@ -14047,11 +14824,29 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    // Concurrent Stage 2: `[moe_topk8 || shared_down (or swiglu_split_last)]` — skipped entirely
-    // when both `router+topk` and `shared_down+down_combine` are fused!
+    let use_grouped_moe = pipes.prefer_grouped_moe(s) && scratch.max_s >= 4;
+    let fuse_topk_bucket_sort =
+        use_grouped_moe && !fuse_router_topk && pipes.can_fuse_moe_topk_bucket_sort(moe_p);
+
+    // Concurrent Stage 2: `[moe_topk8(+bucket_sort) || shared_down (or swiglu_split_last)]` —
+    // skipped entirely when both `router+topk` and `shared_down+down_combine` are fused!
     if !fuse_router_topk || !fuse_shared_down {
         if !fuse_router_topk {
-            pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+            if fuse_topk_bucket_sort {
+                let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
+                let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
+                pipes.moe_topk8_bucket_sort(
+                    batch,
+                    moe_logits_v,
+                    moe_idx_v,
+                    moe_w_v,
+                    expert_offsets_v,
+                    sorted_slots_v,
+                    moe_p,
+                )?;
+            } else {
+                pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+            }
         }
         if use_fused_shared {
             if !fuse_shared_down {
@@ -14076,33 +14871,59 @@ pub(crate) fn encode_moe_block<B: Backend>(
         mlp.shared_down
             .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
     }
-    if pipes.prefer_grouped_moe(s) && scratch.max_s >= 4 {
+    if use_grouped_moe {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
         let expert_out_v = a.view(scratch.moe_expert_out)?;
-        pipes.moe_grouped_prefill_4b(
-            batch,
-            mixed_v,
-            moe_idx_v,
-            moe_w_v,
-            switch_gate_w.view(),
-            switch_gate_s.view(),
-            switch_gate_b.view(),
-            switch_up_w.view(),
-            switch_up_s.view(),
-            switch_up_b.view(),
-            switch_down_w.view(),
-            switch_down_s.view(),
-            switch_down_b.view(),
-            sh_out_v,
-            sh_gate_v,
-            expert_offsets_v,
-            sorted_slots_v,
-            moe_inter_v,
-            expert_out_v,
-            block_out_v,
-            moe_p,
-        )?;
+        if fuse_topk_bucket_sort {
+            pipes.moe_grouped_prefill_4b_presorted(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                moe_w_v,
+                switch_gate_w.view(),
+                switch_gate_s.view(),
+                switch_gate_b.view(),
+                switch_up_w.view(),
+                switch_up_s.view(),
+                switch_up_b.view(),
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                expert_offsets_v,
+                sorted_slots_v,
+                moe_inter_v,
+                expert_out_v,
+                block_out_v,
+                moe_p,
+            )?;
+        } else {
+            pipes.moe_grouped_prefill_4b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                moe_w_v,
+                switch_gate_w.view(),
+                switch_gate_s.view(),
+                switch_gate_b.view(),
+                switch_up_w.view(),
+                switch_up_s.view(),
+                switch_up_b.view(),
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                expert_offsets_v,
+                sorted_slots_v,
+                moe_inter_v,
+                expert_out_v,
+                block_out_v,
+                moe_p,
+            )?;
+        }
     } else {
         pipes.moe_gate_up_swiglu_4b(
             batch,
@@ -14399,6 +15220,184 @@ pub(crate) fn load_moe<B: Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn encode_moe_block_paged<B: Backend>(
+    ctx: &B,
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    mlp: &Moe<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+    layer_idx: usize,
+    ec: &ExpertSlabCache<B>,
+) -> Result<()> {
+    let a = &scratch.arena;
+    let mixed_v = a.view(scratch.mixed_in)?;
+    let moe_logits_v = a.view(scratch.moe_logits)?;
+    let moe_w_v = a.view(scratch.moe_top_w)?;
+    let moe_inter_v = a.view(scratch.moe_inter)?;
+    let sh_gu_v = a.view(scratch.shared_gu)?;
+    let sh_act_v = a.view(scratch.shared_act)?;
+    let sh_out_v = a.view(scratch.shared_out)?;
+    let sh_gate_v = a.view(scratch.shared_gate)?;
+    let block_out_v = a.view(scratch.block_out)?;
+
+    let d = tc.hidden_size;
+    let moe_p = MoeParams {
+        s,
+        d,
+        i: tc.moe_intermediate_size,
+        e: tc.num_experts,
+        top_k: tc.num_experts_per_tok,
+        g: 64,
+    };
+    let n_slots = (s as usize) * (tc.num_experts_per_tok as usize);
+    let layout = ec.layout();
+
+    // Stage 1: Router + Shared Expert (runs ONCE even on routed expert cache miss!).
+    pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
+    let use_fused_shared = match &mlp.shared_gate_up {
+        LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
+        LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
+    };
+    if use_fused_shared && let LinearWeight::Raw(q) = &mlp.shared_gate_up {
+        pipes.moe_shared_fused_m(
+            batch,
+            mixed_v,
+            q.as_view(),
+            mlp.shared_gate.as_view(),
+            sh_act_v,
+            sh_gate_v,
+            s,
+            d,
+            tc.shared_expert_intermediate_size,
+        )?;
+    } else {
+        mlp.shared_gate_up
+            .encode_matmul(pipes, batch, mixed_v, sh_gu_v, s)?;
+        pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
+    }
+    batch.barrier()?;
+
+    // Stage 2: Top-K + Shared SwiGLU/down + speculative paged routed MoE!
+    if use_fused_shared {
+        mlp.shared_down
+            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+    } else {
+        pipes.swiglu_split_last(
+            batch,
+            sh_gu_v,
+            sh_act_v,
+            s,
+            tc.shared_expert_intermediate_size,
+        )?;
+    }
+    ec.with_layer_step_views(ctx, layer_idx, n_slots, |top_idx_v, addr_v, miss_v| {
+        pipes.moe_topk8(batch, moe_logits_v, top_idx_v, moe_w_v, moe_p)?;
+        batch.barrier()?;
+        if !use_fused_shared {
+            mlp.shared_down
+                .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        }
+        pipes.moe_gate_up_swiglu_4b_paged(
+            batch,
+            mixed_v,
+            top_idx_v,
+            addr_v,
+            miss_v,
+            moe_inter_v,
+            moe_p,
+            layout,
+        )?;
+        batch.barrier()?;
+        pipes.moe_down_combine_4b_paged(
+            batch,
+            moe_inter_v,
+            top_idx_v,
+            moe_w_v,
+            addr_v,
+            miss_v,
+            sh_out_v,
+            sh_gate_v,
+            block_out_v,
+            moe_p,
+            layout,
+        )?;
+        batch.barrier()?;
+        Ok(())
+    })?;
+
+    // Commit to check `miss_flag` (4-byte host read) and keep SLRU touches accurate.
+    let concurrent = pipes.tuning().concurrent_decode;
+    std::mem::replace(batch, ctx.begin_concurrent_batch(concurrent)?).commit_and_wait()?;
+    let (missed, selected_ids) = ec.read_step_routing(n_slots)?;
+    let is_prefill = s > 4;
+    let loaded = ec.ensure_experts(layer_idx, &selected_ids, is_prefill)?;
+
+    if missed || loaded > 0 {
+        // Replay ONLY the two paged MoE kernels (router, shared expert, and KV/GDN caches are
+        // already computed and untouched!).
+        ec.with_layer_step_views(ctx, layer_idx, n_slots, |top_idx_v, addr_v, miss_v| {
+            pipes.moe_gate_up_swiglu_4b_paged(
+                batch,
+                mixed_v,
+                top_idx_v,
+                addr_v,
+                miss_v,
+                moe_inter_v,
+                moe_p,
+                layout,
+            )?;
+            batch.barrier()?;
+            pipes.moe_down_combine_4b_paged(
+                batch,
+                moe_inter_v,
+                top_idx_v,
+                moe_w_v,
+                addr_v,
+                miss_v,
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+                layout,
+            )?;
+            batch.barrier()?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn load_moe_paged<B: Backend>(
+    ctx: &B,
+    repo: &SafetensorsRepo,
+    prefix: &str,
+    tc: &TextConfig,
+    layer_idx: usize,
+) -> Result<Moe<B>> {
+    let d = tc.hidden_size;
+    let (_, gate_w) = repo.load_buffer(ctx, &format!("{prefix}.gate.weight"))?;
+    let sh_g = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert.gate_proj"), d)?;
+    let sh_u = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert.up_proj"), d)?;
+    let shared_gate_up = QuantWeight::concat_rows(ctx, &[&sh_g, &sh_u])?;
+    let shared_down = load_quant_linear(
+        ctx,
+        repo,
+        &format!("{prefix}.shared_expert.down_proj"),
+        tc.shared_expert_intermediate_size,
+    )?;
+    let shared_gate = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert_gate"), d)?;
+    Ok(Moe {
+        gate_w,
+        routed: MoeRoutedWeights::Paged { layer_idx },
+        shared_gate_up: LinearWeight::Raw(shared_gate_up),
+        shared_down: LinearWeight::Raw(shared_down),
+        shared_gate,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_ple<B: Qwen4Backend>(
     ctx: &B,
     kernels: &Qwen4Kernels<B>,
@@ -14511,4 +15510,121 @@ fn load_ple<B: Qwen4Backend>(
         norm_conv,
         conv_w,
     })
+}
+
+/// Extracts one dequantized FP32 embedding vector `[hidden_size]` from the target model's
+/// quantized (or dense BF16) `embed_tokens` table. Uses a zero-GPU-sync host fast path (~2 µs)
+/// on unified-memory backends (Apple Silicon Metal) and falls back to `embedding_tile` (`hc = 1`)
+/// on discrete-VRAM backends (CUDA), matching `embedding_affine_tile` bit-for-bit across all bit
+/// widths (`0/4/6/8`).
+fn extract_quant_embed_row<B: Backend>(
+    ctx: &B,
+    pipes: &Qwen4Kernels<B>,
+    embed: &QuantWeight<B>,
+    tc: &TextConfig,
+    token_id: u32,
+) -> Result<Vec<f32>> {
+    if token_id >= embed.out_dim {
+        return Err(EngineError::InvalidInput(format!(
+            "embed token_id {token_id} out of range (vocab {})",
+            embed.out_dim
+        )));
+    }
+    let d = tc.hidden_size as usize;
+    let tok = token_id as usize;
+    if matches!(embed.bits, 0 | 4 | 6 | 8)
+        && let Ok(wq_all) = embed.w_q.as_bytes()
+    {
+        if embed.bits == 0 {
+            let off = tok * d * 2;
+            if let Some(row) = wq_all.get(off..off + d * 2) {
+                let mut out = Vec::with_capacity(d);
+                for c in 0..d {
+                    let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
+                    out.push(half::bf16::from_bits(bits).to_f32());
+                }
+                return Ok(out);
+            }
+        } else if let (Ok(sc_all), Ok(bi_all)) = (embed.scales.as_bytes(), embed.biases.as_bytes())
+        {
+            let gs = embed.group_size as usize;
+            let n_groups = d / gs;
+            let row_bytes = (d * (embed.bits as usize)) >> 3;
+            let w_off = tok * row_bytes;
+            let sb_off = tok * n_groups * 2;
+            if let (Some(row), Some(sc_row), Some(bi_row)) = (
+                wq_all.get(w_off..w_off + row_bytes),
+                sc_all.get(sb_off..sb_off + n_groups * 2),
+                bi_all.get(sb_off..sb_off + n_groups * 2),
+            ) {
+                let mut out = Vec::with_capacity(d);
+                for c in 0..d {
+                    let q = match embed.bits {
+                        8 => u32::from(row[c]),
+                        4 => {
+                            let bv = row[c >> 1];
+                            u32::from(if (c & 1) != 0 { bv >> 4 } else { bv & 0x0f })
+                        }
+                        _ => {
+                            let grp = c >> 2;
+                            let rem = c & 3;
+                            let b0 = u32::from(row[grp * 3]);
+                            let b1 = u32::from(row[grp * 3 + 1]);
+                            let b2 = u32::from(row[grp * 3 + 2]);
+                            match rem {
+                                0 => b0 & 0x3f,
+                                1 => ((b0 >> 6) | (b1 << 2)) & 0x3f,
+                                2 => ((b1 >> 4) | (b2 << 4)) & 0x3f,
+                                _ => (b2 >> 2) & 0x3f,
+                            }
+                        }
+                    };
+                    let g_idx = c / gs;
+                    let sc = half::bf16::from_bits(u16::from_le_bytes([
+                        sc_row[2 * g_idx],
+                        sc_row[2 * g_idx + 1],
+                    ]))
+                    .to_f32();
+                    let bi = half::bf16::from_bits(u16::from_le_bytes([
+                        bi_row[2 * g_idx],
+                        bi_row[2 * g_idx + 1],
+                    ]))
+                    .to_f32();
+                    let bf = half::bf16::from_f32((q as f32).mul_add(sc, bi));
+                    out.push(bf.to_f32());
+                }
+                return Ok(out);
+            }
+        }
+    }
+
+    let d_u32 = tc.hidden_size;
+    let tok_i32 = i32::try_from(token_id).map_err(|_| {
+        EngineError::InvalidInput(format!("embed token_id {token_id} exceeds i32::MAX"))
+    })?;
+    let tok_buf = ctx.buffer_from_slice(&[tok_i32])?;
+    let out_buf = ctx.alloc_zeroed_buffer(d * 2, Placement::Host)?;
+    let mut batch = ctx.begin_batch()?;
+    pipes.embedding_tile(
+        &mut batch,
+        tok_buf.view(),
+        embed.w_q.view(),
+        embed.scales.view(),
+        embed.biases.view(),
+        out_buf.view(),
+        EmbedParams {
+            s: 1,
+            d: d_u32,
+            hc: 1,
+            bits: embed.bits,
+            g: embed.group_size,
+        },
+    )?;
+    batch.commit_and_wait()?;
+    let mut raw = vec![0_u16; d];
+    out_buf.read_into(&mut raw)?;
+    Ok(raw
+        .into_iter()
+        .map(|bits| half::bf16::from_bits(bits).to_f32())
+        .collect())
 }

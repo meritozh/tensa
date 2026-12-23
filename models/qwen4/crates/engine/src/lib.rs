@@ -11,7 +11,9 @@
 
 pub mod cache;
 pub mod config;
+pub mod dflash2;
 pub mod error;
+pub mod expert_cache;
 pub mod model;
 pub mod mtp;
 pub mod nvme_store;
@@ -22,14 +24,20 @@ pub mod vocab;
 
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
+pub use dflash2::{
+    DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2DepthModel, DFlash2Model, DFlash2Session,
+    DFlash2Stats, DFlash2WeightFormat,
+};
 pub use error::{EngineError, Result};
+pub use expert_cache::{EXPERT_SLAB_BYTES, ExpertCacheStats, ExpertSlabCache};
 pub use model::{
     BatchedDecodeWorkspace, BatchedMtpSlotOutcome, BatchedSlotSampling, BatchedTokenInput,
     GenReport, PendingBatchedDecode, Qwen4Model,
 };
 pub use mtp::{
-    AdaptiveMtpController, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, GrammarDriver,
-    MaskAction, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig, StreamGenerationStats,
+    AdaptiveDraftVocab, AdaptiveMtpController, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector,
+    DinkelbachDepthModel, GrammarDriver, MaskAction, MtpHead, MtpReport, PromptLookupDrafter,
+    SamplingConfig, StreamGenerationStats,
 };
 pub use nvme_store::{DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, default_spill_dir};
 pub use paged_kv::{

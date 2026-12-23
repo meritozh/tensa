@@ -1,7 +1,11 @@
 //! Native Apple Metal 2/3/4 device, command queue, multi-library pipeline cache, and
 //! macOS 14-safe residency management (`clade:RFC-109`, `clade:DES-439`).
 
-use std::{collections::HashMap, fmt, sync::RwLock};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use dispatch2::DispatchData;
 use objc2::{
@@ -11,9 +15,10 @@ use objc2::{
 };
 use objc2_foundation::{NSObjectProtocol, NSString};
 use objc2_metal::{
-    MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
-    MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
+    MTL4CommandQueue, MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet,
+    MTLResidencySetDescriptor,
 };
 use tensa_core::{
     Backend, BackendError, BatchOptions, DeviceBuffer, DeviceCaps, DeviceKind, KernelLibrary,
@@ -23,6 +28,7 @@ use tensa_core::{
 use crate::{
     buffer::{BufferView, MetalBuffer},
     encoder::CommandBatch,
+    mtl4::Mtl4Runtime,
 };
 
 /// Runs `f` inside an Objective-C `@autoreleasepool` so temporary Metal/Foundation objects and
@@ -80,6 +86,7 @@ impl ComputePipeline {
 pub struct MetalResidencySet {
     raw: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    mtl4_queue: Option<Retained<ProtocolObject<dyn MTL4CommandQueue>>>,
     allocated_bytes: u64,
     buffer_count: usize,
 }
@@ -103,6 +110,9 @@ unsafe impl Sync for MetalResidencySet {}
 impl Drop for MetalResidencySet {
     fn drop(&mut self) {
         if let Some(raw) = self.raw.take() {
+            if let Some(q4) = self.mtl4_queue.take() {
+                q4.removeResidencySet(&raw);
+            }
             self.queue.removeResidencySet(&raw);
             raw.endResidency();
         }
@@ -309,6 +319,7 @@ impl KernelLibrary<MetalContext> for MetalLibrary {
 pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    mtl4: Option<Arc<Mtl4Runtime>>,
     device_name: String,
     gpu_profile: GpuProfile,
     supports_residency_sets: bool,
@@ -319,6 +330,7 @@ impl fmt::Debug for MetalContext {
         f.debug_struct("MetalContext")
             .field("device_name", &self.device_name)
             .field("tier", &self.gpu_profile.tier)
+            .field("has_mtl4_runtime", &self.mtl4.is_some())
             .field("supports_residency_sets", &self.supports_residency_sets)
             .finish()
     }
@@ -338,6 +350,16 @@ impl MetalContext {
     /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
     pub fn new() -> Result<Self> {
         Self::init(None)
+    }
+
+    /// Initializes the Metal device forced to Metal 4.0 mode (disabling Metal 4.1 multi-plane
+    /// MXFP4/W4A8 shaders for A/B testing on macOS 27+ M5+ hosts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
+    pub fn new_metal4() -> Result<Self> {
+        Self::init(Some(MetalTier::Metal4))
     }
 
     /// Initializes the Metal device forced to portable Metal 3 mode (disabling Metal 4 NAX
@@ -364,10 +386,43 @@ impl MetalContext {
         let device = MTLCreateSystemDefaultDevice().ok_or(BackendError::NoDevice)?;
         let device_name = device.name().to_string();
         let mut gpu_profile = GpuProfile::detect(&device, &device_name);
-        match max_tier {
-            Some(MetalTier::Metal3) => gpu_profile = gpu_profile.downgraded_to_metal3(),
+        let env_cap = std::env::var("TENSA_METAL_TIER").ok().and_then(|v| {
+            match v.to_ascii_lowercase().as_str() {
+                "metal2" | "2" => Some(MetalTier::Metal2),
+                "metal3" | "3" => Some(MetalTier::Metal3),
+                "metal4" | "4" | "4.0" => Some(MetalTier::Metal4),
+                "metal41" | "metal4.1" | "4.1" => Some(MetalTier::Metal41),
+                _ => None,
+            }
+        });
+        let effective_cap = match (max_tier, env_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mtl4 = if gpu_profile.tier >= MetalTier::Metal4
+            && effective_cap.is_none_or(|cap| cap >= MetalTier::Metal4)
+        {
+            Mtl4Runtime::try_create(&device)
+        } else {
+            None
+        };
+        if gpu_profile.tier == MetalTier::Metal4
+            && mtl4.is_some()
+            && effective_cap.is_none_or(|cap| cap >= MetalTier::Metal41)
+        {
+            // Upgrade logical tier to Metal41 on M5+ / Metal 4 runtime; `load_tiered_library`
+            // safely falls back from `metal41` -> `metal4` if the host OS is macOS 26.x.
+            gpu_profile.tier = MetalTier::Metal41;
+        }
+        match effective_cap {
             Some(MetalTier::Metal2) => gpu_profile = gpu_profile.downgraded_to_metal2(),
-            Some(MetalTier::Metal4) | None => {}
+            Some(MetalTier::Metal3) => gpu_profile = gpu_profile.downgraded_to_metal3(),
+            Some(MetalTier::Metal4) if gpu_profile.tier > MetalTier::Metal4 => {
+                gpu_profile.tier = MetalTier::Metal4;
+            }
+            Some(MetalTier::Metal4 | MetalTier::Metal41) | None => {}
         }
         let queue = device.newCommandQueue().ok_or_else(|| {
             BackendError::CreationFailed("newCommandQueue returned nil".to_owned())
@@ -379,6 +434,7 @@ impl MetalContext {
             device = %device_name,
             tier = gpu_profile.tier.as_str(),
             has_nax = gpu_profile.has_nax,
+            has_mtl4_runtime = mtl4.is_some(),
             has_native_bf16 = gpu_profile.has_native_bf16,
             is_wide_gpu = gpu_profile.is_wide_gpu,
             supports_residency_sets,
@@ -387,10 +443,18 @@ impl MetalContext {
         Ok(Self {
             device,
             queue,
+            mtl4,
             device_name,
             gpu_profile,
             supports_residency_sets,
         })
+    }
+
+    /// Whether the native Metal 4 command queue (`MTL4CommandQueue` + `MTL4ArgumentTable` +
+    /// `MTLSharedEvent` polling) is active on this context.
+    #[must_use]
+    pub const fn has_mtl4_runtime(&self) -> bool {
+        self.mtl4.is_some()
     }
 
     /// Detected hardware capability profile for this GPU.
@@ -446,20 +510,25 @@ impl MetalContext {
         })
     }
 
-    /// Loads the highest compatible tier from a [`TieredMetallib`] bundle (`Metal4` -> `Metal3`
-    /// -> `Metal2`), gracefully falling back if an OS or device rejects a higher tier.
+    /// Loads the highest compatible tier from a [`TieredMetallib`] bundle (`Metal41` -> `Metal4`
+    /// -> `Metal3` -> `Metal2`), gracefully falling back if an OS or device rejects a higher tier.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::Pipeline`] if all available tiers fail to load.
     pub fn load_tiered_library(&self, bundle: &TieredMetallib) -> Result<MetalLibrary> {
-        let mut candidates: Vec<(MetalTier, &[u8])> = Vec::with_capacity(3);
+        let mut candidates: Vec<(MetalTier, &[u8])> = Vec::with_capacity(4);
         if self.gpu_profile.tier == MetalTier::Metal2 {
             if let Some(m2) = bundle.metal2 {
                 candidates.push((MetalTier::Metal2, m2));
             }
             candidates.push((MetalTier::Metal3, bundle.metal3));
         } else {
+            if self.gpu_profile.tier >= MetalTier::Metal41
+                && let Some(m41) = bundle.metal41
+            {
+                candidates.push((MetalTier::Metal41, m41));
+            }
             if self.gpu_profile.tier >= MetalTier::Metal4
                 && let Some(m4) = bundle.metal4
             {
@@ -565,16 +634,19 @@ impl Backend for MetalContext {
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
-        MetalBuffer::alloc(&self.device, len_bytes, placement)
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
     }
 
     fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
         // Metal zero-initializes every new `MTLBuffer` allocation.
-        MetalBuffer::alloc(&self.device, len_bytes, placement)
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
     }
 
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
-        MetalBuffer::from_slice(&self.device, data)
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::from_slice(&self.device, data, tracker)
     }
 
     fn write_device_bytes_at(
@@ -618,7 +690,7 @@ impl Backend for MetalContext {
                 reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
             }
         })?;
-        let mut stage = MetalBuffer::alloc(&self.device, data.len(), Placement::Host)?;
+        let mut stage = MetalBuffer::alloc(&self.device, data.len(), Placement::Host, None)?;
         stage.as_mut_bytes()?.copy_from_slice(data);
         with_autoreleasepool(|| -> Result<()> {
             let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
@@ -694,7 +766,7 @@ impl Backend for MetalContext {
                 reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
             }
         })?;
-        let stage = MetalBuffer::alloc(&self.device, dst.len(), Placement::Host)?;
+        let stage = MetalBuffer::alloc(&self.device, dst.len(), Placement::Host, None)?;
         with_autoreleasepool(|| -> Result<()> {
             let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
                 BackendError::Execution("MTLCommandQueue::commandBuffer returned nil".to_owned())
@@ -731,7 +803,12 @@ impl Backend for MetalContext {
     }
 
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
-        CommandBatch::with_options(&self.queue, opts.concurrent, opts.caller_keeps_alive)
+        CommandBatch::with_options(
+            &self.queue,
+            self.mtl4.as_ref(),
+            opts.concurrent,
+            opts.caller_keeps_alive,
+        )
     }
 
     fn wire_buffers(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
@@ -746,6 +823,7 @@ impl Backend for MetalContext {
             return Ok(MetalResidencySet {
                 raw: None,
                 queue: self.queue.clone(),
+                mtl4_queue: None,
                 allocated_bytes: total_bytes,
                 buffer_count: buffers.len(),
             });
@@ -775,15 +853,24 @@ impl Backend for MetalContext {
         set.commit();
         set.requestResidency();
         self.queue.addResidencySet(&set);
+        let mtl4_queue = if let Some(rt) = &self.mtl4 {
+            let q4 = rt.queue_retained();
+            q4.addResidencySet(&set);
+            Some(q4)
+        } else {
+            None
+        };
         let allocated_bytes = set.allocatedSize();
         tracing::info!(
             buffers = buffers.len(),
             wired_mib = allocated_bytes / (1024 * 1024),
+            mtl4_attached = mtl4_queue.is_some(),
             "committed native Metal MTLResidencySet to command queue"
         );
         Ok(MetalResidencySet {
             raw: Some(set),
             queue: self.queue.clone(),
+            mtl4_queue,
             allocated_bytes,
             buffer_count: buffers.len(),
         })
