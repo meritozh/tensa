@@ -740,3 +740,81 @@ pub struct QsaKvQ8Params {
 }
 
 const _: () = assert!(std::mem::size_of::<QsaKvQ8Params>() == 24);
+
+/// Uniform parameters for exact ancestor-incremental tree penalty adjustment
+/// (`logits_apply_tree_delta_penalties_native`, `clade:DES-478` V5-P1).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TreeDeltaPenaltyParams {
+    /// Active tree width `W <= 8`.
+    pub width: u32,
+    /// Active vocabulary size `V`.
+    pub v: u32,
+    /// Repetition penalty (`1.0` = disabled).
+    pub rep_penalty: f32,
+    /// Presence penalty (`0.0` = disabled).
+    pub presence_penalty: f32,
+    /// Frequency penalty (`0.0` = disabled).
+    pub frequency_penalty: f32,
+    /// Padding to 32-byte alignment.
+    pub _pad0: u32,
+    /// Padding to 32-byte alignment.
+    pub _pad1: u32,
+    /// Padding to 32-byte alignment.
+    pub _pad2: u32,
+    /// Parent index for each tree node (`-1` for root node 0).
+    pub parent: [i32; 8],
+    /// Compact vocabulary token ID for each tree node (`u32::MAX` if unmapped).
+    pub verify_toks: [u32; 8],
+    /// History frequency of `verify_toks[i]` BEFORE the current verify round.
+    pub prior_counts: [u32; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<TreeDeltaPenaltyParams>() == 128);
+
+/// Uniform parameters for dynamic LoRA hot-mount inference (`lora_project_a_bf16_native` +
+/// `lora_add_b_bf16_native`, `clade:DES-478` V5-P4).
+///
+/// Supports both standalone projections (`col_offset = 0`, `out_dim = out_stride`) and sub-slices
+/// of fused projections (`q_proj`/`k_proj`/`v_proj` inside `qsa.in_proj`, or `gate_proj`/`up_proj`
+/// inside `shared_gate_up`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoraParams {
+    /// Sequence / batch row count `S`.
+    pub s: u32,
+    /// Input width `K`.
+    pub in_dim: u32,
+    /// Low-rank bottleneck `R` (`>= 1`).
+    pub rank: u32,
+    /// Adapter output width `N` (`col_offset + out_dim <= out_stride`).
+    pub out_dim: u32,
+    /// Row stride of destination tensor `y` (`[S, out_stride]`).
+    pub out_stride: u32,
+    /// Column offset inside each destination row of `y`.
+    pub col_offset: u32,
+    /// Scaling factor (`lora_alpha / rank`).
+    pub scale: f32,
+    /// Alignment padding to 32 bytes.
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<LoraParams>() == 32);
+
+/// Uniform parameters for V5-P5 2-Pass Split-KV FlashDecoding QSA decode kernels
+/// (`qsa_dense_sdpa_splitkv_s1_native`, `qsa_indexed_sdpa_splitkv_s1_native`,
+/// `qsa_sdpa_splitkv_reduce_gated_native`, `clade:DES-478` V5-P5).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaSplitKvParams {
+    /// Core QSA attention parameters (`52` bytes).
+    pub base: QsaParams,
+    /// Selected token count `sel_k` for sparse indexed split-KV (`0` for dense).
+    pub sel_k: u32,
+    /// Number of KV-time splits dispatched along `grid.x` (`2..=8`).
+    pub num_splits: u32,
+    /// Stride in `f32` elements per `(s, hq, split)` partial record (`D + 2`, e.g. `258`).
+    pub split_stride: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<QsaSplitKvParams>() == 64);

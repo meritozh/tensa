@@ -12,7 +12,7 @@ use std::{
     ops::ControlFlow,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -25,7 +25,8 @@ use qwen4_rs_backend::{
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
     Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet,
-    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, should_requantize_shared_tensor,
+    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
+    should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -39,11 +40,16 @@ pub(crate) struct DFlashLeviathanViews<'a, B: Backend> {
     pub(crate) sparse_m: u32,
 }
 
-/// Views for exact GPU lossless stochastic multi-branch tree verification (`W <= 8`,
-/// `clade:DES-477` V4-P2).
+/// Views for exact GPU lossless multi-branch tree verification (`W <= 8`,
+/// `clade:DES-477` V4-P2, `clade:DES-478` V5-P1 with optional per-node grammar bitmasks and
+/// exact ancestor-incremental history penalties).
 pub(crate) struct DFlashTreeSampleViews<'a, B: Backend> {
     pub(crate) slot_descs: B::View<'a>,
     pub(crate) params: SpecTreeSampleW8,
+    /// Optional per-node grammar masks `(flattened [W, mask_words], mask_words, row_mask_bits)`.
+    pub(crate) tree_masks: Option<(B::View<'a>, u32, u8)>,
+    /// Optional exact ancestor-incremental penalty descriptor for nodes `1..W`.
+    pub(crate) tree_delta_penalties: Option<TreeDeltaPenaltyParams>,
 }
 
 /// Deferred target-cache commit/rollback carried between consecutive DFlash2 verify rounds
@@ -74,6 +80,7 @@ use crate::{
     expert_cache::{
         ExpertCacheStats, ExpertSlabCache, LayerExpertDiskLayout, expert_cache_mib_from_env,
     },
+    lora::{LoraAdapter, LoraBoundSlice, LoraProjectionHook, LoraTargetModule, lora_dir_from_env},
     mtp::{
         GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats, matched_draft_len,
@@ -332,6 +339,44 @@ pub(crate) struct Gdn<B: Backend> {
     pub(crate) dt_bias: B::Buffer,
     pub(crate) norm_w: B::Buffer,
     pub(crate) out_proj: LinearWeight<B>,
+    pub(crate) lora_in: Option<Arc<LoraProjectionHook<B>>>,
+    pub(crate) lora_out: Option<Arc<LoraProjectionHook<B>>>,
+}
+
+impl<B: Backend> Gdn<B> {
+    #[inline]
+    pub(crate) fn encode_in_proj(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        s: u32,
+    ) -> Result<()> {
+        self.in_proj.encode_matmul(pipes, batch, x, y, s)?;
+        if let Some(hook) = &self.lora_in {
+            batch.barrier()?;
+            hook.encode_apply(pipes, batch, x, y, s, self.in_proj.out_dim())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn encode_out_proj(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        s: u32,
+    ) -> Result<()> {
+        self.out_proj.encode_matmul(pipes, batch, x, y, s)?;
+        if let Some(hook) = &self.lora_out {
+            batch.barrier()?;
+            hook.encode_apply(pipes, batch, x, y, s, self.out_proj.out_dim())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -343,6 +388,44 @@ pub(crate) struct Qsa<B: Backend> {
     pub(crate) idx_q_norm: B::Buffer,
     pub(crate) idx_k_norm: B::Buffer,
     pub(crate) o_proj: LinearWeight<B>,
+    pub(crate) lora_in: Option<Arc<LoraProjectionHook<B>>>,
+    pub(crate) lora_o: Option<Arc<LoraProjectionHook<B>>>,
+}
+
+impl<B: Backend> Qsa<B> {
+    #[inline]
+    pub(crate) fn encode_in_proj(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        s: u32,
+    ) -> Result<()> {
+        self.in_proj.encode_matmul(pipes, batch, x, y, s)?;
+        if let Some(hook) = &self.lora_in {
+            batch.barrier()?;
+            hook.encode_apply(pipes, batch, x, y, s, self.in_proj.out_dim())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn encode_o_proj(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        s: u32,
+    ) -> Result<()> {
+        self.o_proj.encode_matmul(pipes, batch, x, y, s)?;
+        if let Some(hook) = &self.lora_o {
+            batch.barrier()?;
+            hook.encode_apply(pipes, batch, x, y, s, self.o_proj.out_dim())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -352,18 +435,59 @@ pub(crate) enum Mixer<B: Backend> {
 }
 
 #[derive(Debug)]
+pub(crate) struct ResidentPleBuffers<B: Backend> {
+    pub(crate) mults: B::Buffer,
+    pub(crate) head_sizes: B::Buffer,
+    pub(crate) head_row_offs: B::Buffer,
+    pub(crate) table_w: B::Buffer,
+    pub(crate) table_s: B::Buffer,
+    pub(crate) table_b: B::Buffer,
+    pub(crate) _residency: Option<B::Residency>,
+}
+
+pub(crate) enum PleTableRef<'a, B: Backend> {
+    Resident(&'a ResidentPleBuffers<B>),
+    Disk(&'a DiskPleTable<B>),
+}
+
+#[derive(Debug)]
 pub(crate) enum PleTable<B: Backend> {
     /// Full GPU-resident concatenated Layer-1 PLE n-gram table (default; ~12.23 GiB at 4-bit).
-    Resident {
-        mults: B::Buffer,
-        head_sizes: B::Buffer,
-        head_row_offs: B::Buffer,
-        table_w: B::Buffer,
-        table_s: B::Buffer,
-        table_b: B::Buffer,
-    },
+    Resident(ResidentPleBuffers<B>),
     /// Zero-GPU-resident on-disk `pread` PLE table (`TENSA_PLE_DISK=1` / `--ple-disk`).
     Disk(DiskPleTable<B>),
+    /// Fast cold-start progressive PLE (`TENSA_PLE_PROGRESSIVE=1`, `clade:DES-478` V5-P3):
+    /// serves immediately via `DiskPleTable + HotPleRowCache` (<10 ms load) while a background
+    /// thread streams the full 12.2 GiB PLE table into GPU memory and swaps atomically via
+    /// `OnceLock` once ready!
+    Progressive {
+        disk: DiskPleTable<B>,
+        resident: Arc<OnceLock<ResidentPleBuffers<B>>>,
+        _loader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    },
+}
+
+impl<B: Backend> PleTable<B> {
+    #[inline]
+    pub(crate) fn active_ref(&self) -> PleTableRef<'_, B> {
+        match self {
+            Self::Resident(r) => PleTableRef::Resident(r),
+            Self::Disk(d) => PleTableRef::Disk(d),
+            Self::Progressive { disk, resident, .. } => match resident.get() {
+                Some(r) => PleTableRef::Resident(r),
+                None => PleTableRef::Disk(disk),
+            },
+        }
+    }
+}
+
+fn ple_progressive_from_env() -> bool {
+    std::env::var("TENSA_PLE_PROGRESSIVE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -388,6 +512,44 @@ pub(crate) struct Moe<B: Backend> {
     pub(crate) shared_gate_up: LinearWeight<B>,
     pub(crate) shared_down: LinearWeight<B>,
     pub(crate) shared_gate: QuantWeight<B>,
+    pub(crate) lora_shared_gate_up: Option<Arc<LoraProjectionHook<B>>>,
+    pub(crate) lora_shared_down: Option<Arc<LoraProjectionHook<B>>>,
+}
+
+impl<B: Backend> Moe<B> {
+    #[inline]
+    pub(crate) fn encode_shared_gate_up(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        s: u32,
+    ) -> Result<()> {
+        self.shared_gate_up.encode_matmul(pipes, batch, x, y, s)?;
+        if let Some(hook) = &self.lora_shared_gate_up {
+            batch.barrier()?;
+            hook.encode_apply(pipes, batch, x, y, s, self.shared_gate_up.out_dim())?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn encode_shared_down(
+        &self,
+        pipes: &Qwen4Kernels<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        s: u32,
+    ) -> Result<()> {
+        self.shared_down.encode_matmul(pipes, batch, x, y, s)?;
+        if let Some(hook) = &self.lora_shared_down {
+            batch.barrier()?;
+            hook.encode_apply(pipes, batch, x, y, s, self.shared_down.out_dim())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -833,6 +995,7 @@ pub struct Qwen4Model<B: Backend> {
     kv_snapshot_dir: std::path::PathBuf,
     snapshot_fingerprint: ModelFingerprint,
     expert_cache: Option<Arc<ExpertSlabCache<B>>>,
+    lora_adapter: Option<Arc<LoraAdapter<B>>>,
     _residency: Option<B::Residency>,
 }
 
@@ -947,7 +1110,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             let lp = format!("{root_pfx}layers.{i}");
             let ple = if let Some(ple_idx) = tc.ple_index_for_layer(i) {
                 Some(load_ple(
-                    &*ctx,
+                    &ctx,
                     &pipes,
                     &repo,
                     &format!("{lp}.ple"),
@@ -1721,14 +1884,15 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             }
             for l in &layers {
                 if let Some(p) = &l.ple {
-                    if let PleTable::Resident {
+                    if let PleTable::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } = &p.table
+                        ..
+                    }) = &p.table
                     {
                         bufs.push(mults);
                         bufs.push(head_sizes);
@@ -1791,13 +1955,13 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 .find_map(|l| l.ple.as_ref())
                 .map_or((0, 0), |p| {
                     let bytes = match &p.table {
-                        PleTable::Resident {
+                        PleTable::Resident(ResidentPleBuffers {
                             table_w,
                             table_s,
                             table_b,
                             ..
-                        } => table_w.len_bytes() + table_s.len_bytes() + table_b.len_bytes(),
-                        PleTable::Disk(_) => 0,
+                        }) => table_w.len_bytes() + table_s.len_bytes() + table_b.len_bytes(),
+                        PleTable::Disk(_) | PleTable::Progressive { .. } => 0,
                     };
                     (p.bits, bytes / (1024 * 1024))
                 });
@@ -1901,7 +2065,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             "loaded 40-layer Qwen4Model"
         );
 
-        Ok(Self {
+        let mut model = Self {
             ctx,
             pipes,
             config,
@@ -1922,8 +2086,18 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             kv_snapshot_dir,
             snapshot_fingerprint,
             expert_cache,
+            lora_adapter: None,
             _residency: residency,
-        })
+        };
+        if let Some(lora_dir) = opts.lora_dir.clone().or_else(lora_dir_from_env) {
+            let mounted = model.load_lora_dir(&lora_dir)?;
+            tracing::info!(
+                lora_dir = %lora_dir.display(),
+                mounted_slices = mounted,
+                "hot-mounted LoRA adapter at load time"
+            );
+        }
+        Ok(model)
     }
 }
 
@@ -1932,6 +2106,215 @@ impl<B: Backend> Qwen4Model<B> {
     #[must_use]
     pub fn dflash2(&self) -> Option<&DFlash2Model<B>> {
         self.dflash2.as_deref()
+    }
+
+    /// Returns the active hot-mounted LoRA adapter name, if any (`clade:DES-478` V5-P4).
+    #[must_use]
+    pub fn active_lora_name(&self) -> Option<&str> {
+        self.lora_adapter.as_deref().map(|a| a.name.as_str())
+    }
+
+    /// Loads a PEFT / `tensa train` LoRA directory (`adapter_config.json` +
+    /// `adapter_model.safetensors`) onto GPU and hot-mounts it onto this model without touching
+    /// the 4-bit base weights or rebuilding `MTLResidencySet`.
+    ///
+    /// Returns the number of mounted LoRA projection slices.
+    ///
+    /// # Errors
+    ///
+    /// Propagates file/safetensors errors or dimension mismatches against the target model.
+    pub fn load_lora_dir(&mut self, dir: &Path) -> Result<usize> {
+        let adapter = Arc::new(LoraAdapter::from_dir(self.ctx.as_ref(), dir)?);
+        self.attach_lora_adapter(adapter)
+    }
+
+    /// Hot-mounts a preloaded [`LoraAdapter`] onto matching QSA/GDN/Shared-MLP projections.
+    /// Replaces any previously mounted adapter atomically; base 4-bit weights are untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidConfig`] if backend LoRA kernels are unavailable or if any
+    /// adapter slice exceeds the target projection's input/output dimensions.
+    pub fn attach_lora_adapter(&mut self, adapter: Arc<LoraAdapter<B>>) -> Result<usize> {
+        if !self.pipes.has_lora() {
+            return Err(EngineError::InvalidConfig(
+                "LoRA GPU kernels are unavailable on this backend".to_owned(),
+            ));
+        }
+        self.detach_lora_adapter();
+        let d = self.config.text_config.hidden_size;
+        let shared_inter = self.config.text_config.shared_expert_intermediate_size;
+        let mut mounted = 0_usize;
+
+        for (li, layer) in self.layers.iter_mut().enumerate() {
+            match &mut layer.mixer {
+                Mixer::Qsa(qsa) => {
+                    let mut in_slices = Vec::new();
+                    let in_stride = qsa.in_proj.out_dim();
+                    for (target, col_off) in [
+                        (LoraTargetModule::QsaInProj, 0_u32),
+                        (LoraTargetModule::QsaQ, 0_u32),
+                        (LoraTargetModule::QsaK, qsa.splits[0]),
+                        (LoraTargetModule::QsaV, qsa.splits[1]),
+                    ] {
+                        if let Some(pair) = adapter.pairs.get(&(li, target)) {
+                            if pair.in_dim != d || col_off.saturating_add(pair.out_dim) > in_stride
+                            {
+                                return Err(EngineError::InvalidConfig(format!(
+                                    "layer {li} {target:?} LoRA shape ({}, {}) incompatible with \
+                                     qsa.in_proj ({d}, {in_stride}) at offset {col_off}",
+                                    pair.in_dim, pair.out_dim
+                                )));
+                            }
+                            in_slices.push(LoraBoundSlice {
+                                pair: pair.clone(),
+                                col_offset: col_off,
+                            });
+                            mounted += 1;
+                        }
+                    }
+                    if !in_slices.is_empty() {
+                        qsa.lora_in = Some(Arc::new(LoraProjectionHook {
+                            slices: in_slices,
+                            mid_buf: adapter.mid_buf.clone(),
+                        }));
+                    }
+                    if let Some(pair) = adapter.pairs.get(&(li, LoraTargetModule::QsaO)) {
+                        let o_in = self.config.text_config.num_attention_heads
+                            * self.config.text_config.head_dim;
+                        if pair.in_dim != o_in || pair.out_dim > qsa.o_proj.out_dim() {
+                            return Err(EngineError::InvalidConfig(format!(
+                                "layer {li} QsaO LoRA shape ({}, {}) incompatible with qsa.o_proj \
+                                 ({o_in}, {})",
+                                pair.in_dim,
+                                pair.out_dim,
+                                qsa.o_proj.out_dim()
+                            )));
+                        }
+                        qsa.lora_o = Some(Arc::new(LoraProjectionHook {
+                            slices: vec![LoraBoundSlice {
+                                pair: pair.clone(),
+                                col_offset: 0,
+                            }],
+                            mid_buf: adapter.mid_buf.clone(),
+                        }));
+                        mounted += 1;
+                    }
+                }
+                Mixer::Gdn(gdn) => {
+                    if let Some(pair) = adapter.pairs.get(&(li, LoraTargetModule::GdnInProj)) {
+                        if pair.in_dim != d || pair.out_dim > gdn.in_proj.out_dim() {
+                            return Err(EngineError::InvalidConfig(format!(
+                                "layer {li} GdnInProj LoRA shape ({}, {}) incompatible with \
+                                 gdn.in_proj ({d}, {})",
+                                pair.in_dim,
+                                pair.out_dim,
+                                gdn.in_proj.out_dim()
+                            )));
+                        }
+                        gdn.lora_in = Some(Arc::new(LoraProjectionHook {
+                            slices: vec![LoraBoundSlice {
+                                pair: pair.clone(),
+                                col_offset: 0,
+                            }],
+                            mid_buf: adapter.mid_buf.clone(),
+                        }));
+                        mounted += 1;
+                    }
+                    if let Some(pair) = adapter.pairs.get(&(li, LoraTargetModule::GdnOutProj)) {
+                        let gdn_o_in = self.config.text_config.linear_num_value_heads
+                            * self.config.text_config.linear_value_head_dim;
+                        if pair.in_dim != gdn_o_in || pair.out_dim > gdn.out_proj.out_dim() {
+                            return Err(EngineError::InvalidConfig(format!(
+                                "layer {li} GdnOutProj LoRA shape ({}, {}) incompatible with \
+                                 gdn.out_proj ({gdn_o_in}, {})",
+                                pair.in_dim,
+                                pair.out_dim,
+                                gdn.out_proj.out_dim()
+                            )));
+                        }
+                        gdn.lora_out = Some(Arc::new(LoraProjectionHook {
+                            slices: vec![LoraBoundSlice {
+                                pair: pair.clone(),
+                                col_offset: 0,
+                            }],
+                            mid_buf: adapter.mid_buf.clone(),
+                        }));
+                        mounted += 1;
+                    }
+                }
+            }
+
+            let mut sh_gu_slices = Vec::new();
+            let sh_gu_stride = layer.mlp.shared_gate_up.out_dim();
+            for (target, col_off) in [
+                (LoraTargetModule::SharedGate, 0_u32),
+                (LoraTargetModule::SharedUp, shared_inter),
+            ] {
+                if let Some(pair) = adapter.pairs.get(&(li, target)) {
+                    if pair.in_dim != d || col_off.saturating_add(pair.out_dim) > sh_gu_stride {
+                        return Err(EngineError::InvalidConfig(format!(
+                            "layer {li} {target:?} LoRA shape ({}, {}) incompatible with \
+                             shared_gate_up ({d}, {sh_gu_stride}) at offset {col_off}",
+                            pair.in_dim, pair.out_dim
+                        )));
+                    }
+                    sh_gu_slices.push(LoraBoundSlice {
+                        pair: pair.clone(),
+                        col_offset: col_off,
+                    });
+                    mounted += 1;
+                }
+            }
+            if !sh_gu_slices.is_empty() {
+                layer.mlp.lora_shared_gate_up = Some(Arc::new(LoraProjectionHook {
+                    slices: sh_gu_slices,
+                    mid_buf: adapter.mid_buf.clone(),
+                }));
+            }
+            if let Some(pair) = adapter.pairs.get(&(li, LoraTargetModule::SharedDown)) {
+                if pair.in_dim != shared_inter || pair.out_dim > layer.mlp.shared_down.out_dim() {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "layer {li} SharedDown LoRA shape ({}, {}) incompatible with shared_down \
+                         ({shared_inter}, {})",
+                        pair.in_dim,
+                        pair.out_dim,
+                        layer.mlp.shared_down.out_dim()
+                    )));
+                }
+                layer.mlp.lora_shared_down = Some(Arc::new(LoraProjectionHook {
+                    slices: vec![LoraBoundSlice {
+                        pair: pair.clone(),
+                        col_offset: 0,
+                    }],
+                    mid_buf: adapter.mid_buf.clone(),
+                }));
+                mounted += 1;
+            }
+        }
+
+        self.lora_adapter = Some(adapter);
+        Ok(mounted)
+    }
+
+    /// Detaches any mounted LoRA adapter, restoring bit-identical base model forward execution
+    /// with zero GPU launches or barriers.
+    pub fn detach_lora_adapter(&mut self) {
+        for layer in &mut self.layers {
+            match &mut layer.mixer {
+                Mixer::Qsa(qsa) => {
+                    qsa.lora_in = None;
+                    qsa.lora_o = None;
+                }
+                Mixer::Gdn(gdn) => {
+                    gdn.lora_in = None;
+                    gdn.lora_out = None;
+                }
+            }
+            layer.mlp.lora_shared_gate_up = None;
+            layer.mlp.lora_shared_down = None;
+        }
+        self.lora_adapter = None;
     }
 
     /// Extracts one dequantized FP32 embedding vector `[hidden_size]` for `token_id`.
@@ -1986,9 +2369,12 @@ impl<B: Backend> Qwen4Model<B> {
     /// (`TENSA_PLE_DISK=1` / `--ple-disk`) instead of resident in GPU memory.
     #[must_use]
     pub fn has_disk_ple(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|l| matches!(l.ple.as_ref().map(|p| &p.table), Some(PleTable::Disk(_))))
+        self.layers.iter().any(|l| {
+            matches!(
+                l.ple.as_ref().map(|p| p.table.active_ref()),
+                Some(PleTableRef::Disk(_))
+            )
+        })
     }
 
     /// Returns `true` when routed MoE experts are served through the bounded SLRU slab cache.
@@ -2117,6 +2503,16 @@ impl<B: Backend> Qwen4Model<B> {
     #[inline]
     fn vocab_c2o(&self) -> Option<B::View<'_>> {
         self.vocab_map.as_ref().map(|m| m.compact_to_orig.view())
+    }
+
+    /// Maps an original full-vocabulary token ID to its compact active-vocabulary index (or
+    /// returns `Some(orig)` when no vocabulary filter is active).
+    #[must_use]
+    pub(crate) fn orig_to_compact_id(&self, orig: u32) -> Option<u32> {
+        match &self.vocab_map {
+            Some(vm) => vm.orig_to_compact(orig),
+            None => (orig < self.active_vocab()).then_some(orig),
+        }
     }
 
     /// Builds GPU penalty `(tok_ids, tok_counts, unique_n)` buffers, automatically remapping
@@ -3591,15 +3987,16 @@ impl<B: Backend> Qwen4Model<B> {
                         st_v.subslice(mtp_ws.ple_ver0_offs[li], b * PLE_SLOT_DESC_BYTES)?;
                     let ple1_v =
                         st_v.subslice(mtp_ws.ple_ver1_offs[li], b * PLE_SLOT_DESC_BYTES)?;
-                    match &ple.table {
-                        PleTable::Resident {
+                    match ple.table.active_ref() {
+                        PleTableRef::Resident(ResidentPleBuffers {
                             mults,
                             head_sizes,
                             head_row_offs,
                             table_w,
                             table_s,
                             table_b,
-                        } => {
+                            ..
+                        }) => {
                             self.pipes.ple_hash_lookup_batched(
                                 &mut batch,
                                 ple0_v,
@@ -3628,7 +4025,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 ple_hash_p,
                             )?;
                         }
-                        PleTable::Disk(disk) => {
+                        PleTableRef::Disk(disk) => {
                             let d_elems = d as usize;
                             disk.encode_lookup_segments(
                                 &*self.ctx,
@@ -3779,13 +4176,7 @@ impl<B: Backend> Qwen4Model<B> {
                 match &layer.mixer {
                     Mixer::Gdn(gdn) => {
                         let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
-                        gdn.in_proj.encode_matmul(
-                            &self.pipes,
-                            &mut batch,
-                            mixed_v,
-                            in_proj_v,
-                            s2_u32,
-                        )?;
+                        gdn.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, s2_u32)?;
                         batch.barrier()?;
                         let gdn_p = GdnParams {
                             s: b_u32,
@@ -3883,7 +4274,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                             batch.barrier()?;
                         }
-                        gdn.out_proj.encode_matmul(
+                        gdn.encode_out_proj(
                             &self.pipes,
                             &mut batch,
                             attn_gated_v,
@@ -3893,13 +4284,7 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.barrier()?;
                     }
                     Mixer::Qsa(qsa) => {
-                        qsa.in_proj.encode_matmul(
-                            &self.pipes,
-                            &mut batch,
-                            mixed_v,
-                            in_proj_v,
-                            s2_u32,
-                        )?;
+                        qsa.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, s2_u32)?;
                         batch.barrier()?;
                         let qsa_slots_v =
                             st_v.subslice(mtp_ws.qsa_ver2_offs[li], 2 * b * QSA_SLOT_DESC_BYTES)?;
@@ -3937,7 +4322,7 @@ impl<B: Backend> Qwen4Model<B> {
                             qsa_p,
                         )?;
                         batch.barrier()?;
-                        qsa.o_proj.encode_matmul(
+                        qsa.encode_o_proj(
                             &self.pipes,
                             &mut batch,
                             attn_gated_v,
@@ -5526,15 +5911,16 @@ impl<B: Backend> Qwen4Model<B> {
                         mtp_ws.ple_ver1_offs[li],
                         mtp_ws.ple_ver2_offs[li],
                     ];
-                    match &ple.table {
-                        PleTable::Resident {
+                    match ple.table.active_ref() {
+                        PleTableRef::Resident(ResidentPleBuffers {
                             mults,
                             head_sizes,
                             head_row_offs,
                             table_w,
                             table_s,
                             table_b,
-                        } => {
+                            ..
+                        }) => {
                             for (seg, &poff) in ple_offs.iter().enumerate() {
                                 let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
                                 self.pipes.ple_hash_lookup_batched(
@@ -5553,7 +5939,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 batch.barrier()?;
                             }
                         }
-                        PleTable::Disk(disk) => {
+                        PleTableRef::Disk(disk) => {
                             let d_elems = d as usize;
                             disk.encode_lookup_segments(
                                 &*self.ctx,
@@ -5722,13 +6108,7 @@ impl<B: Backend> Qwen4Model<B> {
                 match &layer.mixer {
                     Mixer::Gdn(gdn) => {
                         let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
-                        gdn.in_proj.encode_matmul(
-                            &self.pipes,
-                            &mut batch,
-                            mixed_v,
-                            in_proj_v,
-                            s3_u32,
-                        )?;
+                        gdn.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, s3_u32)?;
                         batch.barrier()?;
                         let gdn_p = GdnParams {
                             s: b_u32,
@@ -5819,7 +6199,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                             batch.barrier()?;
                         }
-                        gdn.out_proj.encode_matmul(
+                        gdn.encode_out_proj(
                             &self.pipes,
                             &mut batch,
                             attn_gated_v,
@@ -5829,13 +6209,7 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.barrier()?;
                     }
                     Mixer::Qsa(qsa) => {
-                        qsa.in_proj.encode_matmul(
-                            &self.pipes,
-                            &mut batch,
-                            mixed_v,
-                            in_proj_v,
-                            s3_u32,
-                        )?;
+                        qsa.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, s3_u32)?;
                         batch.barrier()?;
                         let qsa_slots_v =
                             st_v.subslice(mtp_ws.qsa_ver3_offs[li], 3 * b * QSA_SLOT_DESC_BYTES)?;
@@ -5873,7 +6247,7 @@ impl<B: Backend> Qwen4Model<B> {
                             qsa_p,
                         )?;
                         batch.barrier()?;
-                        qsa.o_proj.encode_matmul(
+                        qsa.encode_o_proj(
                             &self.pipes,
                             &mut batch,
                             attn_gated_v,
@@ -7484,15 +7858,16 @@ impl<B: Backend> Qwen4Model<B> {
                         mtp_ws.ple_ver2_offs[li],
                         mtp_ws.ple_ver3_offs[li],
                     ];
-                    match &ple.table {
-                        PleTable::Resident {
+                    match ple.table.active_ref() {
+                        PleTableRef::Resident(ResidentPleBuffers {
                             mults,
                             head_sizes,
                             head_row_offs,
                             table_w,
                             table_s,
                             table_b,
-                        } => {
+                            ..
+                        }) => {
                             for (seg, &poff) in ple_offs.iter().enumerate() {
                                 let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
                                 self.pipes.ple_hash_lookup_batched(
@@ -7511,7 +7886,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 batch.barrier()?;
                             }
                         }
-                        PleTable::Disk(disk) => {
+                        PleTableRef::Disk(disk) => {
                             let d_elems = d as usize;
                             disk.encode_lookup_segments(
                                 &*self.ctx,
@@ -7671,13 +8046,7 @@ impl<B: Backend> Qwen4Model<B> {
 
                 match &layer.mixer {
                     Mixer::Gdn(gdn) => {
-                        gdn.in_proj.encode_matmul(
-                            &self.pipes,
-                            &mut batch,
-                            mixed_v,
-                            in_proj_v,
-                            s4_u32,
-                        )?;
+                        gdn.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, s4_u32)?;
                         batch.barrier()?;
                         let gdn_p = GdnParams {
                             s: b_u32,
@@ -7719,7 +8088,7 @@ impl<B: Backend> Qwen4Model<B> {
                             self.gdn_state_dtype.storage_mode(),
                         )?;
                         batch.barrier()?;
-                        gdn.out_proj.encode_matmul(
+                        gdn.encode_out_proj(
                             &self.pipes,
                             &mut batch,
                             attn_gated_v,
@@ -7729,13 +8098,7 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.barrier()?;
                     }
                     Mixer::Qsa(qsa) => {
-                        qsa.in_proj.encode_matmul(
-                            &self.pipes,
-                            &mut batch,
-                            mixed_v,
-                            in_proj_v,
-                            s4_u32,
-                        )?;
+                        qsa.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, s4_u32)?;
                         batch.barrier()?;
                         let qsa_slots_v =
                             st_v.subslice(mtp_ws.qsa_ver4_offs[li], 4 * b * QSA_SLOT_DESC_BYTES)?;
@@ -7773,7 +8136,7 @@ impl<B: Backend> Qwen4Model<B> {
                             qsa_p,
                         )?;
                         batch.barrier()?;
-                        qsa.o_proj.encode_matmul(
+                        qsa.encode_o_proj(
                             &self.pipes,
                             &mut batch,
                             attn_gated_v,
@@ -8774,15 +9137,16 @@ impl<B: Backend> Qwen4Model<B> {
                 let ple_val_v = a.view(prefill_scratch.ple_val)?;
                 let ple_gated_v = a.view(prefill_scratch.ple_gated)?;
                 let ple_cin_v = a.view(prefill_scratch.ple_conv_in)?;
-                match &ple.table {
-                    PleTable::Resident {
+                match ple.table.active_ref() {
+                    PleTableRef::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } => {
+                        ..
+                    }) => {
                         for (pi, cache) in caches.iter().enumerate() {
                             let LayerCache::DeltaNet {
                                 ple_ngram_tail: Some(ple_nt),
@@ -8826,7 +9190,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                         }
                     }
-                    PleTable::Disk(disk) => {
+                    PleTableRef::Disk(disk) => {
                         let d_elems = d as usize;
                         disk.encode_lookup_segments(
                             &*self.ctx,
@@ -8978,13 +9342,7 @@ impl<B: Backend> Qwen4Model<B> {
             match &layer.mixer {
                 Mixer::Gdn(gdn) => {
                     let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
-                    gdn.in_proj.encode_matmul(
-                        &self.pipes,
-                        &mut batch,
-                        mixed_v,
-                        in_proj_v,
-                        total_s,
-                    )?;
+                    gdn.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, total_s)?;
                     batch.barrier()?;
                     if let Some(gdn_descs) = gdn_descs_buf {
                         // Mega-Fused Varlen Batched GDN Prefill (`clade:RFC-132`): replaces 2*B
@@ -9163,7 +9521,7 @@ impl<B: Backend> Qwen4Model<B> {
                         )?;
                         batch.barrier()?;
                     }
-                    gdn.out_proj.encode_matmul(
+                    gdn.encode_out_proj(
                         &self.pipes,
                         &mut batch,
                         attn_gated_v,
@@ -9174,13 +9532,7 @@ impl<B: Backend> Qwen4Model<B> {
                 }
                 Mixer::Qsa(qsa) => {
                     let in_stride_bytes = (qsa.in_proj.out_dim() as usize) * 2;
-                    qsa.in_proj.encode_matmul(
-                        &self.pipes,
-                        &mut batch,
-                        mixed_v,
-                        in_proj_v,
-                        total_s,
-                    )?;
+                    qsa.encode_in_proj(&self.pipes, &mut batch, mixed_v, in_proj_v, total_s)?;
                     batch.barrier()?;
                     // Concurrent per-prompt QSA indexer update + QK RoPE KV write + dense SDPA
                     for (pi, cache) in caches.iter_mut().enumerate() {
@@ -9253,13 +9605,7 @@ impl<B: Backend> Qwen4Model<B> {
                         *offset = new_off;
                     }
                     batch.barrier()?;
-                    qsa.o_proj.encode_matmul(
-                        &self.pipes,
-                        &mut batch,
-                        attn_gated_v,
-                        block_out_v,
-                        total_s,
-                    )?;
+                    qsa.encode_o_proj(&self.pipes, &mut batch, attn_gated_v, block_out_v, total_s)?;
                     batch.barrier()?;
                 }
             }
@@ -10154,15 +10500,16 @@ impl<B: Backend> Qwen4Model<B> {
                     _pad1: 0,
                 };
                 // Batched or concurrent per-slot `ple_hash_lookup` (or zero-VRAM on-disk `pread`)
-                match &ple.table {
-                    PleTable::Resident {
+                match ple.table.active_ref() {
+                    PleTableRef::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } => {
+                        ..
+                    }) => {
                         if let Some((st_v, _, ple_offs)) = slot_table {
                             let ple_slots_v =
                                 st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
@@ -10210,7 +10557,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                     }
-                    PleTable::Disk(disk) => {
+                    PleTableRef::Disk(disk) => {
                         let d_elems = d as usize;
                         disk.encode_lookup_segments(
                             &*self.ctx,
@@ -10384,8 +10731,7 @@ impl<B: Backend> Qwen4Model<B> {
                         eps: tc.rms_norm_eps,
                     };
                     // Batched `gdn.in_proj` (`s = B`)
-                    gdn.in_proj
-                        .encode_matmul(&self.pipes, batch, mixed_v, in_proj_v, s)?;
+                    gdn.encode_in_proj(&self.pipes, batch, mixed_v, in_proj_v, s)?;
                     batch.barrier()?;
 
                     // Stage 1 & 2(+3): mega-fused single-launch `gdn_fused_step_batched` on SM80+
@@ -10543,8 +10889,7 @@ impl<B: Backend> Qwen4Model<B> {
                     }
 
                     // Batched `gdn.out_proj` (`s = B`)
-                    gdn.out_proj
-                        .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
+                    gdn.encode_out_proj(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
                 Mixer::Qsa(qsa) => {
@@ -10554,8 +10899,7 @@ impl<B: Backend> Qwen4Model<B> {
                     let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
                     // Batched `qsa.in_proj` (`s = B`)
-                    qsa.in_proj
-                        .encode_matmul(&self.pipes, batch, mixed_v, in_proj_v, s)?;
+                    qsa.encode_in_proj(&self.pipes, batch, mixed_v, in_proj_v, s)?;
                     batch.barrier()?;
 
                     // Collect per-slot QSA params and determine which slots use sparse indexing.
@@ -10809,8 +11153,7 @@ impl<B: Backend> Qwen4Model<B> {
                     }
 
                     // Batched `qsa.o_proj` (`s = B`)
-                    qsa.o_proj
-                        .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
+                    qsa.encode_o_proj(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
             }
@@ -11359,15 +11702,16 @@ impl<B: Backend> Qwen4Model<B> {
                     .map(|tr| tr.ple_conv_in.view())
                     .unwrap_or(a.view(scratch.ple_conv_in)?);
 
-                match &ple.table {
-                    PleTable::Resident {
+                match ple.table.active_ref() {
+                    PleTableRef::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } => {
+                        ..
+                    }) => {
                         let ple_hash_p = PleHashParams {
                             s,
                             ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
@@ -11413,7 +11757,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                         }
                     }
-                    PleTable::Disk(disk) => {
+                    PleTableRef::Disk(disk) => {
                         let [p0, p1] = ple_nt;
                         let (nt_cur, nt_nxt) = if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
                         if let Some(tree) = spec_tree {
@@ -11569,8 +11913,7 @@ impl<B: Backend> Qwen4Model<B> {
                     let g_dst = gtr.map_or(g_v, |t| t.g.view());
                     let b_dst = gtr.map_or(beta_v, |t| t.beta.view());
 
-                    gdn.in_proj
-                        .encode_matmul(&self.pipes, batch, mixed_v, ip_dst, s)?;
+                    gdn.encode_in_proj(&self.pipes, batch, mixed_v, ip_dst, s)?;
                     batch.barrier()?;
                     let cur_c = *conv_active;
                     let nxt_c = 1 - cur_c;
@@ -11693,8 +12036,7 @@ impl<B: Backend> Qwen4Model<B> {
                         *conv_active = nxt_c;
                     }
                     batch.barrier()?;
-                    gdn.out_proj
-                        .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
+                    gdn.encode_out_proj(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
                 (Mixer::Qsa(qsa), qcache) => {
@@ -12005,7 +12347,11 @@ impl<B: Backend> Qwen4Model<B> {
         let active_v = self.active_vocab();
         let c2o = self.vocab_c2o();
         let need_f32_preproc = grammar_mask.is_some()
-            || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0));
+            || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0))
+            || dflash_tree_sample.as_ref().is_some_and(|ts| {
+                ts.tree_masks.is_some_and(|(_, _, bits)| bits != 0)
+                    || ts.tree_delta_penalties.is_some()
+            });
         if !need_f32_preproc
             && sampling.is_greedy()
             && dflash_leviathan.is_none()
@@ -12029,7 +12375,89 @@ impl<B: Backend> Qwen4Model<B> {
             .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
         batch.barrier()?;
 
-        if need_f32_preproc {
+        if let Some(mut ts) = dflash_tree_sample
+            && proj_s >= 1
+        {
+            // V4-P2 / V5-P1 unified 3-pass exact tree verification (`W <= 8`):
+            // - Plain BF16 fast path when no grammar mask and no penalties are active.
+            // - F32 preprocessed path applying per-node `llguidance` bitmasks + base history
+            //   penalties + exact ancestor-incremental tree penalties (works for both greedy
+            //   `inv_temp == 0` and stochastic `inv_temp > 0`!).
+            if need_f32_preproc {
+                let logits_f32_v = a.view(scratch.logits_f32)?;
+                if let Some((tm_v, mw, row_bits)) = ts.tree_masks {
+                    self.pipes.logits_bf16_to_f32_tree_masks_mapped(
+                        batch,
+                        logits_v,
+                        tm_v,
+                        logits_f32_v,
+                        c2o,
+                        proj_s,
+                        active_v,
+                        row_bits,
+                        mw,
+                    )?;
+                } else {
+                    let (mask_v, has_mask, mask_words) = match grammar_mask {
+                        Some((mv, mw)) => (B::reborrow(mv), true, mw),
+                        None => (logits_v, false, 0),
+                    };
+                    self.pipes.logits_bf16_to_f32_mask_mapped(
+                        batch,
+                        logits_v,
+                        mask_v,
+                        logits_f32_v,
+                        c2o,
+                        proj_s,
+                        active_v,
+                        has_mask,
+                        mask_words,
+                    )?;
+                }
+                batch.barrier()?;
+                if let Some((ids_v, cnts_v, unique_n)) = penalty_bufs
+                    && unique_n > 0
+                    && sampling.has_penalties()
+                {
+                    self.pipes.logits_apply_penalties(
+                        batch,
+                        logits_f32_v,
+                        ids_v,
+                        cnts_v,
+                        proj_s,
+                        active_v,
+                        unique_n,
+                        sampling.repetition_penalty,
+                        sampling.presence_penalty,
+                        sampling.frequency_penalty,
+                    )?;
+                    batch.barrier()?;
+                }
+                if let Some(delta_p) = ts.tree_delta_penalties {
+                    self.pipes
+                        .logits_apply_tree_delta_penalties(batch, logits_f32_v, delta_p)?;
+                    batch.barrier()?;
+                }
+                ts.params.use_vocab_map |= 2;
+                self.pipes.tree_verify_sample_w8(
+                    batch,
+                    logits_f32_v,
+                    ts.slot_descs,
+                    c2o,
+                    out_tok_ids,
+                    ts.params,
+                )?;
+            } else {
+                self.pipes.tree_verify_sample_w8(
+                    batch,
+                    logits_v,
+                    ts.slot_descs,
+                    c2o,
+                    out_tok_ids,
+                    ts.params,
+                )?;
+            }
+        } else if need_f32_preproc {
             let logits_f32_v = a.view(scratch.logits_f32)?;
             let (mask_v, has_mask, mask_words) = match grammar_mask {
                 Some((mv, mw)) => (B::reborrow(mv), true, mw),
@@ -12076,20 +12504,6 @@ impl<B: Backend> Qwen4Model<B> {
                 prob_dst,
                 c2o,
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
-            )?;
-        } else if let Some(ts) = dflash_tree_sample
-            && !sampling.is_greedy()
-            && proj_s >= 1
-        {
-            // V4-P2 lossless 3-pass exact deterministic-set stochastic tree verification (`W <= 8`,
-            // `clade:DES-477`): preserves exact target distribution `p(v)` at every tree node!
-            self.pipes.tree_verify_sample_w8(
-                batch,
-                logits_v,
-                ts.slot_descs,
-                c2o,
-                out_tok_ids,
-                ts.params,
             )?;
         } else if let Some(lev) = dflash_leviathan
             && !sampling.is_greedy()
@@ -12454,8 +12868,72 @@ impl<B: Backend> Qwen4Model<B> {
         draft_depth: usize,
         sampling: SamplingConfig,
     ) -> Result<MtpReport> {
-        if self.dflash2.is_some() && draft_depth > 0 && !sampling.has_penalties() {
-            return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
+        if self.dflash2.is_some() && draft_depth > 0 {
+            if !sampling.has_penalties() {
+                return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
+            }
+            // V5-P1 exact ancestor-incremental tree penalties + DFlash2 via StreamSession!
+            let max_ctx = u32::try_from(
+                prompt_ids
+                    .len()
+                    .saturating_add(max_new_tokens)
+                    .saturating_add(64),
+            )
+            .unwrap_or(8192);
+            let mut cache = self.new_cache(max_ctx)?;
+            let mut params = SamplingParams::default();
+            params.temperature = sampling.temperature;
+            params.top_p = sampling.top_p;
+            params.top_k = sampling.top_k as usize;
+            params.min_p = sampling.min_p;
+            params.repetition_penalty = sampling.repetition_penalty;
+            params.presence_penalty = sampling.presence_penalty;
+            params.frequency_penalty = sampling.frequency_penalty;
+            params.max_tokens = max_new_tokens;
+            params.seed = Some(sampling.seed);
+            let mut sess = StreamSession::start(
+                self,
+                prompt_ids,
+                0,
+                &mut cache,
+                &params,
+                eos_ids,
+                true,
+                draft_depth,
+                false,
+                &[],
+            )?;
+            let cancel = AtomicBool::new(false);
+            let mut tokens = Vec::with_capacity(max_new_tokens);
+            loop {
+                match sess.step(
+                    self,
+                    &mut cache,
+                    &cancel,
+                    64,
+                    None::<&mut ()>,
+                    |_, _| {},
+                    |tok| {
+                        tokens.push(tok);
+                        true
+                    },
+                )? {
+                    StreamStepOutcome::Continue => {}
+                    StreamStepOutcome::Finished(stats) => {
+                        return Ok(MtpReport {
+                            token_ids: tokens,
+                            prompt_tokens: prompt_ids.len(),
+                            ttft_secs: stats.ttft_secs,
+                            decode_secs: stats.decode_secs,
+                            total_drafted: stats.mtp_total_drafts,
+                            total_accepted: stats.mtp_accepted_drafts,
+                            verify_cycles: stats.mtp_verify_steps,
+                            prompt_lookup_cycles: 0,
+                            mean_encode_us: 0.0,
+                        });
+                    }
+                }
+            }
         }
         let max_ctx = u32::try_from(
             prompt_ids
@@ -12796,6 +13274,8 @@ impl<B: Backend> Qwen4Model<B> {
             let tree_sample = tree_sample_params.map(|params| DFlashTreeSampleViews {
                 slot_descs: slot_descs_buf.view(),
                 params,
+                tree_masks: None,
+                tree_delta_penalties: None,
             });
             let leviathan =
                 (use_leviathan && k > 0 && tree_sample.is_none()).then(|| DFlashLeviathanViews {
@@ -14433,11 +14913,9 @@ impl<B: Backend> Qwen4Model<B> {
         let ms_gdn_proj = bench(&mut |b| {
             for layer in &self.layers {
                 if let Mixer::Gdn(gdn) = &layer.mixer {
-                    gdn.in_proj
-                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, 1)?;
+                    gdn.encode_in_proj(&self.pipes, b, mixed_v, in_proj_v, 1)?;
                     b.barrier()?;
-                    gdn.out_proj
-                        .encode_matmul(&self.pipes, b, attn_gated_v, block_out_v, 1)?;
+                    gdn.encode_out_proj(&self.pipes, b, attn_gated_v, block_out_v, 1)?;
                     b.barrier()?;
                 }
             }
@@ -14548,8 +15026,7 @@ impl<B: Backend> Qwen4Model<B> {
                     },
                 ) = (&layer.mixer, &cache.layers[li])
                 {
-                    qsa.in_proj
-                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, 1)?;
+                    qsa.encode_in_proj(&self.pipes, b, mixed_v, in_proj_v, 1)?;
                     b.barrier()?;
                     let rotary_dim = tc.rotary_dim();
                     self.pipes.qsa_dense_gated(
@@ -14579,8 +15056,7 @@ impl<B: Backend> Qwen4Model<B> {
                         },
                     )?;
                     b.barrier()?;
-                    qsa.o_proj
-                        .encode_matmul(&self.pipes, b, attn_gated_v, block_out_v, 1)?;
+                    qsa.encode_o_proj(&self.pipes, b, attn_gated_v, block_out_v, 1)?;
                     b.barrier()?;
                 }
             }
@@ -14786,11 +15262,9 @@ impl<B: Backend> Qwen4Model<B> {
         let ms_gdn_proj = bench(&mut |b| {
             for layer in &self.layers {
                 if let Mixer::Gdn(gdn) = &layer.mixer {
-                    gdn.in_proj
-                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, s)?;
+                    gdn.encode_in_proj(&self.pipes, b, mixed_v, in_proj_v, s)?;
                     b.barrier()?;
-                    gdn.out_proj
-                        .encode_matmul(&self.pipes, b, gdn_y_v, block_out_v, s)?;
+                    gdn.encode_out_proj(&self.pipes, b, gdn_y_v, block_out_v, s)?;
                     b.barrier()?;
                 }
             }
@@ -14903,8 +15377,7 @@ impl<B: Backend> Qwen4Model<B> {
             let qsa_scale = (tc.head_dim as f32).sqrt().recip();
             for (li, layer) in self.layers.iter().enumerate() {
                 if let Mixer::Qsa(qsa) = &layer.mixer {
-                    qsa.in_proj
-                        .encode_matmul(&self.pipes, b, mixed_v, in_proj_v, s)?;
+                    qsa.encode_in_proj(&self.pipes, b, mixed_v, in_proj_v, s)?;
                     b.barrier()?;
                     if let Some(st_v) = slot_table_v {
                         let qsa_slots_v =
@@ -14944,8 +15417,7 @@ impl<B: Backend> Qwen4Model<B> {
                         )?;
                         b.barrier()?;
                     }
-                    qsa.o_proj
-                        .encode_matmul(&self.pipes, b, attn_gated_v, block_out_v, s)?;
+                    qsa.encode_o_proj(&self.pipes, b, attn_gated_v, block_out_v, s)?;
                     b.barrier()?;
                 }
             }
@@ -15013,8 +15485,7 @@ impl<B: Backend> Qwen4Model<B> {
                     )?;
                     b.barrier()?;
                 }
-                mlp.shared_down
-                    .encode_matmul(&self.pipes, b, sh_act_v, sh_out_v, s)?;
+                mlp.encode_shared_down(&self.pipes, b, sh_act_v, sh_out_v, s)?;
                 b.barrier()?;
             }
             Ok(())
@@ -15442,8 +15913,7 @@ pub(crate) fn encode_qsa_block_tree_w8<B: Backend>(
     let attn_gated_v = a.view(scratch.attn_gated)?;
     let block_out_v = a.view(scratch.block_out)?;
 
-    qsa.in_proj
-        .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+    qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
     batch.barrier()?;
 
     let rotary_dim = tc.rotary_dim();
@@ -15481,8 +15951,7 @@ pub(crate) fn encode_qsa_block_tree_w8<B: Backend>(
     )?;
     *offset += s;
     batch.barrier()?;
-    qsa.o_proj
-        .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+    qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
     batch.barrier()?;
     Ok(())
 }
@@ -15522,8 +15991,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
             let attn_gated_v = a.view(scratch.attn_gated)?;
             let block_out_v = a.view(scratch.block_out)?;
 
-            qsa.in_proj
-                .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
             batch.barrier()?;
 
             let rotary_dim = tc.rotary_dim();
@@ -15612,8 +16080,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 
             *offset = new_offset;
             batch.barrier()?;
-            qsa.o_proj
-                .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
             batch.barrier()?;
             Ok(())
         }
@@ -15664,8 +16131,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.in_proj
-                .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
             batch.barrier()?;
 
             let rotary_dim = tc.rotary_dim();
@@ -15820,8 +16286,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 
             *offset = new_offset;
             batch.barrier()?;
-            qsa.o_proj
-                .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
             batch.barrier()?;
             Ok(())
         }
@@ -15873,8 +16338,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
             let block_out_v = a.view(scratch.block_out)?;
             let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-            qsa.in_proj
-                .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+            qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
             batch.barrier()?;
 
             let rotary_dim = tc.rotary_dim();
@@ -16033,8 +16497,7 @@ pub(crate) fn encode_qsa_block<B: Backend>(
 
             *offset = new_offset;
             batch.barrier()?;
-            qsa.o_proj
-                .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+            qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
             batch.barrier()?;
             Ok(())
         }
@@ -16222,8 +16685,7 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
     let block_out_v = a.view(scratch.block_out)?;
     let tok_idx_v = a.view(scratch.idx_tok_ids)?;
 
-    qsa.in_proj
-        .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+    qsa.encode_in_proj(pipes, batch, mixed_v, in_proj_v, s)?;
     batch.barrier()?;
 
     let rotary_dim = tc.rotary_dim();
@@ -16376,8 +16838,7 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
         }
         *offset = new_offset;
         batch.barrier()?;
-        qsa.o_proj
-            .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+        qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
         batch.barrier()?;
         return Ok(());
     }
@@ -16593,8 +17054,7 @@ pub(crate) fn encode_qsa_block_nvme<B: Backend>(
 
     *offset = new_offset;
     batch.barrier()?;
-    qsa.o_proj
-        .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+    qsa.encode_o_proj(pipes, batch, attn_gated_v, block_out_v, s)?;
     batch.barrier()?;
     Ok(())
 }
@@ -16696,18 +17156,23 @@ pub(crate) fn encode_moe_block<B: Backend>(
 
         // Branch 1 (Shared Expert path): overlaps completely with Branch 0!
         batch.parallel_branch_next()?;
-        let sh_swiglu_fused = match &mlp.shared_gate_up {
-            LinearWeight::Marlin(mw) => {
-                pipes.qmm_marlin_swiglu(batch, mixed_v, mw.as_view(), sh_act_v, s)?;
-                true
-            }
-            LinearWeight::Raw(q) => {
-                pipes.qmv_or_qmm(batch, mixed_v, q.as_view(), sh_gu_v, s)?;
-                false
-            }
-            LinearWeight::Mxfp(mx) => {
-                pipes.mxfp_matmul(batch, mixed_v, mx.as_view(), sh_gu_v, s)?;
-                false
+        let sh_swiglu_fused = if mlp.lora_shared_gate_up.is_some() {
+            mlp.encode_shared_gate_up(pipes, batch, mixed_v, sh_gu_v, s)?;
+            false
+        } else {
+            match &mlp.shared_gate_up {
+                LinearWeight::Marlin(mw) => {
+                    pipes.qmm_marlin_swiglu(batch, mixed_v, mw.as_view(), sh_act_v, s)?;
+                    true
+                }
+                LinearWeight::Raw(q) => {
+                    pipes.qmv_or_qmm(batch, mixed_v, q.as_view(), sh_gu_v, s)?;
+                    false
+                }
+                LinearWeight::Mxfp(mx) => {
+                    pipes.mxfp_matmul(batch, mixed_v, mx.as_view(), sh_gu_v, s)?;
+                    false
+                }
             }
         };
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
@@ -16722,8 +17187,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
             )?;
             batch.barrier()?;
         }
-        mlp.shared_down
-            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        mlp.encode_shared_down(pipes, batch, sh_act_v, sh_out_v, s)?;
         if s > 2 && s < 16 {
             batch.barrier()?;
             pipes.moe_seed_accum_f32(batch, sh_out_v, sh_gate_v, moe_accum_v, moe_p)?;
@@ -16790,14 +17254,16 @@ pub(crate) fn encode_moe_block<B: Backend>(
         ));
     }
 
-    let use_fused_shared = match &mlp.shared_gate_up {
-        LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
-        LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
-    };
+    let use_fused_shared = mlp.lora_shared_gate_up.is_none()
+        && match &mlp.shared_gate_up {
+            LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
+            LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
+        };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = !is_mxfp4_routed
         && !is_raw3b_routed
         && use_fused_shared
+        && mlp.lora_shared_down.is_none()
         && match &mlp.shared_down {
             LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_down(
                 moe_p,
@@ -16835,8 +17301,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
             tc.shared_expert_intermediate_size,
         )?;
     } else {
-        mlp.shared_gate_up
-            .encode_matmul(pipes, batch, mixed_v, sh_gu_v, s)?;
+        mlp.encode_shared_gate_up(pipes, batch, mixed_v, sh_gu_v, s)?;
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
     }
     batch.barrier()?;
@@ -16867,8 +17332,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
         }
         if use_fused_shared {
             if !fuse_shared_down {
-                mlp.shared_down
-                    .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+                mlp.encode_shared_down(pipes, batch, sh_act_v, sh_out_v, s)?;
             }
         } else {
             pipes.swiglu_split_last(
@@ -16885,8 +17349,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     // Stage 3: if `!use_fused_shared`, launch `shared_down` concurrently with routed experts
     // (`shared_out` is not read until the final `combine` step!).
     if !use_fused_shared {
-        mlp.shared_down
-            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        mlp.encode_shared_down(pipes, batch, sh_act_v, sh_out_v, s)?;
     }
     match &mlp.routed {
         MoeRoutedWeights::Mxfp4 {
@@ -17241,6 +17704,8 @@ fn load_gdn<B: Backend>(
         dt_bias,
         norm_w,
         out_proj: LinearWeight::Raw(out_proj),
+        lora_in: None,
+        lora_out: None,
     })
 }
 
@@ -17292,6 +17757,8 @@ pub(crate) fn load_qsa<B: Backend>(
         idx_q_norm,
         idx_k_norm,
         o_proj: LinearWeight::Raw(o_proj),
+        lora_in: None,
+        lora_o: None,
     })
 }
 
@@ -17346,6 +17813,8 @@ pub(crate) fn load_moe<B: Backend>(
         shared_gate_up: LinearWeight::Raw(shared_gate_up),
         shared_down: LinearWeight::Raw(shared_down),
         shared_gate,
+        lora_shared_gate_up: None,
+        lora_shared_down: None,
     })
 }
 
@@ -17386,10 +17855,11 @@ fn encode_moe_block_paged<B: Backend>(
 
     // Stage 1: Router + Shared Expert (runs ONCE even on routed expert cache miss!).
     pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
-    let use_fused_shared = match &mlp.shared_gate_up {
-        LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
-        LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
-    };
+    let use_fused_shared = mlp.lora_shared_gate_up.is_none()
+        && match &mlp.shared_gate_up {
+            LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
+            LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
+        };
     if use_fused_shared && let LinearWeight::Raw(q) = &mlp.shared_gate_up {
         pipes.moe_shared_fused_m(
             batch,
@@ -17403,8 +17873,7 @@ fn encode_moe_block_paged<B: Backend>(
             tc.shared_expert_intermediate_size,
         )?;
     } else {
-        mlp.shared_gate_up
-            .encode_matmul(pipes, batch, mixed_v, sh_gu_v, s)?;
+        mlp.encode_shared_gate_up(pipes, batch, mixed_v, sh_gu_v, s)?;
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
     }
     batch.barrier()?;
@@ -17421,8 +17890,7 @@ fn encode_moe_block_paged<B: Backend>(
         ec.prefetch_layer_hint(layer_idx + 1);
     }
     if use_fused_shared {
-        mlp.shared_down
-            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        mlp.encode_shared_down(pipes, batch, sh_act_v, sh_out_v, s)?;
     } else {
         pipes.swiglu_split_last(
             batch,
@@ -17436,8 +17904,7 @@ fn encode_moe_block_paged<B: Backend>(
         pipes.moe_topk8(batch, moe_logits_v, top_idx_v, moe_w_v, moe_p)?;
         batch.barrier()?;
         if !use_fused_shared {
-            mlp.shared_down
-                .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+            mlp.encode_shared_down(pipes, batch, sh_act_v, sh_out_v, s)?;
         }
         if !is_prefill {
             pipes.moe_gate_up_swiglu_4b_paged(
@@ -17535,12 +18002,14 @@ fn load_moe_paged<B: Backend>(
         shared_gate_up: LinearWeight::Raw(shared_gate_up),
         shared_down: LinearWeight::Raw(shared_down),
         shared_gate,
+        lora_shared_gate_up: None,
+        lora_shared_down: None,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn load_ple<B: Qwen4Backend>(
-    ctx: &B,
+    ctx: &Arc<B>,
     kernels: &Qwen4Kernels<B>,
     repo: &Arc<SafetensorsRepo>,
     prefix: &str,
@@ -17596,9 +18065,10 @@ fn load_ple<B: Qwen4Backend>(
     let src_bits = (w_cols * 32) / head_dim.max(1);
     let src_group_size = head_dim / s_cols.max(1);
 
+    let progressive = !ple_disk && ple_bits != PleBits::Bits3 && ple_progressive_from_env();
     let (table, bits, group_size) = if ple_disk {
         let disk = DiskPleTable::from_repo(
-            ctx,
+            &**ctx,
             Arc::clone(repo),
             &prefixes,
             &layout,
@@ -17609,6 +18079,93 @@ fn load_ple<B: Qwen4Backend>(
             tc.heads_per_ngram,
         )?;
         (PleTable::Disk(disk), src_bits, src_group_size)
+    } else if progressive {
+        let disk = DiskPleTable::from_repo(
+            &**ctx,
+            Arc::clone(repo),
+            &prefixes,
+            &layout,
+            head_dim,
+            src_bits,
+            src_group_size,
+            tc.ngram_size,
+            tc.heads_per_ngram,
+        )?;
+        let resident: Arc<OnceLock<ResidentPleBuffers<B>>> = Arc::new(OnceLock::new());
+        let resident_bg = Arc::clone(&resident);
+        let ctx_bg = Arc::clone(ctx);
+        let repo_bg = Arc::clone(repo);
+        let prefixes_bg = prefixes.clone();
+        let mults_v = layout.multipliers.clone();
+        let head_sizes_v = layout.head_vocab_sizes.clone();
+        let head_offs_v = layout.head_offsets.clone();
+        let handle = std::thread::Builder::new()
+            .name("tensa-ple-warmup".to_owned())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let load_res = (|| -> Result<ResidentPleBuffers<B>> {
+                    let mults = ctx_bg.buffer_from_slice(&mults_v)?;
+                    let head_sizes = ctx_bg.buffer_from_slice(&head_sizes_v)?;
+                    let head_row_offs = ctx_bg.buffer_from_slice(&head_offs_v)?;
+                    let load_part = |part: &str| -> Result<B::Buffer> {
+                        let names: Vec<String> =
+                            prefixes_bg.iter().map(|p| format!("{p}.{part}")).collect();
+                        Ok(repo_bg.load_concat_parallel(&*ctx_bg, &names)?)
+                    };
+                    let table_w = load_part("weight")?;
+                    let table_s = load_part("scales")?;
+                    let table_b = load_part("biases")?;
+                    let residency = ctx_bg
+                        .wire_buffers(&[
+                            &mults,
+                            &head_sizes,
+                            &head_row_offs,
+                            &table_w,
+                            &table_s,
+                            &table_b,
+                        ])
+                        .ok();
+                    Ok(ResidentPleBuffers {
+                        mults,
+                        head_sizes,
+                        head_row_offs,
+                        table_w,
+                        table_s,
+                        table_b,
+                        _residency: residency,
+                    })
+                })();
+                match load_res {
+                    Ok(bufs) => {
+                        let mib = (bufs.table_w.len_bytes()
+                            + bufs.table_s.len_bytes()
+                            + bufs.table_b.len_bytes())
+                            / (1024 * 1024);
+                        let _ = resident_bg.set(bufs);
+                        tracing::info!(
+                            ple_mib = mib,
+                            elapsed_secs = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
+                            "progressive background PLE GPU warmup complete; switched to resident GPU table"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "progressive background PLE warmup failed; staying on DiskPleTable + HotPleRowCache"
+                        );
+                    }
+                }
+            })
+            .ok();
+        (
+            PleTable::Progressive {
+                disk,
+                resident,
+                _loader: Mutex::new(handle),
+            },
+            src_bits,
+            src_group_size,
+        )
     } else {
         let mults = ctx.buffer_from_slice(&layout.multipliers)?;
         let head_sizes = ctx.buffer_from_slice(&layout.head_vocab_sizes)?;
@@ -17617,7 +18174,7 @@ fn load_ple<B: Qwen4Backend>(
             && src_bits > 3
         {
             let (tw, ts, tb) = repo.load_concat_ple_requantized_3bit(
-                ctx,
+                &**ctx,
                 kernels,
                 &prefixes,
                 head_dim,
@@ -17628,7 +18185,7 @@ fn load_ple<B: Qwen4Backend>(
         } else {
             let load_part = |part: &str| -> Result<B::Buffer> {
                 let names: Vec<String> = prefixes.iter().map(|p| format!("{p}.{part}")).collect();
-                Ok(repo.load_concat_parallel(ctx, &names)?)
+                Ok(repo.load_concat_parallel(&**ctx, &names)?)
             };
             (
                 load_part("weight")?,
@@ -17639,28 +18196,34 @@ fn load_ple<B: Qwen4Backend>(
             )
         };
         (
-            PleTable::Resident {
+            PleTable::Resident(ResidentPleBuffers {
                 mults,
                 head_sizes,
                 head_row_offs,
                 table_w,
                 table_s,
                 table_b,
-            },
+                _residency: None,
+            }),
             bits,
             group_size,
         )
     };
 
-    let key_proj = load_quant_linear(ctx, repo, &format!("{prefix}.key_proj"), tc.hidden_size)?;
-    let value_proj = load_quant_linear(ctx, repo, &format!("{prefix}.value_proj"), tc.hidden_size)?;
+    let key_proj = load_quant_linear(&**ctx, repo, &format!("{prefix}.key_proj"), tc.hidden_size)?;
+    let value_proj = load_quant_linear(
+        &**ctx,
+        repo,
+        &format!("{prefix}.value_proj"),
+        tc.hidden_size,
+    )?;
     let norm_key =
-        repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_key.weight"), fold_one)?;
+        repo.load_bf16_norm_weight(&**ctx, &format!("{prefix}.norm_key.weight"), fold_one)?;
     let norm_query =
-        repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_query.weight"), fold_one)?;
+        repo.load_bf16_norm_weight(&**ctx, &format!("{prefix}.norm_query.weight"), fold_one)?;
     let norm_conv =
-        repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_conv.weight"), fold_one)?;
-    let (_, conv_w) = repo.load_buffer(ctx, &format!("{prefix}.conv1d.weight"))?;
+        repo.load_bf16_norm_weight(&**ctx, &format!("{prefix}.norm_conv.weight"), fold_one)?;
+    let (_, conv_w) = repo.load_buffer(&**ctx, &format!("{prefix}.conv1d.weight"))?;
 
     Ok(Ple {
         table,

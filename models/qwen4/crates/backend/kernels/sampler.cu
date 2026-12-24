@@ -170,13 +170,22 @@ __device__ __forceinline__ void bf16_to_f32_mask(const bfloat* __restrict__ logi
                                                  const PenaltyMaskParams& p, uint v, uint s) {
     const usize idx = usize(s) * usize(p.V) + v;
     float val = logits_bf16[idx];
-    if (p.has_mask != 0) {
+    if (p.has_mask != 0u) {
         const uint orig_v = (p.use_vocab_map != 0u) ? vocab_map[v] : v;
         const uint word = orig_v >> 5;
         const uint bit = orig_v & 31u;
-        const bool allowed = (word < p.mask_words) && (((grammar_mask[word] >> bit) & 1u) != 0u);
-        if (!allowed) {
-            val = neg_inf();
+        bool check_row = true;
+        usize mask_off = 0u;
+        if ((p.has_mask & 2u) != 0u) {
+            check_row = (s < 8u) && (((p.has_mask >> (8u + s)) & 1u) != 0u);
+            mask_off = usize(s) * usize(p.mask_words);
+        }
+        if (check_row) {
+            const bool allowed =
+                (word < p.mask_words) && (((grammar_mask[mask_off + word] >> bit) & 1u) != 0u);
+            if (!allowed) {
+                val = neg_inf();
+            }
         }
     }
     logits_f32[idx] = val;
@@ -1093,14 +1102,87 @@ namespace sampler_detail {
 struct SpecTreeSampleW8 {
     uint width;
     uint v;
-    uint use_vocab_map;
+    uint use_vocab_map;  // bit 0: use_vocab_map, bit 1: src_is_f32
     uint stage_salt;
     uint child_count[8];
     uint child_toks[8][8];
 };
 
+struct TreeDeltaPenaltyParams {
+    uint width;
+    uint v;
+    float rep_penalty;
+    float presence_penalty;
+    float frequency_penalty;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    int parent[8];
+    uint verify_toks[8];
+    uint prior_counts[8];
+};
+
+__device__ __forceinline__ void apply_tree_delta_penalties(
+    float* __restrict__ logits_f32,
+    const TreeDeltaPenaltyParams& p,
+    uint u) {
+    if (u == 0u || u >= p.width || u >= 8u) {
+        return;
+    }
+    uint uniq_tok[8];
+    uint uniq_prior[8];
+    uint uniq_delta[8];
+    uint n_uniq = 0u;
+
+    int cur = int(u);
+    for (uint hops = 0u; hops < 8u && cur > 0; ++hops) {
+        const uint tid = p.verify_toks[cur];
+        const uint prior = p.prior_counts[cur];
+        if (tid < p.v) {
+            bool found = false;
+            for (uint j = 0u; j < n_uniq; ++j) {
+                if (uniq_tok[j] == tid) {
+                    uniq_delta[j] += 1u;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && n_uniq < 8u) {
+                uniq_tok[n_uniq] = tid;
+                uniq_prior[n_uniq] = prior;
+                uniq_delta[n_uniq] = 1u;
+                n_uniq += 1u;
+            }
+        }
+        cur = p.parent[cur];
+    }
+
+    const usize row_base = usize(u) * usize(p.v);
+    for (uint j = 0u; j < n_uniq; ++j) {
+        const usize idx = row_base + usize(uniq_tok[j]);
+        float l = logits_f32[idx];
+        if (!is_finite(l)) {
+            continue;
+        }
+        if (uniq_prior[j] == 0u) {
+            if (p.rep_penalty != 1.0f && p.rep_penalty > 0.0f) {
+                l = (l > 0.0f) ? (l / p.rep_penalty) : (l * p.rep_penalty);
+            }
+            if (p.presence_penalty != 0.0f) {
+                l -= p.presence_penalty;
+            }
+            if (p.frequency_penalty != 0.0f) {
+                l -= p.frequency_penalty * float(uniq_delta[j]);
+            }
+        } else if (p.frequency_penalty != 0.0f) {
+            l -= p.frequency_penalty * float(uniq_delta[j]);
+        }
+        logits_f32[idx] = l;
+    }
+}
+
 __device__ __forceinline__ void tree_verify_sample_w8(
-    const bfloat* __restrict__ logits_bf16,
+    const uchar* __restrict__ logits_raw,
     const BatchedSampleSlotDesc* __restrict__ slot_descs,
     const uint* __restrict__ vocab_map,
     uint* __restrict__ out_tok_ids,
@@ -1120,13 +1202,15 @@ __device__ __forceinline__ void tree_verify_sample_w8(
         return;
     }
 
+    const bool use_vm = (tp.use_vocab_map & 1u) != 0u;
+    const uint is_f32 = (tp.use_vocab_map >> 1u) & 1u;
+
     const BatchedSampleSlotDesc sd = slot_descs[u];
     const usize row_base = usize(u) * usize(tp.v);
-    const uchar* raw = reinterpret_cast<const uchar*>(logits_bf16);
 
     float my_best = neg_inf();
     uint my_arg = 0u;
-    scan_row(raw, row_base, tp.v, 0u, tid, [&](uint i, float v) {
+    scan_row(logits_raw, row_base, tp.v, is_f32, tid, [&](uint i, float v) {
         if (v > my_best) {
             my_best = v;
             my_arg = i;
@@ -1136,8 +1220,7 @@ __device__ __forceinline__ void tree_verify_sample_w8(
     float max_logit = neg_inf();
     uint argmax_id = 0u;
     block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
-    const uint argmax_orig =
-        (tp.use_vocab_map != 0u && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
+    const uint argmax_orig = (use_vm && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
 
     if (sd.inv_temp <= 0.0f || !is_finite(max_logit)) {
         if (tid == 0u) {
@@ -1155,7 +1238,7 @@ __device__ __forceinline__ void tree_verify_sample_w8(
 
     const float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-logf(sd.min_p)) : 1e9f;
     float local_sum = 0.0f;
-    scan_row(raw, row_base, tp.v, 0u, tid, [&](uint, float val) {
+    scan_row(logits_raw, row_base, tp.v, is_f32, tid, [&](uint, float val) {
         if (is_finite(val)) {
             const float delta = (max_logit - val) * sd.inv_temp;
             local_sum += expf(-delta);
@@ -1166,14 +1249,17 @@ __device__ __forceinline__ void tree_verify_sample_w8(
         }
         return false;
     });
-    const float total_sum = fmaxf(block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
+    const float total_sum = fmaxf(block_sum(local_sum, sg_max, lane, sg_id), 1e-30f);
 
     const uint bin_c = hist_cnt[tid];
     hist_prob[tid] = float(bin_c) * expf(-(float(tid) + 0.5f) / BIN_SCALE);
     threadgroup_barrier_all();
 
     if (tid == 0u) {
-        tg_delta_cut = histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);
+        SampleParams tmp{};
+        tmp.top_k = sd.top_k;
+        tmp.top_p = sd.top_p;
+        tg_delta_cut = histogram_cutoff(hist_cnt, hist_prob, tmp, total_sum, min_p_cut);
     }
     threadgroup_barrier_all();
     const float delta_cut = tg_delta_cut;
@@ -1190,13 +1276,13 @@ __device__ __forceinline__ void tree_verify_sample_w8(
     uint best_comp_tok = argmax_orig;
     const uint comp_salt = tp.stage_salt ^ 0x5A5A5A5Au;
 
-    scan_row(raw, row_base, tp.v, 0u, tid, [&](uint i, float val) {
+    scan_row(logits_raw, row_base, tp.v, is_f32, tid, [&](uint i, float val) {
         if (is_finite(val)) {
             const float delta = (max_logit - val) * sd.inv_temp;
             if (delta <= delta_cut) {
                 const float w = expf(-delta);
                 my_kept += w;
-                const uint orig = (tp.use_vocab_map != 0u) ? vocab_map[i] : i;
+                const uint orig = use_vm ? vocab_map[i] : i;
                 int matched = -1;
                 for (uint j = 0u; j < m; ++j) {
                     if (orig == c_tok[j]) {
@@ -1219,7 +1305,7 @@ __device__ __forceinline__ void tree_verify_sample_w8(
         return false;
     });
 
-    const float kept_total = fmaxf(block_sum(my_kept, lane, sg_id, sg_max), 1e-30f);
+    const float kept_total = fmaxf(block_sum(my_kept, sg_max, lane, sg_id), 1e-30f);
     float comp_max = neg_inf();
     uint comp_tok = argmax_orig;
     block_argmax_kv(best_comp_g, best_comp_tok, lane, sg_id, sg_max, sg_idx, comp_max, comp_tok);
@@ -1259,13 +1345,20 @@ __device__ __forceinline__ void tree_verify_sample_w8(
 
 }  // namespace sampler_detail
 
+Q4_KERNEL logits_apply_tree_delta_penalties_native(
+    Q4_GRID_PARAM, float* __restrict__ logits_f32,
+    const sampler_detail::TreeDeltaPenaltyParams p) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    sampler_detail::apply_tree_delta_penalties(logits_f32, p, thread_position_in_grid().x);
+}
+
 // Grid (threadgroups): (width, 1, 1), block (256, 1, 1).
 Q4_KERNEL gpu_tree_verify_sample_w8_native(
-    Q4_GRID_PARAM, const bfloat* __restrict__ logits_bf16,
+    Q4_GRID_PARAM, const uchar* __restrict__ logits_raw,
     const sampler_detail::BatchedSampleSlotDesc* __restrict__ slot_descs,
     const uint* __restrict__ vocab_map, uint* __restrict__ out_tok_ids,
     const sampler_detail::SpecTreeSampleW8 tp) {
     (void)q4_threads_per_grid;
-    sampler_detail::tree_verify_sample_w8(logits_bf16, slot_descs, vocab_map, out_tok_ids, tp,
+    sampler_detail::tree_verify_sample_w8(logits_raw, slot_descs, vocab_map, out_tok_ids, tp,
                                           threadgroup_position_in_grid().x);
 }

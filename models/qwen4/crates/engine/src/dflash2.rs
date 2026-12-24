@@ -461,6 +461,104 @@ impl DraftTreeW8 {
         self.tokens.len().saturating_sub(1)
     }
 
+    /// Builds a linear chain [`DraftTreeW8`] from `root_tok` followed by `chain[0..k]` (`k <= 7`,
+    /// `clade:DES-478` V5-P1 — used for Jump-Forward fast-forward drafts and unified
+    /// grammar/penalty tree verification).
+    #[must_use]
+    pub fn from_chain(root_tok: u32, chain: &[u32]) -> Self {
+        let take = chain.len().min(DFLASH2_MAX_BLOCK - 1);
+        let width = 1 + take;
+        let mut tokens = Vec::with_capacity(width);
+        let mut parent = Vec::with_capacity(width);
+        let mut depth = Vec::with_capacity(width);
+        let mut anc_mask = Vec::with_capacity(width);
+        let mut path_logprobs = Vec::with_capacity(width);
+        tokens.push(root_tok);
+        parent.push(-1);
+        depth.push(0);
+        anc_mask.push(1);
+        path_logprobs.push(0.0);
+        for (i, &tok) in chain.iter().take(take).enumerate() {
+            let idx = i + 1;
+            tokens.push(tok);
+            parent.push(i as i32);
+            depth.push(idx as u32);
+            anc_mask.push(anc_mask[i] | (1u32 << idx));
+            path_logprobs.push(0.0);
+        }
+        Self {
+            tokens,
+            parent,
+            depth,
+            anc_mask,
+            path_logprobs,
+        }
+    }
+
+    /// Compacts the tree keeping only nodes where `keep[r]` is `true` and their ancestors are kept
+    /// (root `0` is always kept). Returns `(pruned_tree, old_to_new_index)` where removed nodes
+    /// map to `None`.
+    #[must_use]
+    pub fn prune_with_keep(&self, keep: &[bool]) -> (Self, Vec<Option<usize>>) {
+        let n = self.tokens.len();
+        let mut old_to_new: Vec<Option<usize>> = vec![None; n];
+        let mut tokens = Vec::with_capacity(n);
+        let mut parent = Vec::with_capacity(n);
+        let mut depth = Vec::with_capacity(n);
+        let mut anc_mask = Vec::with_capacity(n);
+        let mut path_logprobs = Vec::with_capacity(n);
+
+        if n == 0 {
+            return (
+                Self {
+                    tokens,
+                    parent,
+                    depth,
+                    anc_mask,
+                    path_logprobs,
+                },
+                old_to_new,
+            );
+        }
+        old_to_new[0] = Some(0);
+        tokens.push(self.tokens[0]);
+        parent.push(-1);
+        depth.push(0);
+        anc_mask.push(1);
+        path_logprobs.push(self.path_logprobs.first().copied().unwrap_or(0.0));
+
+        for r in 1..n {
+            if !keep.get(r).copied().unwrap_or(false) {
+                continue;
+            }
+            let old_p = self.parent[r];
+            let Some(new_p) = usize::try_from(old_p)
+                .ok()
+                .and_then(|p| old_to_new.get(p).copied().flatten())
+            else {
+                continue;
+            };
+            let new_idx = tokens.len();
+            old_to_new[r] = Some(new_idx);
+            tokens.push(self.tokens[r]);
+            parent.push(new_p as i32);
+            depth.push(depth[new_p] + 1);
+            anc_mask.push(anc_mask[new_p] | (1u32 << new_idx));
+            path_logprobs.push(self.path_logprobs.get(r).copied().unwrap_or(0.0));
+        }
+
+        (
+            Self {
+                tokens,
+                parent,
+                depth,
+                anc_mask,
+                path_logprobs,
+            },
+            old_to_new,
+        )
+    }
+
     /// Returns `true` when the tree is a single linear chain in row order (`parent[r] == r - 1`),
     /// allowing the caller to execute the zero-overhead chain verify path!
     #[must_use]
@@ -897,6 +995,155 @@ impl DFlash2DepthModel {
             }
         }
         best_n
+    }
+}
+
+/// Online adaptive controller for Batched Continuous-Batching DFlash2 (`B = 2..=8`,
+/// `clade:DES-478` V5-P4).
+///
+/// Tracks per-batch-bucket EWMA draft acceptance and steady-state `tok/s`:
+/// - Suspends Batched DFlash2 (falling back to Batched MTP / non-speculative) when acceptance stays
+///   below the break-even floor (`< 0.25` for `MIN_HOLD_STEPS` consecutive steps at `B in 2..=4`,
+///   or `< 0.32` at `B in 5..=8`), preventing wasted `3*B` verify bandwidth on high-entropy
+///   workloads.
+/// - Periodically probes DFlash2 every `PROBE_INTERVAL` steps while suspended so low-entropy phases
+///   recover full speculative speedups automatically.
+/// - Respects optional `TENSA_BATCHED_DFLASH2_K` override (`0` disables, `2` forces enabled).
+#[derive(Debug, Clone)]
+pub struct AdaptiveDFlash2Controller {
+    override_k: Option<usize>,
+    ewma_accept: [f32; 3],
+    ewma_tps: [Option<f32>; 3],
+    active: [bool; 3],
+    low_streak: [usize; 3],
+    suspended_steps: [usize; 3],
+    probing: [bool; 3],
+}
+
+impl AdaptiveDFlash2Controller {
+    const EWMA_ALPHA: f32 = 0.18;
+    const MIN_HOLD_STEPS: usize = 6;
+    const PROBE_INTERVAL: usize = 32;
+
+    const fn bucket(batch_size: usize) -> usize {
+        match batch_size {
+            0..=1 => 0,
+            2..=4 => 1,
+            _ => 2,
+        }
+    }
+
+    const fn breakeven_accept(bucket: usize) -> f32 {
+        match bucket {
+            0 => 0.18,
+            1 => 0.25,
+            _ => 0.32,
+        }
+    }
+
+    /// Creates a new controller with optional fixed depth override (`None` = adaptive).
+    #[must_use]
+    pub const fn new(override_k: Option<usize>) -> Self {
+        Self {
+            override_k,
+            ewma_accept: [0.60; 3],
+            ewma_tps: [None; 3],
+            active: [true; 3],
+            low_streak: [0; 3],
+            suspended_steps: [0; 3],
+            probing: [false; 3],
+        }
+    }
+
+    /// Builds a controller honoring `TENSA_BATCHED_DFLASH2_K` (`0` disables, `2` forces on).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let override_k = std::env::var("TENSA_BATCHED_DFLASH2_K")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        Self::new(override_k)
+    }
+
+    /// Returns the recommended batched DFlash2 depth (`0` = fall back to MTP/non-spec, `2` = use
+    /// Batched DFlash2 K=2) for `batch_size`.
+    pub fn choose_k(&mut self, batch_size: usize, max_k: usize) -> usize {
+        let cap = max_k.min(2);
+        if cap == 0 || !(2..=8).contains(&batch_size) {
+            return 0;
+        }
+        if let Some(k) = self.override_k {
+            return k.min(cap);
+        }
+        let b = Self::bucket(batch_size);
+        if self.active[b] {
+            return cap;
+        }
+        self.suspended_steps[b] = self.suspended_steps[b].saturating_add(1);
+        if self.suspended_steps[b] >= Self::PROBE_INTERVAL {
+            self.suspended_steps[b] = 0;
+            self.probing[b] = true;
+            return cap;
+        }
+        0
+    }
+
+    /// Records one completed steady-state Batched DFlash2 step.
+    pub fn observe(
+        &mut self,
+        accepted_drafts: usize,
+        total_drafted: usize,
+        batch_size: usize,
+        cycle_ms: f32,
+    ) {
+        if self.override_k.is_some() || total_drafted == 0 || batch_size < 2 {
+            return;
+        }
+        let b = Self::bucket(batch_size);
+        let rate = (accepted_drafts as f32 / total_drafted as f32).clamp(0.0, 1.0);
+        let thresh = Self::breakeven_accept(b);
+
+        if cycle_ms > 0.05 {
+            let tps = (batch_size.saturating_add(accepted_drafts) as f32) * 1000.0 / cycle_ms;
+            self.ewma_tps[b] = Some(match self.ewma_tps[b] {
+                Some(prev) => (1.0 - Self::EWMA_ALPHA) * prev + Self::EWMA_ALPHA * tps,
+                None => tps,
+            });
+        }
+
+        if self.probing[b] {
+            self.probing[b] = false;
+            self.ewma_accept[b] = rate;
+            if rate >= thresh + 0.05 {
+                self.active[b] = true;
+                self.low_streak[b] = 0;
+            }
+            return;
+        }
+
+        self.ewma_accept[b] =
+            (1.0 - Self::EWMA_ALPHA) * self.ewma_accept[b] + Self::EWMA_ALPHA * rate;
+        if self.ewma_accept[b] < thresh {
+            self.low_streak[b] = self.low_streak[b].saturating_add(1);
+            if self.low_streak[b] >= Self::MIN_HOLD_STEPS {
+                self.active[b] = false;
+                self.low_streak[b] = 0;
+                self.suspended_steps[b] = 0;
+            }
+        } else {
+            self.low_streak[b] = 0;
+        }
+    }
+
+    /// Current EWMA draft acceptance ratio for `batch_size`'s bucket.
+    #[must_use]
+    pub const fn ewma_accept(&self, batch_size: usize) -> f32 {
+        self.ewma_accept[Self::bucket(batch_size)]
+    }
+
+    /// Current EWMA sustained throughput (`tok/s`) for `batch_size`'s bucket, if observed.
+    #[must_use]
+    pub const fn ewma_tps(&self, batch_size: usize) -> Option<f32> {
+        self.ewma_tps[Self::bucket(batch_size)]
     }
 }
 
@@ -3766,5 +4013,32 @@ mod tests {
                 "batched DFlash2 slot {i} diverged from solo reference (cross-slot contamination!)"
             );
         }
+    }
+
+    #[test]
+    fn test_should_adaptively_suspend_and_recover_batched_dflash2() {
+        let mut ctrl = super::AdaptiveDFlash2Controller::new(None);
+        assert_eq!(ctrl.choose_k(4, 2), 2);
+        assert_eq!(ctrl.choose_k(1, 2), 0);
+        assert_eq!(ctrl.choose_k(9, 2), 0);
+
+        // Sustained high-entropy burst (0% acceptance at B=4) suspends Batched DFlash2.
+        for _ in 0..20 {
+            ctrl.observe(0, 8, 4, 25.0);
+        }
+        assert_eq!(ctrl.choose_k(4, 2), 0);
+        assert!(ctrl.ewma_tps(4).is_some());
+        // Independent bucket B=8 stays active until observed directly.
+        assert_eq!(ctrl.choose_k(8, 2), 2);
+
+        // After 31 more suspended calls (32 total), controller probes DFlash2 again.
+        for _ in 0..30 {
+            assert_eq!(ctrl.choose_k(4, 2), 0);
+        }
+        assert_eq!(ctrl.choose_k(4, 2), 2);
+        // Strong probe acceptance re-enables Batched DFlash2 immediately.
+        ctrl.observe(6, 8, 4, 22.0);
+        assert_eq!(ctrl.choose_k(4, 2), 2);
+        assert!(ctrl.ewma_accept(4) > 0.7);
     }
 }

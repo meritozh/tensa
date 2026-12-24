@@ -31,7 +31,10 @@ use tensa_runtime::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use super::metrics::ServerMetrics;
+use super::{
+    metrics::ServerMetrics,
+    prefix_disk::{DiskPrefixTier, l3_snapshot_name, prefix_disk_budget_bytes_from_env},
+};
 
 /// Minimum shared prefix token count required to trigger an automatic prefix-cache hit.
 const MIN_AUTO_PREFIX_HIT: usize = 16;
@@ -937,6 +940,8 @@ struct PrefixCache<V = EngineCache> {
     next_id: u64,
     recycle: Vec<V>,
     max_recycle: usize,
+    disk_l3: DiskPrefixTier,
+    metrics: Option<Arc<ServerMetrics>>,
 }
 
 impl<V> PrefixCache<V> {
@@ -954,7 +959,14 @@ impl<V> PrefixCache<V> {
             next_id: 1,
             recycle: Vec::new(),
             max_recycle,
+            disk_l3: DiskPrefixTier::new(0),
+            metrics: None,
         }
+    }
+
+    fn configure_l3(&mut self, max_disk_bytes: u64, metrics: Arc<ServerMetrics>) {
+        self.disk_l3 = DiskPrefixTier::new(max_disk_bytes);
+        self.metrics = Some(metrics);
     }
 
     fn alloc_id(&mut self) -> String {
@@ -1122,23 +1134,16 @@ impl<V> PrefixCache<V> {
 
     /// Evicts one unpinned LRU entry, preferring non-`SystemHeader` entries so shared system/tool
     /// prompts and live pinned contexts survive multi-agent churn.
-    fn evict_one(&mut self) -> bool {
+    fn evict_one_entry(&mut self) -> Option<PrefixEntry<V>> {
         self.expire_pins(Instant::now());
         let victim_idx = self
             .entries
             .iter()
             .position(|e| !e.pinned && e.kind != PrefixKind::SystemHeader)
-            .or_else(|| self.entries.iter().position(|e| !e.pinned));
-        let Some(idx) = victim_idx else {
-            return false;
-        };
-        if let Some(old) = self.entries.remove(idx) {
-            self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
-            self.recycle_cache(old.cache);
-            true
-        } else {
-            false
-        }
+            .or_else(|| self.entries.iter().position(|e| !e.pinned))?;
+        let old = self.entries.remove(victim_idx)?;
+        self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+        Some(old)
     }
 
     /// Proactively evicts oldest unpinned non-header entries BEFORE a large incoming prefill so
@@ -1179,10 +1184,24 @@ impl<V> PrefixCache<V> {
         kind: PrefixKind,
         keep_pregen_len: Option<usize>,
     ) {
+        let evicted = self.insert_collecting_evicted(token_ids, cache, kind, keep_pregen_len);
+        for old in evicted {
+            self.recycle_cache(old.cache);
+        }
+    }
+
+    fn insert_collecting_evicted(
+        &mut self,
+        token_ids: Vec<u32>,
+        cache: V,
+        kind: PrefixKind,
+        keep_pregen_len: Option<usize>,
+    ) -> Vec<PrefixEntry<V>> {
+        let mut evicted_out = Vec::new();
         let new_len = token_ids.len();
         if self.max_entries == 0 || new_len < MIN_AUTO_PREFIX_HIT {
             self.recycle_cache(cache);
-            return;
+            return evicted_out;
         }
         let now = Instant::now();
         self.expire_pins(now);
@@ -1231,7 +1250,9 @@ impl<V> PrefixCache<V> {
             || (self.total_tokens.saturating_add(new_len) > self.max_tokens
                 && !self.entries.is_empty())
         {
-            if !self.evict_one() {
+            if let Some(victim) = self.evict_one_entry() {
+                evicted_out.push(victim);
+            } else {
                 break;
             }
         }
@@ -1254,6 +1275,7 @@ impl<V> PrefixCache<V> {
         } else {
             self.recycle_cache(cache);
         }
+        evicted_out
     }
 }
 
@@ -1527,13 +1549,87 @@ impl PrefixCache<EngineCache> {
         model: &EngineModel,
         prompt_ids: &[u32],
     ) -> std::result::Result<Option<(EngineCache, usize)>, String> {
+        let l1_len = self.longest_match_len(prompt_ids);
+        // Check L3 NVMe tier (`clade:DES-478` V5-P2) whenever it holds a strictly longer prefix
+        // than L1 GPU RAM, transparently reloading from disk and gracefully falling back on any
+        // fingerprint mismatch or missing snapshot.
+        if let Some((l3_name, l3_len)) = self.disk_l3.match_longest_beyond(prompt_ids, l1_len) {
+            match model.load_cache_snapshot(&l3_name) {
+                Ok(loaded) if loaded.token_ids.len() == l3_len => {
+                    if let Some(ref m) = self.metrics {
+                        m.record_prefix_l3_hit();
+                    }
+                    tracing::debug!(
+                        snapshot = %l3_name,
+                        tokens = l3_len,
+                        l1_len,
+                        "recalled longer prefix from automatic L3 NVMe tier"
+                    );
+                    return Ok(Some((loaded.cache, l3_len)));
+                }
+                Ok(_) => {
+                    self.disk_l3.remove_by_name(&l3_name);
+                    let _ = model.delete_cache_snapshot(&l3_name);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        snapshot = %l3_name,
+                        error = %err,
+                        "evicting stale/incompatible L3 NVMe prefix entry"
+                    );
+                    self.disk_l3.remove_by_name(&l3_name);
+                    let _ = model.delete_cache_snapshot(&l3_name);
+                    if let Some(ref m) = self.metrics {
+                        m.set_prefix_l3_bytes(self.disk_l3.total_bytes());
+                    }
+                }
+            }
+        }
         self.match_longest_with(prompt_ids, |c| {
             model.clone_cache(c).map_err(|e| e.to_string())
         })
     }
 
+    fn spill_evicted_to_l3(&mut self, model: &EngineModel, mut evicted: PrefixEntry<EngineCache>) {
+        if self.disk_l3.should_spill(&evicted.token_ids) {
+            let name = l3_snapshot_name(&evicted.token_ids);
+            let save_res = if evicted.cache.is_qsa_frozen_q8() {
+                model.clone_cache(&evicted.cache).and_then(|mut live| {
+                    model.save_cache_snapshot(&mut live, &evicted.token_ids, &name, true)
+                })
+            } else {
+                model.save_cache_snapshot(&mut evicted.cache, &evicted.token_ids, &name, true)
+            };
+            match save_res {
+                Ok(saved) => {
+                    self.disk_l3.record_spilled(
+                        name,
+                        evicted.token_ids,
+                        saved.total_disk_bytes,
+                        |old_name| {
+                            let _ = model.delete_cache_snapshot(old_name);
+                        },
+                    );
+                    if let Some(ref m) = self.metrics {
+                        m.record_prefix_l3_spill();
+                        m.set_prefix_l3_bytes(self.disk_l3.total_bytes());
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        tokens = evicted.token_ids.len(),
+                        "automatic L3 NVMe prefix spill skipped"
+                    );
+                }
+            }
+        }
+        self.recycle_cache(evicted.cache);
+    }
+
     /// Compresses dense BF16 QSA layers to symmetric INT8 (`clade:DES-477` V4-P3) before storing
-    /// the frozen snapshot inside `PrefixCache`, delivering `>= 2x` effective KV cache capacity.
+    /// the frozen snapshot inside `PrefixCache`, and automatically spills evicted L1 entries to
+    /// the bounded L3 NVMe tier (`clade:DES-478` V5-P2).
     fn insert_compressed(
         &mut self,
         model: &EngineModel,
@@ -1545,7 +1641,19 @@ impl PrefixCache<EngineCache> {
         if self.max_entries > 0 && token_ids.len() >= MIN_AUTO_PREFIX_HIT {
             let _ = model.compress_cache_for_prefix(&mut cache);
         }
-        self.insert(token_ids, cache, kind, keep_pregen_len);
+        let evicted = self.insert_collecting_evicted(token_ids, cache, kind, keep_pregen_len);
+        for old in evicted {
+            self.spill_evicted_to_l3(model, old);
+        }
+    }
+
+    fn clear_disk_l3(&mut self, model: &EngineModel) {
+        self.disk_l3.clear_all(|name| {
+            let _ = model.delete_cache_snapshot(name);
+        });
+        if let Some(ref m) = self.metrics {
+            m.set_prefix_l3_bytes(0);
+        }
     }
 
     /// Pops a live (uncompressed) recycled `EngineCache` from the free-list, dropping any
@@ -1570,19 +1678,24 @@ impl Drop for LivenessGuard {
 }
 
 /// Owned stateful `llguidance` driver implementing [`GrammarDriver`] with optional delayed
-/// activation after `</think>`.
+/// activation after `</think>` and exact speculative tree rollback (`clade:DES-478` V5-P1).
 struct OwnedGrammarDriver {
     matcher: GuidanceMatcher,
     activate_after: Option<u32>,
     active: bool,
+    committed_total: usize,
+    activated_at: Option<usize>,
 }
 
 impl OwnedGrammarDriver {
     fn new(matcher: GuidanceMatcher, activate_after: Option<u32>) -> Self {
+        let active = activate_after.is_none();
         Self {
             matcher,
             activate_after,
-            active: activate_after.is_none(),
+            active,
+            committed_total: 0,
+            activated_at: active.then_some(0),
         }
     }
 }
@@ -1604,12 +1717,48 @@ impl GrammarDriver for OwnedGrammarDriver {
 
     fn commit_token(&mut self, tok: u32) -> std::result::Result<(), String> {
         if !self.active {
+            self.committed_total = self.committed_total.saturating_add(1);
             if Some(tok) == self.activate_after {
                 self.active = true;
+                self.activated_at = Some(self.committed_total);
             }
             return Ok(());
         }
-        self.matcher.commit_token(tok).map_err(|e| e.to_string())
+        self.matcher.commit_token(tok).map_err(|e| e.to_string())?;
+        self.committed_total = self.committed_total.saturating_add(1);
+        Ok(())
+    }
+
+    fn supports_speculative(&self) -> bool {
+        true
+    }
+
+    fn rollback(&mut self, num_tokens: usize) -> std::result::Result<(), String> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        let new_total = self.committed_total.saturating_sub(num_tokens);
+        if let Some(act_at) = self.activated_at {
+            let old_matcher_len = self.committed_total.saturating_sub(act_at);
+            let new_matcher_len = new_total.saturating_sub(act_at);
+            let to_rb = old_matcher_len.saturating_sub(new_matcher_len);
+            if to_rb > 0 {
+                self.matcher.rollback(to_rb).map_err(|e| e.to_string())?;
+            }
+            if new_total < act_at && self.activate_after.is_some() {
+                self.active = false;
+                self.activated_at = None;
+            }
+        }
+        self.committed_total = new_total;
+        Ok(())
+    }
+
+    fn compute_ff_tokens(&mut self) -> Vec<u32> {
+        if !self.active {
+            return Vec::new();
+        }
+        self.matcher.compute_ff_tokens()
     }
 }
 
@@ -1754,6 +1903,8 @@ fn run_gpu_thread(
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
     let mut prefix_cache =
         PrefixCache::with_recycle_pool(max_prefix_cache, prefix_token_budget, max_active_sessions);
+    let prefix_l3_bytes = prefix_disk_budget_bytes_from_env();
+    prefix_cache.configure_l3(prefix_l3_bytes, Arc::clone(&metrics));
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
     let mut active_sessions: Vec<ActiveSession> = Vec::new();
     let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
@@ -1772,6 +1923,7 @@ fn run_gpu_thread(
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&k| k <= 3);
     let mut adaptive_mtp = qwen4_rs_engine::AdaptiveMtpController::new(batched_mtp_k_override);
+    let mut adaptive_dflash2 = qwen4_rs_engine::AdaptiveDFlash2Controller::from_env();
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -2553,7 +2705,7 @@ fn run_gpu_thread(
                                 && (2..=8).contains(&real_b)
                                 && model.has_dflash2()
                                 && cur_sessions.iter().all(|s| s.session.has_batched_dflash2());
-                            let can_batched_df = if all_dflash2_eligible {
+                            let can_batched_df_hw = if all_dflash2_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
                                     Vec::with_capacity(real_b);
                                 for s in &mut cur_sessions {
@@ -2563,6 +2715,12 @@ fn run_gpu_thread(
                             } else {
                                 false
                             };
+                            let df_chosen_k = if can_batched_df_hw {
+                                adaptive_dflash2.choose_k(real_b, 2)
+                            } else {
+                                0
+                            };
+                            let can_batched_df = df_chosen_k >= 2;
 
                             let (can_k1, can_k2, can_k3) = if !can_batched_df && all_mtp_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
@@ -2809,13 +2967,22 @@ fn run_gpu_thread(
                                             && all_unbounded
                                             && cycle_ms < 60.0
                                         {
-                                            adaptive_mtp.observe_with_cycle_ms(
-                                                step_acc,
-                                                step_drafted,
-                                                real_b,
-                                                chosen_k,
-                                                cycle_ms,
-                                            );
+                                            if can_batched_df {
+                                                adaptive_dflash2.observe(
+                                                    step_acc,
+                                                    step_drafted,
+                                                    real_b,
+                                                    cycle_ms,
+                                                );
+                                            } else {
+                                                adaptive_mtp.observe_with_cycle_ms(
+                                                    step_acc,
+                                                    step_drafted,
+                                                    real_b,
+                                                    chosen_k,
+                                                    cycle_ms,
+                                                );
+                                            }
                                         }
                                     }
                                     Err(e) => {
@@ -3189,6 +3356,7 @@ fn run_gpu_thread(
         }
     }
 
+    prefix_cache.clear_disk_l3(&model);
     shared_ctx.with_autoreleasepool(|| {
         drop(batched_ws);
         drop(active_sessions);
