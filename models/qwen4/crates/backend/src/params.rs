@@ -685,3 +685,58 @@ impl Default for SpecTreeMetaW8 {
 }
 
 const _: () = assert!(std::mem::size_of::<SpecTreeMetaW8>() == 136);
+
+/// Uniform descriptor for V4-P2 lossless stochastic multi-branch tree verification (`W <= 8`,
+/// `gpu_tree_verify_sample_w8_native`, `clade:DES-477`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpecTreeSampleW8 {
+    /// Active tree width `W` (`1..=8`, anchor + drafted nodes).
+    pub width: u32,
+    /// Active vocabulary row width `V`.
+    pub v: u32,
+    /// Non-zero when `vocab_map` translates compact indices to original token IDs.
+    pub use_vocab_map: u32,
+    /// Philox RNG stage salt.
+    pub stage_salt: u32,
+    /// Number of distinct drafted children (`0..=7`) attached to each tree node `u`.
+    pub child_count: [u32; 8],
+    /// Distinct child token IDs for each tree node `u` (`child_toks[u][0..child_count[u]]`).
+    pub child_toks: [[u32; 8]; 8],
+}
+
+impl Default for SpecTreeSampleW8 {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            v: 0,
+            use_vocab_map: 0,
+            stage_salt: 0x42,
+            child_count: [0; 8],
+            child_toks: [[u32::MAX; 8]; 8],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<SpecTreeSampleW8>() == 304);
+
+/// Uniform parameters for V4-P3 `PrefixCache` Q8 QSA KV compression/decompression
+/// (`qsa_kv_quantize_q8_native` / `qsa_kv_dequantize_q8_native`, `clade:DES-477`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QsaKvQ8Params {
+    /// Number of KV heads (`HK`, e.g. 2).
+    pub hk: u32,
+    /// Active token length to quantize or dequantize.
+    pub len: u32,
+    /// Source time-axis stride (`src_max_ctx`).
+    pub src_max_ctx: u32,
+    /// Destination time-axis stride (`dst_max_ctx`).
+    pub dst_max_ctx: u32,
+    /// Head dimension (`D`, e.g. 256).
+    pub d: u32,
+    /// Padding to 8-byte alignment.
+    pub pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<QsaKvQ8Params>() == 24);

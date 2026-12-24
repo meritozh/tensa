@@ -29,8 +29,8 @@ use crate::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
-        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams,
-        RequantParams, SampleParams, SpecTreeMetaW8,
+        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params, QsaParams,
+        QsaRemapParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -63,6 +63,14 @@ struct P4AdvancedKernels<B: Backend> {
     moe_chained_nax: Option<B::Kernel>,
     moe_chained_sync: Option<B::Buffer>,
     use_chained_moe: bool,
+    qsa_dense_prefill_nax: Option<B::Kernel>,
+    qsa_indexed_prefill_nax: Option<B::Kernel>,
+    use_qsa_nax: bool,
+    tree_verify_sample_w8: Option<B::Kernel>,
+    qsa_kv_quantize_q8: Option<B::Kernel>,
+    qsa_kv_dequantize_q8: Option<B::Kernel>,
+    moe_gate_up_swiglu_3b: Option<B::Kernel>,
+    moe_down_combine_3b: Option<B::Kernel>,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -115,6 +123,17 @@ impl<B: Backend> P4AdvancedKernels<B> {
             None
         };
 
+        let qsa_dense_prefill_nax = lib.kernel("qsa_dense_sdpa_prefill_nax").ok();
+        let qsa_indexed_prefill_nax = lib.kernel("qsa_indexed_sdpa_prefill_nax").ok();
+        let use_qsa_nax = !std::env::var("TENSA_QSA_NAX")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let tree_verify_sample_w8 = lib.kernel("gpu_tree_verify_sample_w8_native").ok();
+        let qsa_kv_quantize_q8 = lib.kernel("qsa_kv_quantize_q8_native").ok();
+        let qsa_kv_dequantize_q8 = lib.kernel("qsa_kv_dequantize_q8_native").ok();
+        let moe_gate_up_swiglu_3b = lib.kernel("moe_gate_up_swiglu_qmv_3b").ok();
+        let moe_down_combine_3b = lib.kernel("moe_down_combine_qmv_3b").ok();
+
         Ok(Self {
             gdn_wy_solve,
             gdn_wy_scan,
@@ -128,6 +147,14 @@ impl<B: Backend> P4AdvancedKernels<B> {
             moe_chained_nax,
             moe_chained_sync,
             use_chained_moe,
+            qsa_dense_prefill_nax,
+            qsa_indexed_prefill_nax,
+            use_qsa_nax,
+            tree_verify_sample_w8,
+            qsa_kv_quantize_q8,
+            qsa_kv_dequantize_q8,
+            moe_gate_up_swiglu_3b,
+            moe_down_combine_3b,
         })
     }
 }
@@ -1968,6 +1995,227 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(4, &params)?;
         batch.set_bytes(5, &tree)?;
         batch.dispatch_threads((32, new_blocks as usize, 1), (32, 1, 1))
+    }
+
+    /// Returns `true` when portable 3-bit g64 routed MoE decode kernels (`TENSA_MOE_BITS=3`,
+    /// `clade:DES-477` V4-P5) are loaded.
+    #[must_use]
+    pub const fn has_moe_3b(&self) -> bool {
+        self.p4.moe_gate_up_swiglu_3b.is_some() && self.p4.moe_down_combine_3b.is_some()
+    }
+
+    /// Encodes fused 3-bit g64 routed MoE `gate_proj + up_proj + SwiGLU` (`clade:DES-477` V4-P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if 3-bit MoE kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_swiglu_3b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.moe_gate_up_swiglu_3b else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_gate_up_swiglu_3b",
+                reason: "3-bit MoE kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let num_sgs = (params.i as usize).div_ceil(2);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        let grid_z = (params.s as usize) * (params.top_k as usize);
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, gate_w)?;
+        batch.set_buffer(3, gate_s)?;
+        batch.set_buffer(4, gate_b)?;
+        batch.set_buffer(5, up_w)?;
+        batch.set_buffer(6, up_s)?;
+        batch.set_buffer(7, up_b)?;
+        batch.set_buffer(8, inter_out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
+    }
+
+    /// Encodes fused 3-bit g64 routed MoE `down_proj + weighted combine + sigmoid(shared_gate) *
+    /// shared_out` (`clade:DES-477` V4-P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if 3-bit MoE kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_combine_3b(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.moe_down_combine_3b else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_combine_3b",
+                reason: "3-bit MoE kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let num_sgs = (params.d as usize).div_ceil(4);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, down_b)?;
+        batch.set_buffer(6, shared_out)?;
+        batch.set_buffer(7, shared_gate_logit)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Returns `true` when portable `PrefixCache` Q8 QSA KV compression kernels are loaded.
+    #[must_use]
+    pub const fn has_qsa_kv_q8(&self) -> bool {
+        self.p4.qsa_kv_quantize_q8.is_some() && self.p4.qsa_kv_dequantize_q8.is_some()
+    }
+
+    /// Quantizes dense QSA BF16 `[HK, src_max_ctx, D]` K/V caches into compact symmetric INT8
+    /// `[HK, dst_max_ctx, D]` + per-(head, token) FP32 scales (`clade:DES-477` V4-P3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Q8 KV kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_kv_quantize_q8(
+        &self,
+        batch: &mut B::Batch,
+        k_bf16: B::View<'_>,
+        v_bf16: B::View<'_>,
+        k_i8: B::View<'_>,
+        v_i8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        params: QsaKvQ8Params,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.qsa_kv_quantize_q8 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_kv_quantize_q8",
+                reason: "Q8 KV quantize kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.len == 0 || params.hk == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, k_bf16)?;
+        batch.set_buffer(1, v_bf16)?;
+        batch.set_buffer(2, k_i8)?;
+        batch.set_buffer(3, v_i8)?;
+        batch.set_buffer(4, k_scales)?;
+        batch.set_buffer(5, v_scales)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threadgroups((params.len as usize, params.hk as usize, 1), (256, 1, 1))
+    }
+
+    /// Dequantizes compact symmetric INT8 `[HK, src_max_ctx, D]` QSA K/V snapshots directly into
+    /// live BF16 `[HK, dst_max_ctx, D]` KV buffers (`clade:DES-477` V4-P3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Q8 KV kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_kv_dequantize_q8(
+        &self,
+        batch: &mut B::Batch,
+        k_i8: B::View<'_>,
+        v_i8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        k_bf16: B::View<'_>,
+        v_bf16: B::View<'_>,
+        params: QsaKvQ8Params,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.qsa_kv_dequantize_q8 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_kv_dequantize_q8",
+                reason: "Q8 KV dequantize kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.len == 0 || params.hk == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, k_i8)?;
+        batch.set_buffer(1, v_i8)?;
+        batch.set_buffer(2, k_scales)?;
+        batch.set_buffer(3, v_scales)?;
+        batch.set_buffer(4, k_bf16)?;
+        batch.set_buffer(5, v_bf16)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threadgroups((params.len as usize, params.hk as usize, 1), (256, 1, 1))
+    }
+
+    /// Returns `true` when lossless stochastic multi-branch tree verification (`W <= 8`) is loaded.
+    #[must_use]
+    pub const fn has_tree_verify_sample(&self) -> bool {
+        self.p4.tree_verify_sample_w8.is_some()
+    }
+
+    /// Encodes 3-pass exact multi-branch deterministic-set stochastic tree verification (`W <= 8`,
+    /// `clade:DES-477` V4-P2), preserving exact target sampling distribution `p(v)` at every node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the kernel is unavailable or `params.width == 0`.
+    pub fn tree_verify_sample_w8(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        slot_descs: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        params: SpecTreeSampleW8,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.tree_verify_sample_w8 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "tree_verify_sample_w8",
+                reason: "stochastic tree verify kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.width == 0 || params.width > 8 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "tree_verify_sample_w8",
+                reason: format!("width {} out of 1..=8", params.width),
+            });
+        }
+        let vm = match vocab_map {
+            Some(v) => B::reborrow(v),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, slot_descs)?;
+        batch.set_buffer(2, vm)?;
+        batch.set_buffer(3, out_tok_ids)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((params.width as usize, 1, 1), (256, 1, 1))
     }
 
     /// Returns `true` when indirect GPU-pointer paged MoE expert slab kernels are available.
@@ -4609,9 +4857,26 @@ impl<B: Backend> Qwen4Kernels<B> {
         gated_out: B::View<'_>,
         params: QsaParams,
     ) -> Result<()> {
-        let use_gqa8 =
+        let is_gqa8 =
             params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
-        if use_gqa8 {
+        if self.p4.use_qsa_nax
+            && is_gqa8
+            && params.offset.saturating_add(params.s) >= 64
+            && let Some(nax_k) = &self.p4.qsa_dense_prefill_nax
+        {
+            batch.set_kernel(nax_k)?;
+            batch.set_buffer(0, q_buf)?;
+            batch.set_buffer(1, k_cache)?;
+            batch.set_buffer(2, v_cache)?;
+            batch.set_buffer(3, proj_all)?;
+            batch.set_buffer(4, gated_out)?;
+            batch.set_bytes(5, &params)?;
+            return batch.dispatch_threadgroups(
+                (1, params.hk as usize, (params.s as usize).div_ceil(4)),
+                (256, 1, 1),
+            );
+        }
+        if is_gqa8 {
             batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
         } else {
             batch.set_kernel(&self.qsa_dense_sdpa_gated)?;
@@ -4622,12 +4887,43 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(3, proj_all)?;
         batch.set_buffer(4, gated_out)?;
         batch.set_bytes(5, &params)?;
-        let grid_y = if use_gqa8 {
+        let grid_y = if is_gqa8 {
             params.hk as usize
         } else {
             params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
+    }
+
+    /// Directly invokes baseline (non-NAX) dense QSA prefill for A/B parity tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_dense_sdpa_prefill_baseline(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, params.hk as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Returns `true` when Metal 4.1 NAX FlashAttention QSA prefill kernels are loaded.
+    #[must_use]
+    pub const fn has_qsa_prefill_nax(&self) -> bool {
+        self.p4.qsa_dense_prefill_nax.is_some() && self.p4.qsa_indexed_prefill_nax.is_some()
     }
 
     /// Encodes zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append, followed by
@@ -6342,7 +6638,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         let use_gqa8 = qsa_params.s >= 8
             && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
             && qsa_params.d == 256;
-        if use_gqa8 {
+        if self.p4.use_qsa_nax
+            && use_gqa8
+            && sel_k >= 64
+            && let Some(nax_k) = &self.p4.qsa_indexed_prefill_nax
+        {
+            batch.set_kernel(nax_k)?;
+        } else if use_gqa8 {
             batch.set_kernel(&self.qsa_indexed_sdpa_prefill_gqa8)?;
         } else {
             batch.set_kernel(&self.qsa_indexed_sdpa_gated)?;
@@ -6366,6 +6668,50 @@ impl<B: Backend> Qwen4Kernels<B> {
             qsa_params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+
+    /// Directly invokes baseline (non-NAX) indexed QSA prefill for A/B parity tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_prefill_baseline(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        batch.set_kernel(&self.qsa_indexed_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, tok_indices)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaSparseParams {
+                base: qsa_params,
+                sel_k,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            (1, qsa_params.hk as usize, qsa_params.s as usize),
+            (256, 1, 1),
+        )
     }
 
     /// Encodes Stage 4 of indexed QSA: sparse GQA SDPA + fused `mul_sigmoid` gate.

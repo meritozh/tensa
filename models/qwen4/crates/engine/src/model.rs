@@ -24,8 +24,8 @@ use qwen4_rs_backend::{
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
-    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
-    SpecTreeMetaW8, should_requantize_shared_tensor,
+    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet,
+    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -37,6 +37,13 @@ pub(crate) struct DFlashLeviathanViews<'a, B: Backend> {
     pub(crate) draft_dist: B::View<'a>,
     pub(crate) out_accepted: B::View<'a>,
     pub(crate) sparse_m: u32,
+}
+
+/// Views for exact GPU lossless stochastic multi-branch tree verification (`W <= 8`,
+/// `clade:DES-477` V4-P2).
+pub(crate) struct DFlashTreeSampleViews<'a, B: Backend> {
+    pub(crate) slot_descs: B::View<'a>,
+    pub(crate) params: SpecTreeSampleW8,
 }
 
 /// Deferred target-cache commit/rollback carried between consecutive DFlash2 verify rounds
@@ -59,8 +66,8 @@ use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
     dflash2::{
-        DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Config, DFlash2Model, DraftProposal,
-        dflash2_dir_from_env,
+        DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Config, DFlash2Model, DFlash2Session,
+        DraftProposal, dflash2_dir_from_env,
     },
     disk_ple::{DiskPleTable, ple_disk_from_env},
     error::{EngineError, Result},
@@ -228,6 +235,20 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
         switch_down_w: B::Buffer,
         switch_down_s: B::Buffer,
     },
+    /// Opt-in 3-bit g64 affine routed 256-expert MoE stacks (`TENSA_MOE_BITS=3`,
+    /// `clade:DES-477` V4-P5), cutting routed MoE bandwidth by ~22% and wired memory by ~3.6 GiB
+    /// while keeping shared experts, attention, GDN, PLE, and `lm_head` at full precision.
+    Raw3b {
+        switch_gate_w: B::Buffer,
+        switch_gate_s: B::Buffer,
+        switch_gate_b: B::Buffer,
+        switch_up_w: B::Buffer,
+        switch_up_s: B::Buffer,
+        switch_up_b: B::Buffer,
+        switch_down_w: B::Buffer,
+        switch_down_s: B::Buffer,
+        switch_down_b: B::Buffer,
+    },
     /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
     /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
     Paged { layer_idx: usize },
@@ -237,6 +258,17 @@ impl<B: Backend> MoeRoutedWeights<B> {
     pub(crate) fn push_buffers<'a>(&'a self, v: &mut Vec<&'a B::Buffer>) {
         match self {
             Self::Raw {
+                switch_gate_w,
+                switch_gate_s,
+                switch_gate_b,
+                switch_up_w,
+                switch_up_s,
+                switch_up_b,
+                switch_down_w,
+                switch_down_s,
+                switch_down_b,
+            }
+            | Self::Raw3b {
                 switch_gate_w,
                 switch_gate_s,
                 switch_gate_b,
@@ -613,6 +645,9 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     /// Lazily cached host-visible per-slot sampling descriptors for 1-launch batched prefill
     /// sampling `(cap_slots, buf)` (`clade:RFC-132`).
     prefill_sample_descs: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible feature capture buffer for Batched Continuous-Batching DFlash2
+    /// (`[3 * B, concat_dim]` BF16, `clade:DES-477` V4-P4).
+    dflash2_cap_buf: Option<(usize, B::Buffer)>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -1442,6 +1477,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     }
                     MoeRoutedWeights::Marlin { .. }
                     | MoeRoutedWeights::Mxfp4 { .. }
+                    | MoeRoutedWeights::Raw3b { .. }
                     | MoeRoutedWeights::Paged { .. } => None,
                 };
                 if let Some(m) = new_routed {
@@ -1454,6 +1490,119 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 converted_layers = moe_converted,
                 elapsed_ms = t_moe_mx.elapsed().as_secs_f64() * 1e3,
                 "on-load OCP MXFP4 routed MoE requantization complete"
+            );
+        }
+
+        // Optional on-load GPU requantization of routed 256-expert MoE stacks to 3-bit g64 via
+        // `TENSA_MOE_BITS=3` (`clade:DES-477` V4-P5). Keeps shared experts, attention, GDN, PLE,
+        // and `lm_head` at full precision while cutting wired GPU memory by ~3.6 GiB and active
+        // routed MoE weight traffic by ~22%!
+        let moe_3b = std::env::var("TENSA_MOE_BITS")
+            .ok()
+            .is_some_and(|v| v.trim() == "3");
+        if moe_3b && !moe_mxfp4 && pipes.has_moe_3b() {
+            let t_moe_3b = Instant::now();
+            let mut moe_3b_converted = 0_usize;
+            let gu_rows = tc.num_experts * tc.moe_intermediate_size;
+            let dn_rows = tc.num_experts * tc.hidden_size;
+            let gu_w_bytes = (gu_rows as usize) * (tc.hidden_size as usize) * 3 / 8;
+            let gu_sb_bytes = (gu_rows as usize) * ((tc.hidden_size / 64) as usize) * 2;
+            let dn_w_bytes = (dn_rows as usize) * (tc.moe_intermediate_size as usize) * 3 / 8;
+            let dn_sb_bytes = (dn_rows as usize) * ((tc.moe_intermediate_size / 64) as usize) * 2;
+            for l in &mut layers {
+                let new_routed = match &l.mlp.routed {
+                    MoeRoutedWeights::Raw {
+                        switch_gate_w,
+                        switch_gate_s,
+                        switch_gate_b,
+                        switch_up_w,
+                        switch_up_s,
+                        switch_up_b,
+                        switch_down_w,
+                        switch_down_s,
+                        switch_down_b,
+                    } => {
+                        let gw = ctx.alloc_buffer(gu_w_bytes, Placement::Device)?;
+                        let gs = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let gb = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let uw = ctx.alloc_buffer(gu_w_bytes, Placement::Device)?;
+                        let us = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let ub = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let dw = ctx.alloc_buffer(dn_w_bytes, Placement::Device)?;
+                        let ds = ctx.alloc_buffer(dn_sb_bytes, Placement::Device)?;
+                        let db = ctx.alloc_buffer(dn_sb_bytes, Placement::Device)?;
+                        let gu_p = RequantParams {
+                            n: gu_rows,
+                            k: tc.hidden_size,
+                            src_bits: 4,
+                            src_g: 64,
+                            dst_bits: 3,
+                        };
+                        let dn_p = RequantParams {
+                            n: dn_rows,
+                            k: tc.moe_intermediate_size,
+                            src_bits: 4,
+                            src_g: 64,
+                            dst_bits: 3,
+                        };
+                        let mut batch = ctx.begin_concurrent_batch(true)?;
+                        pipes.requantize_affine_g64(
+                            &mut batch,
+                            switch_gate_w.view(),
+                            switch_gate_s.view(),
+                            switch_gate_b.view(),
+                            gw.view(),
+                            gs.view(),
+                            gb.view(),
+                            gu_p,
+                        )?;
+                        pipes.requantize_affine_g64(
+                            &mut batch,
+                            switch_up_w.view(),
+                            switch_up_s.view(),
+                            switch_up_b.view(),
+                            uw.view(),
+                            us.view(),
+                            ub.view(),
+                            gu_p,
+                        )?;
+                        pipes.requantize_affine_g64(
+                            &mut batch,
+                            switch_down_w.view(),
+                            switch_down_s.view(),
+                            switch_down_b.view(),
+                            dw.view(),
+                            ds.view(),
+                            db.view(),
+                            dn_p,
+                        )?;
+                        batch.commit_and_wait()?;
+                        Some(MoeRoutedWeights::Raw3b {
+                            switch_gate_w: gw,
+                            switch_gate_s: gs,
+                            switch_gate_b: gb,
+                            switch_up_w: uw,
+                            switch_up_s: us,
+                            switch_up_b: ub,
+                            switch_down_w: dw,
+                            switch_down_s: ds,
+                            switch_down_b: db,
+                        })
+                    }
+                    MoeRoutedWeights::Marlin { .. }
+                    | MoeRoutedWeights::Mxfp4 { .. }
+                    | MoeRoutedWeights::Raw3b { .. }
+                    | MoeRoutedWeights::Paged { .. } => None,
+                };
+                if let Some(m) = new_routed {
+                    l.mlp.routed = m;
+                    moe_3b_converted += 1;
+                }
+            }
+            tracing::info!(
+                converted_layers = moe_3b_converted,
+                elapsed_ms = t_moe_3b.elapsed().as_secs_f64() * 1e3,
+                "on-load 3-bit g64 routed MoE requantization complete (TENSA_MOE_BITS=3)"
             );
         }
 
@@ -1791,12 +1940,25 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates GPU backend or out-of-range errors.
     pub fn embed_row_f32(&self, token_id: u32) -> Result<Vec<f32>> {
-        extract_quant_embed_row(
+        let mut out = vec![0.0_f32; self.config.text_config.hidden_size as usize];
+        self.embed_row_f32_into(token_id, &mut out)?;
+        Ok(out)
+    }
+
+    /// Extracts one target `embed_tokens` row directly into `out` (`len == hidden_size`) with
+    /// zero heap allocation on unified-memory backends (`clade:DES-477` V4-P2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if `token_id` or `out.len()` is out of range.
+    pub fn embed_row_f32_into(&self, token_id: u32, out: &mut [f32]) -> Result<()> {
+        extract_quant_embed_row_into(
             &*self.ctx,
             &self.pipes,
             &self.embed,
             &self.config.text_config,
             token_id,
+            out,
         )
     }
 
@@ -2085,6 +2247,24 @@ impl<B: Backend> Qwen4Model<B> {
             &self.config.text_config,
             self.eos_token_id,
         )
+    }
+
+    /// Compresses dense BF16 QSA layers inside a frozen `PrefixCache` snapshot into compact
+    /// symmetric INT8 (`LayerCache::QsaFrozenQ8`, `clade:DES-477` V4-P3), cutting KV memory by
+    /// `>= 2x` (plus trimming `max_ctx - offset` slack). Enabled by default; opt-out via
+    /// `TENSA_PREFIX_CACHE_Q8=0`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation or kernel dispatch errors.
+    pub fn compress_cache_for_prefix(&self, cache: &mut ModelCache<B>) -> Result<usize> {
+        let disabled = std::env::var("TENSA_PREFIX_CACHE_Q8")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        if disabled || !self.pipes.has_qsa_kv_q8() {
+            return Ok(0);
+        }
+        cache.compress_qsa_to_q8(&*self.ctx, &self.pipes, &self.config.text_config)
     }
 
     /// Resets a recycled [`ModelCache`] in place for a new request without reallocating its
@@ -2500,6 +2680,7 @@ impl<B: Backend> Qwen4Model<B> {
             prefill_mtp_ids_buf: None,
             prefill_gdn_descs: None,
             prefill_sample_descs: None,
+            dflash2_cap_buf: None,
             max_batch: cap,
             max_ctx,
         })
@@ -3962,6 +4143,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 2;
@@ -4001,6 +4183,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 1;
@@ -4616,6 +4799,89 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates invalid-input or GPU errors.
     #[allow(clippy::too_many_lines)]
+    /// Returns `true` when an official DFlash2 parallel block draft model is attached.
+    #[must_use]
+    pub const fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Returns `true` when Batched Continuous-Batching DFlash2 (`B = 2..=8`, `K = 2`,
+    /// `clade:DES-477` V4-P4) can run across all `caches` sharing the single 259 MiB MXFP4
+    /// DFlash2 draft model while keeping per-slot RING8 state isolated.
+    ///
+    /// Opt-out via `TENSA_BATCHED_DFLASH2=0`.
+    #[must_use]
+    pub fn can_batched_dflash2(&self, caches: &[&mut ModelCache<B>]) -> bool {
+        let disabled = std::env::var("TENSA_BATCHED_DFLASH2")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        if disabled
+            || !self.pipes.has_batched_slot_tables()
+            || !self.pipes.has_dflash2()
+            || caches.len() < 2
+            || caches.len() > 8
+        {
+            return false;
+        }
+        let Some(df) = self.dflash2.as_deref() else {
+            return false;
+        };
+        if !df.has_gpu_selector() || df.max_drafts() < 2 {
+            return false;
+        }
+        let sparse_thresh = self.config.text_config.indexer_budget;
+        caches.iter().all(|c| {
+            c.layers.iter().all(|l| match l {
+                LayerCache::DeltaNet { .. } => true,
+                LayerCache::Qsa { offset, .. } => offset.saturating_add(4) <= sparse_thresh,
+                LayerCache::QsaFrozenQ8 { .. }
+                | LayerCache::QsaPaged { .. }
+                | LayerCache::QsaPagedQ4 { .. } => false,
+            })
+        })
+    }
+
+    /// Executes one Batched Continuous-Batching DFlash2 (`B = 2..=8`, `K = 2`) speculative decode
+    /// step (`clade:DES-477` V4-P4):
+    /// 1. Encodes all `B` slots' isolated RING8 DFlash2 draft proposals (`K = 2` tokens each) in
+    ///    ONE shared concurrent GPU command buffer sharing the immutable 259 MiB MXFP4 weights.
+    /// 2. Runs ONE fused 40-layer batched `3 * B` target verify pass (`gdn_verify_1write` + batched
+    ///    QSA/PLE/MoE + DFlash2 feature capture + greedy argmax or exact Leviathan verify).
+    /// 3. Commits each slot via O(1) swap / sparse GDN reject replay and feeds ONLY each slot's
+    ///    committed captured feature rows into its isolated [`DFlash2Session`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU backend errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batched_dflash2_k2_decode(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        df_sessions: &mut [&mut DFlash2Session<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_k2_impl(
+            cur_toks,
+            eos_ids,
+            max_accept,
+            slots,
+            caches,
+            Some(df_sessions),
+            ws,
+        )
+    }
+
+    /// Executes one Single-Graph `K = 2` Batched MTP speculative decode step across `B` slots
+    /// (`Draft1(B) -> Draft2(B) -> Verify(3B)`) with optional per-slot stochastic Leviathan
+    /// verification.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU backend errors.
     pub fn step_batched_mtp_k2_decode_sampled(
         &self,
         cur_toks: &[i32],
@@ -4625,23 +4891,48 @@ impl<B: Backend> Qwen4Model<B> {
         caches: &mut [&mut ModelCache<B>],
         ws: &mut BatchedDecodeWorkspace<B>,
     ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_k2_impl(cur_toks, eos_ids, max_accept, slots, caches, None, ws)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step_batched_k2_impl(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        mut df_sessions: Option<&mut [&mut DFlash2Session<B>]>,
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
         let b = caches.len();
         if b < 2
             || cur_toks.len() != b
             || max_accept.len() != b
             || slots.is_some_and(|s| s.len() != b)
+            || df_sessions.as_ref().is_some_and(|d| d.len() != b)
         {
             return Err(EngineError::InvalidInput(format!(
-                "batched MTP K=2 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
+                "batched K=2 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
                 cur_toks.len(),
                 max_accept.len()
             )));
         }
+        let is_dflash2 = df_sessions.is_some();
         let use_stochastic = slots.is_some_and(|sl| sl.iter().any(|s| !s.sampling.is_greedy()));
-        let Some(mtp) = self.mtp.as_ref() else {
+        if !is_dflash2 && self.mtp.is_none() {
             return Err(EngineError::InvalidInput(
                 "batched MTP K=2 requested on model without MTP head".to_owned(),
             ));
+        }
+        let df_model = if is_dflash2 {
+            Some(self.dflash2.as_deref().ok_or_else(|| {
+                EngineError::InvalidInput(
+                    "batched DFlash2 K=2 requested without loaded DFlash2 model".to_owned(),
+                )
+            })?)
+        } else {
+            None
         };
         let b_u32 = u32::try_from(b)
             .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
@@ -4667,8 +4958,77 @@ impl<B: Backend> Qwen4Model<B> {
         }
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
         self.ensure_batched_mtp_k2_workspace(ws, b_u32)?;
-        let async_prime = ws.async_prime;
+        if let Some(df) = df_model {
+            let cap_bytes = (3 * b) * (df.config().concat_dim() as usize) * 2;
+            let need_realloc = ws
+                .dflash2_cap_buf
+                .as_ref()
+                .is_none_or(|(cap, _)| *cap < cap_bytes);
+            if need_realloc {
+                let buf = self.ctx.alloc_zeroed_buffer(cap_bytes, Placement::Host)?;
+                ws.dflash2_cap_buf = Some((cap_bytes, buf));
+            }
+        }
+        let async_prime = ws.async_prime && !is_dflash2;
         let mut prev_prime = ws.pending_prime.take();
+
+        // Phase 0 (Batched DFlash2): run all `B` isolated RING8 draft passes in ONE shared
+        // concurrent GPU command buffer sharing the 259 MiB MXFP4 DFlash2 weights!
+        let mut df_verify_ids = Vec::new();
+        let mut df_dist_packed = Vec::new();
+        if let (Some(df), Some(df_list)) = (df_model, df_sessions.as_deref_mut()) {
+            let mut anchor_emb = vec![0.0_f32; tc.hidden_size as usize];
+            let mut draft_batch = self.ctx.begin_concurrent_batch(true)?;
+            for (slot_i, df_sess) in df_list.iter_mut().enumerate() {
+                let anchor_tok = cur_toks[slot_i].cast_unsigned();
+                self.embed_row_f32_into(anchor_tok, &mut anchor_emb)?;
+                let (samp, seed) = slots.and_then(|sl| sl.get(slot_i)).map_or_else(
+                    || {
+                        (
+                            SamplingConfig::default(),
+                            0xD1F2_u32.wrapping_add(slot_i as u32),
+                        )
+                    },
+                    |s| (s.sampling, s.step_seed ^ 0xD1F2_u32),
+                );
+                let _ = df.encode_propose_into(
+                    &*self.ctx,
+                    &self.pipes,
+                    &mut draft_batch,
+                    df_sess,
+                    anchor_tok,
+                    &anchor_emb,
+                    &self.lm_head,
+                    self.vocab_map.as_deref(),
+                    None,
+                    2,
+                    samp,
+                    seed,
+                )?;
+            }
+            draft_batch.commit_and_wait()?;
+            df_verify_ids.resize(3 * b, 0_i32);
+            df_verify_ids[..b].copy_from_slice(&cur_toks[..b]);
+            if use_stochastic {
+                df_dist_packed.resize(2 * b * DFLASH2_SPARSE_M, [u32::MAX, 0_u32]);
+            }
+            let mut slot_drafts = [0_u32; 2];
+            let mut slot_dist = [[u32::MAX, 0_u32]; 2 * DFLASH2_SPARSE_M];
+            for (slot_i, df_sess) in df_list.iter().enumerate() {
+                df_sess.s_draft_ids.read_into(&mut slot_drafts)?;
+                df_verify_ids[b + slot_i] = i32::try_from(slot_drafts[0]).unwrap_or(0);
+                df_verify_ids[2 * b + slot_i] = i32::try_from(slot_drafts[1]).unwrap_or(0);
+                if use_stochastic {
+                    df_sess.s_draft_dist.read_into(&mut slot_dist)?;
+                    let dst0 = slot_i * DFLASH2_SPARSE_M;
+                    let dst1 = (b + slot_i) * DFLASH2_SPARSE_M;
+                    df_dist_packed[dst0..dst0 + DFLASH2_SPARSE_M]
+                        .copy_from_slice(&slot_dist[..DFLASH2_SPARSE_M]);
+                    df_dist_packed[dst1..dst1 + DFLASH2_SPARSE_M]
+                        .copy_from_slice(&slot_dist[DFLASH2_SPARSE_M..2 * DFLASH2_SPARSE_M]);
+                }
+            }
+        }
 
         let Some(mtp_ws) = ws.mtp_k2.as_mut() else {
             return Err(EngineError::InvalidInput(
@@ -4684,7 +5044,14 @@ impl<B: Backend> Qwen4Model<B> {
         };
 
         // 1. Populate unified Draft1(B) + Draft2(B) + Verify(3B) slot table & initial tokens.
-        mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        if is_dflash2 {
+            mtp_ws.verify_ids_buf.write_slice(&df_verify_ids)?;
+            if use_stochastic {
+                mtp_ws.draft_dist_buf.write_slice(&df_dist_packed)?;
+            }
+        } else {
+            mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        }
         if use_stochastic && let Some(sl) = slots {
             let descs: Vec<BatchedSampleSlotDesc> = sl
                 .iter()
@@ -4705,57 +5072,59 @@ impl<B: Backend> Qwen4Model<B> {
         }
         {
             let bytes = mtp_ws.slot_table.as_mut_bytes()?;
-            for (slot_i, cache) in caches.iter().enumerate() {
-                let Some(LayerCache::Qsa {
-                    k_cache,
-                    v_cache,
-                    pending_k,
-                    block_keys,
-                    offset,
-                    max_ctx,
-                }) = cache.mtp_layer.as_ref()
-                else {
-                    return Err(EngineError::InvalidInput(
-                        "missing mtp_layer QSA cache on batched MTP K=2 slot".to_owned(),
-                    ));
-                };
-                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
-                    k_cache.view().gpu_address(),
-                    v_cache.view().gpu_address(),
-                    pending_k.view().gpu_address(),
-                    block_keys.view().gpu_address(),
-                ) else {
-                    return Err(EngineError::InvalidInput(
-                        "missing GPU addresses for batched MTP K=2 QSA cache".to_owned(),
-                    ));
-                };
-                let Some(last_h) = cache.last_h.as_ref() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing last_h on batched MTP K=2 slot".to_owned(),
-                    ));
-                };
-                let Some(lh_addr) = last_h.view().gpu_address() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing GPU address for batched MTP K=2 last_h".to_owned(),
-                    ));
-                };
-                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
-                write_u64(bytes, lh_off, lh_addr);
-                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
-                write_u32(bytes, lh_off + 12, 0);
-                for (base_off, pos_off) in [
-                    (mtp_ws.mtp_draft1_qsa_off, *offset),
-                    (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
-                ] {
-                    let off = base_off + slot_i * QSA_SLOT_DESC_BYTES;
-                    write_u64(bytes, off, kc);
-                    write_u64(bytes, off + 8, vc);
-                    write_u64(bytes, off + 16, pk);
-                    write_u64(bytes, off + 24, bk);
-                    write_u32(bytes, off + 32, pos_off);
-                    write_u32(bytes, off + 36, *max_ctx);
-                    write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
-                    write_u32(bytes, off + 44, 0);
+            if !is_dflash2 {
+                for (slot_i, cache) in caches.iter().enumerate() {
+                    let Some(LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        offset,
+                        max_ctx,
+                    }) = cache.mtp_layer.as_ref()
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing mtp_layer QSA cache on batched MTP K=2 slot".to_owned(),
+                        ));
+                    };
+                    let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                        k_cache.view().gpu_address(),
+                        v_cache.view().gpu_address(),
+                        pending_k.view().gpu_address(),
+                        block_keys.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for batched MTP K=2 QSA cache".to_owned(),
+                        ));
+                    };
+                    let Some(last_h) = cache.last_h.as_ref() else {
+                        return Err(EngineError::InvalidInput(
+                            "missing last_h on batched MTP K=2 slot".to_owned(),
+                        ));
+                    };
+                    let Some(lh_addr) = last_h.view().gpu_address() else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU address for batched MTP K=2 last_h".to_owned(),
+                        ));
+                    };
+                    let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                    write_u64(bytes, lh_off, lh_addr);
+                    write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                    write_u32(bytes, lh_off + 12, 0);
+                    for (base_off, pos_off) in [
+                        (mtp_ws.mtp_draft1_qsa_off, *offset),
+                        (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
+                    ] {
+                        let off = base_off + slot_i * QSA_SLOT_DESC_BYTES;
+                        write_u64(bytes, off, kc);
+                        write_u64(bytes, off + 8, vc);
+                        write_u64(bytes, off + 16, pk);
+                        write_u64(bytes, off + 24, bk);
+                        write_u32(bytes, off + 32, pos_off);
+                        write_u32(bytes, off + 36, *max_ctx);
+                        write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                        write_u32(bytes, off + 44, 0);
+                    }
                 }
             }
             for (li, layer) in self.layers.iter().enumerate() {
@@ -5001,78 +5370,89 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
-            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
-            self.pipes.mtp_gather_bf16_rows_batched(
-                &mut batch,
-                gather_slots_v,
-                mtp_ws.draft_h_in.view(),
-                b_u32,
-                hc_d,
-            )?;
-            batch.barrier()?;
-            // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1 into verify_ids[B..2B])`
-            let mtp_d1_slots = mtp_ws
-                .slot_table
-                .slice(mtp_ws.mtp_draft1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
-            let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
             let draft1_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
             let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
-            let dist_seg_bytes = b * (MTP_SPARSE_DIST_M as usize) * 8;
+            let sparse_m_active = if is_dflash2 {
+                DFLASH2_SPARSE_M as u32
+            } else {
+                MTP_SPARSE_DIST_M
+            };
+            let dist_seg_bytes = b * (sparse_m_active as usize) * 8;
             let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
-            let d1_stoch = if use_stochastic {
-                Some((
-                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
-                    mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?,
-                    0x11_u32,
-                ))
-            } else {
-                None
+            if !is_dflash2 && let Some(mtp) = self.mtp.as_ref() {
+                let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
+                self.pipes.mtp_gather_bf16_rows_batched(
+                    &mut batch,
+                    gather_slots_v,
+                    mtp_ws.draft_h_in.view(),
+                    b_u32,
+                    hc_d,
+                )?;
+                batch.barrier()?;
+                // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1 into verify_ids[B..2B])`
+                let mtp_d1_slots = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_draft1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
+                let d1_stoch = if use_stochastic {
+                    Some((
+                        mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                        mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?,
+                        0x11_u32,
+                    ))
+                } else {
+                    None
+                };
+                mtp.encode_batched_step_sampled(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.draft_h_in.view(),
+                    tok0_v,
+                    b_u32,
+                    mtp_d1_slots,
+                    &ws.scratch,
+                    Some(draft1_v),
+                    Some(mtp_ws.draft_h1_out.view()),
+                    d1_stoch,
+                )?;
+                batch.barrier()?;
+                // Draft 2: `(draft_h1_out, draft1) -> draft2 into verify_ids[2B..3B]`
+                let mtp_d2_slots = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                let d2_stoch = if use_stochastic {
+                    Some((
+                        mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                        mtp_ws
+                            .draft_dist_buf
+                            .slice(dist_seg_bytes, dist_seg_bytes)?,
+                        0x22_u32,
+                    ))
+                } else {
+                    None
+                };
+                mtp.encode_batched_step_sampled(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.draft_h1_out.view(),
+                    draft1_v,
+                    b_u32,
+                    mtp_d2_slots,
+                    &ws.scratch,
+                    Some(draft2_v),
+                    None,
+                    d2_stoch,
+                )?;
+                batch.barrier()?;
+            }
+            let df_cap_view = match (df_model, ws.dflash2_cap_buf.as_ref()) {
+                (Some(df), Some((_, buf))) => Some((df.target_layer_ids(), buf.view())),
+                _ => None,
             };
-            mtp.encode_batched_step_sampled(
-                &mut batch,
-                &self.pipes,
-                tc,
-                &self.embed,
-                mtp_ws.draft_h_in.view(),
-                tok0_v,
-                b_u32,
-                mtp_d1_slots,
-                &ws.scratch,
-                Some(draft1_v),
-                Some(mtp_ws.draft_h1_out.view()),
-                d1_stoch,
-            )?;
-            batch.barrier()?;
-            // Draft 2: `(draft_h1_out, draft1) -> draft2 into verify_ids[2B..3B]`
-            let mtp_d2_slots = mtp_ws
-                .slot_table
-                .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
-            let d2_stoch = if use_stochastic {
-                Some((
-                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
-                    mtp_ws
-                        .draft_dist_buf
-                        .slice(dist_seg_bytes, dist_seg_bytes)?,
-                    0x22_u32,
-                ))
-            } else {
-                None
-            };
-            mtp.encode_batched_step_sampled(
-                &mut batch,
-                &self.pipes,
-                tc,
-                &self.embed,
-                mtp_ws.draft_h1_out.view(),
-                draft1_v,
-                b_u32,
-                mtp_d2_slots,
-                &ws.scratch,
-                Some(draft2_v),
-                None,
-                d2_stoch,
-            )?;
-            batch.barrier()?;
 
             // 40-Layer Verify (`S = 3 * B`)
             self.pipes.embedding_tile(
@@ -5322,6 +5702,23 @@ impl<B: Backend> Qwen4Model<B> {
                 }
                 pending_inj = next_inj;
 
+                if li > 0
+                    && let Some((cap_ids, cap_dst)) = df_cap_view
+                    && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == li)
+                {
+                    self.pipes.dflash_capture_slice_bf16(
+                        &mut batch,
+                        mixed_v,
+                        cap_dst,
+                        DFlashCaptureParams {
+                            s: s3_u32,
+                            d,
+                            num_captures: cap_ids.len() as u32,
+                            cap_idx: cap_idx as u32,
+                        },
+                    )?;
+                }
+
                 match &layer.mixer {
                     Mixer::Gdn(gdn) => {
                         let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
@@ -5540,14 +5937,31 @@ impl<B: Backend> Qwen4Model<B> {
             if final_h == h_alt_view {
                 std::mem::swap(&mut h_view, &mut h_alt_view);
             }
-            self.pipes.copy_bf16_slice(
-                &mut batch,
-                h_view,
-                mtp_ws.verify_h_out.view(),
-                0,
-                0,
-                s3_u32 * hc_d,
-            )?;
+            if let Some((cap_ids, cap_dst)) = df_cap_view
+                && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == self.layers.len())
+            {
+                self.pipes.dflash_capture_slice_bf16(
+                    &mut batch,
+                    mixed_v,
+                    cap_dst,
+                    DFlashCaptureParams {
+                        s: s3_u32,
+                        d,
+                        num_captures: cap_ids.len() as u32,
+                        cap_idx: cap_idx as u32,
+                    },
+                )?;
+            }
+            if !is_dflash2 {
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    h_view,
+                    mtp_ws.verify_h_out.view(),
+                    0,
+                    0,
+                    s3_u32 * hc_d,
+                )?;
+            }
             self.lm_head
                 .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s3_u32)?;
             batch.barrier()?;
@@ -5572,7 +5986,7 @@ impl<B: Backend> Qwen4Model<B> {
                         b: b_u32,
                         v: self.active_vocab(),
                         use_vocab_map: u32::from(self.vocab_c2o().is_some()),
-                        sparse_m: MTP_SPARSE_DIST_M,
+                        sparse_m: sparse_m_active,
                         stage_salt: 0x33,
                         mode: 1,
                     },
@@ -5590,7 +6004,7 @@ impl<B: Backend> Qwen4Model<B> {
                         b: b_u32,
                         v: self.active_vocab(),
                         use_vocab_map: u32::from(self.vocab_c2o().is_some()),
-                        sparse_m: MTP_SPARSE_DIST_M,
+                        sparse_m: sparse_m_active,
                         stage_salt: 0x44,
                         mode: 1,
                     },
@@ -5608,7 +6022,7 @@ impl<B: Backend> Qwen4Model<B> {
                         b: b_u32,
                         v: self.active_vocab(),
                         use_vocab_map: u32::from(self.vocab_c2o().is_some()),
-                        sparse_m: MTP_SPARSE_DIST_M,
+                        sparse_m: sparse_m_active,
                         stage_salt: 0x55,
                         mode: 2,
                     },
@@ -5633,9 +6047,11 @@ impl<B: Backend> Qwen4Model<B> {
         if let Some(p) = prev_prime.take() {
             p.wait()?;
         }
-        for cache in caches.iter_mut() {
-            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
-                *offset += 1;
+        if !is_dflash2 {
+            for cache in caches.iter_mut() {
+                if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                    *offset += 1;
+                }
             }
         }
 
@@ -5711,6 +6127,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 3;
@@ -5764,6 +6181,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 2;
@@ -5803,6 +6221,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 1;
@@ -5823,6 +6242,110 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
+        // Batched DFlash2 finish path: run ONLY sparse GDN reject replay (if any slot rejected
+        // under 1-write) and feed each slot's committed rows of `dflash2_cap_buf` into its
+        // isolated `DFlash2Session`!
+        if let (Some(df), Some(df_list)) = (df_model, df_sessions) {
+            let needs_replay = mtp_ws.use_gdn_1write && gdn_replay_steps.iter().any(|&s| s > 0);
+            if needs_replay {
+                if let Some(ref mut rs_buf) = mtp_ws.replay_steps_buf {
+                    rs_buf.write_slice(&gdn_replay_steps)?;
+                }
+                let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
+                for (li, layer) in self.layers.iter().enumerate() {
+                    if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                        continue;
+                    }
+                    for (slot_i, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            recurrent_state, ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched GDN cache on batched DFlash2 replay".to_owned(),
+                            ));
+                        };
+                        let (Some(src_rec), Some(dst_rec)) = (
+                            mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
+                            recurrent_state.view().gpu_address(),
+                        ) else {
+                            return Err(EngineError::InvalidInput(
+                                "missing GPU addresses for batched DFlash2 GDN replay".to_owned(),
+                            ));
+                        };
+                        let off = mtp_ws.gdn_replay_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                        write_u64(bytes, off, src_rec);
+                        write_u64(bytes, off + 8, dst_rec);
+                    }
+                }
+                let mut batch = self.ctx.begin_concurrent_batch(false)?;
+                Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
+                if let Some(ref rs_buf) = mtp_ws.replay_steps_buf {
+                    let gdn_replay_p = GdnParams {
+                        s: b_u32,
+                        hk: tc.linear_num_key_heads,
+                        hv: tc.linear_num_value_heads,
+                        d: tc.linear_key_head_dim,
+                        conv_k: tc.linear_conv_kernel_dim,
+                        in_stride: 0,
+                        z_off: 0,
+                        b_off: 0,
+                        a_off: 0,
+                        use_sigmoid: 0,
+                        eps: tc.rms_norm_eps,
+                    };
+                    for (li, layer) in self.layers.iter().enumerate() {
+                        if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                            continue;
+                        }
+                        let rep_slots = mtp_ws
+                            .prime_slot_table
+                            .slice(mtp_ws.gdn_replay_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                        let rep_in = mtp_ws.replay_gdn_qkvgb[li]
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput(
+                                    "missing K=2 GDN replay buffer".to_owned(),
+                                )
+                            })?
+                            .view();
+                        self.pipes.gdn_reject_replay_batched(
+                            &mut batch,
+                            rep_in,
+                            rep_slots,
+                            rs_buf.view(),
+                            gdn_replay_p,
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
+                    }
+                }
+                batch.commit_and_wait()?;
+            }
+            if let Some((_, ref cap_buf)) = ws.dflash2_cap_buf {
+                let concat_dim = df.config().concat_dim() as usize;
+                let mut cap_all = vec![0_u16; 3 * b * concat_dim];
+                cap_buf.read_into(&mut cap_all)?;
+                let mut slot_rows = Vec::with_capacity(3 * concat_dim);
+                for (slot_i, (df_sess, outcome)) in
+                    df_list.iter_mut().zip(outcomes.iter()).enumerate()
+                {
+                    let committed = usize::from(outcome.accepted_drafts) + 1;
+                    slot_rows.clear();
+                    for seg in 0..committed {
+                        let off = (seg * b + slot_i) * concat_dim;
+                        slot_rows.extend_from_slice(&cap_all[off..off + concat_dim]);
+                    }
+                    df_sess.push_captured_bf16(&slot_rows)?;
+                }
+            }
+            return Ok(outcomes);
+        }
+
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(EngineError::InvalidInput(
+                "batched MTP K=2 requested on model without MTP head".to_owned(),
+            ));
+        };
         let has_p1 = !prime1_slots.is_empty();
         let has_p2 = !prime2_slots.is_empty();
         if has_p1 {
@@ -7504,6 +8027,7 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                     }
                     LayerCache::Qsa { offset, .. }
+                    | LayerCache::QsaFrozenQ8 { offset, .. }
                     | LayerCache::QsaPaged { offset, .. }
                     | LayerCache::QsaPagedQ4 { offset, .. } => {
                         *offset += accept_level + 1;
@@ -9190,6 +9714,22 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.use_buffer_rw(dst_slots_buf.view())?;
                         batch.use_buffer_rw(page_table_buf.view())?;
                     }
+                    LayerCache::QsaFrozenQ8 {
+                        k_i8,
+                        v_i8,
+                        k_scales,
+                        v_scales,
+                        pending_k,
+                        block_keys,
+                        ..
+                    } => {
+                        batch.use_buffer_rw(k_i8.view())?;
+                        batch.use_buffer_rw(v_i8.view())?;
+                        batch.use_buffer_rw(k_scales.view())?;
+                        batch.use_buffer_rw(v_scales.view())?;
+                        batch.use_buffer_rw(pending_k.view())?;
+                        batch.use_buffer_rw(block_keys.view())?;
+                    }
                 }
             }
             if let Some(LayerCache::Qsa {
@@ -10668,6 +11208,7 @@ impl<B: Backend> Qwen4Model<B> {
             dflash_capture,
             dflash_leviathan,
             None,
+            None,
         )
     }
 
@@ -10691,6 +11232,7 @@ impl<B: Backend> Qwen4Model<B> {
         compute_logits: bool,
         dflash_capture: Option<(&[usize], B::View<'_>)>,
         dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
+        dflash_tree_sample: Option<DFlashTreeSampleViews<'_, B>>,
         spec_tree: Option<SpecTreeMetaW8>,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
@@ -11467,6 +12009,7 @@ impl<B: Backend> Qwen4Model<B> {
         if !need_f32_preproc
             && sampling.is_greedy()
             && dflash_leviathan.is_none()
+            && dflash_tree_sample.is_none()
             && let LinearWeight::Raw(q) = &self.lm_head
             && self.pipes.can_fuse_lm_head_argmax(proj_s, q.bits, active_v)
         {
@@ -11533,6 +12076,20 @@ impl<B: Backend> Qwen4Model<B> {
                 prob_dst,
                 c2o,
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
+            )?;
+        } else if let Some(ts) = dflash_tree_sample
+            && !sampling.is_greedy()
+            && proj_s >= 1
+        {
+            // V4-P2 lossless 3-pass exact deterministic-set stochastic tree verification (`W <= 8`,
+            // `clade:DES-477`): preserves exact target distribution `p(v)` at every tree node!
+            self.pipes.tree_verify_sample_w8(
+                batch,
+                logits_v,
+                ts.slot_descs,
+                c2o,
+                out_tok_ids,
+                ts.params,
             )?;
         } else if let Some(lev) = dflash_leviathan
             && !sampling.is_greedy()
@@ -12111,15 +12668,32 @@ impl<B: Backend> Qwen4Model<B> {
 
         let mut total_draft_ms = 0.0_f64;
         let mut total_verify_ms = 0.0_f64;
+        // Reusable per-cycle host scratch eliminating heap churn (`clade:DES-477` V4-P2).
+        let mut anchor_emb = vec![0.0_f32; tc.hidden_size as usize];
+        let mut verify_ids_arr = [0_i32; DFLASH2_MAX_BLOCK];
+        let mut slot_descs_arr = [BatchedSampleSlotDesc::default(); DFLASH2_MAX_BLOCK];
+        let mut target_preds_arr = [0_u32; DFLASH2_MAX_BLOCK];
+        let mut acc_flags_arr = [0_u32; DFLASH2_MAX_BLOCK];
+        let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
+        let mut cap_host_scratch = vec![0_u16; max_block * concat_dim];
+        let mut cap_gathered_scratch = Vec::with_capacity(max_block * concat_dim);
 
         while out_tokens.len() < max_new_tokens {
             let rem = max_new_tokens - out_tokens.len();
             let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let use_stoch_tree = max_d > 1
+                && !sampling.is_greedy()
+                && !sampling.has_penalties()
+                && df.use_stoch_tree()
+                && self.pipes.has_tree_verify_sample()
+                && self.can_use_spec_tree(&cache, max_d);
             let use_leviathan = max_d > 0
+                && !use_stoch_tree
                 && df.has_gpu_selector()
                 && !sampling.is_greedy()
                 && !sampling.has_penalties();
-            let allow_tree = sampling.is_greedy() && self.can_use_spec_tree(&cache, max_d);
+            let allow_tree =
+                (sampling.is_greedy() && self.can_use_spec_tree(&cache, max_d)) || use_stoch_tree;
 
             // 1. Draft batch overlapping deferred GDN/PLE/QSA commit (touches ONLY target `cache`)
             //    concurrently with DFlash2 RING8 + GPU selector/lattice (touches ONLY `df_sess`),
@@ -12128,7 +12702,7 @@ impl<B: Backend> Qwen4Model<B> {
             let selector_seed = next_seed();
             let commit_for_draft = pending_commit.take();
             let proposal = if max_d > 0 {
-                let anchor_emb = self.embed_row_f32(last_tok)?;
+                self.embed_row_f32_into(last_tok, &mut anchor_emb)?;
                 df.propose_tree_or_chain(
                     &*self.ctx,
                     &self.pipes,
@@ -12138,7 +12712,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &self.lm_head,
                     self.vocab_map.as_deref(),
                     max_d,
-                    if use_leviathan {
+                    if use_leviathan || use_stoch_tree {
                         sampling
                     } else {
                         SamplingConfig::default()
@@ -12164,47 +12738,47 @@ impl<B: Backend> Qwen4Model<B> {
             };
             total_draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
 
-            let (k, verify_ids, spec_tree_opt) = match &proposal {
+            let (k, verify_len, spec_tree_opt, tree_sample_params) = match &proposal {
                 DraftProposal::Chain(proposed) => {
-                    let mut vids = Vec::with_capacity(1 + proposed.len());
-                    vids.push(i32::try_from(last_tok).unwrap_or(0));
-                    for &t in proposed {
-                        vids.push(i32::try_from(t).unwrap_or(0));
+                    verify_ids_arr[0] = i32::try_from(last_tok).unwrap_or(0);
+                    for (j, &t) in proposed.iter().enumerate() {
+                        verify_ids_arr[j + 1] = i32::try_from(t).unwrap_or(0);
                     }
-                    (proposed.len(), vids, None)
+                    (proposed.len(), 1 + proposed.len(), None, None)
                 }
                 DraftProposal::Tree(tree) => {
-                    let vids: Vec<i32> = tree
-                        .tokens
-                        .iter()
-                        .map(|&t| i32::try_from(t).unwrap_or(0))
-                        .collect();
-                    (tree.n_nodes(), vids, Some(tree.to_meta()))
+                    let w = tree.width();
+                    for (j, &t) in tree.tokens.iter().enumerate() {
+                        verify_ids_arr[j] = i32::try_from(t).unwrap_or(0);
+                    }
+                    let meta_opt = (!tree.is_chain()).then(|| tree.to_meta());
+                    let samp_opt = (!sampling.is_greedy()).then(|| {
+                        tree.to_sample_w8(self.active_vocab(), self.vocab_c2o().is_some(), 0x42)
+                    });
+                    (tree.n_nodes(), w, meta_opt, samp_opt)
                 }
             };
-            let verify_len = verify_ids.len();
-            ids_buf.write_slice(&verify_ids)?;
-            if use_leviathan && k > 0 && spec_tree_opt.is_none() {
-                let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
-                    .map(|_| BatchedSampleSlotDesc {
+            let verify_ids = &verify_ids_arr[..verify_len];
+            ids_buf.write_slice(verify_ids)?;
+            if (use_leviathan && k > 0 && spec_tree_opt.is_none()) || tree_sample_params.is_some() {
+                for desc in &mut slot_descs_arr[..verify_len] {
+                    *desc = BatchedSampleSlotDesc {
                         inv_temp: 1.0 / sampling.temperature,
                         top_p: sampling.top_p,
                         min_p: sampling.min_p,
                         top_k: sampling.top_k,
                         rng_seed: next_seed(),
                         ..BatchedSampleSlotDesc::default()
-                    })
-                    .collect();
-                slot_descs_buf.write_slice(&descs)?;
+                    };
+                }
+                slot_descs_buf.write_slice(&slot_descs_arr[..verify_len])?;
             }
 
             // Snapshot pre-verify offsets for exact partial-accept / tree-branch rewind.
             let prev_processed = cache.processed_tokens;
-            let prev_qsa_offsets: Vec<u32> = cache
-                .layers
-                .iter()
-                .map(|lc| lc.qsa_offset().unwrap_or(0))
-                .collect();
+            for (dst, lc) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
+                *dst = lc.qsa_offset().unwrap_or(0);
+            }
 
             let t_v = Instant::now();
             let mut batch = self.begin_decode_batch()?;
@@ -12219,8 +12793,12 @@ impl<B: Backend> Qwen4Model<B> {
                 batch.barrier()?;
             }
             let verify_seed = next_seed();
+            let tree_sample = tree_sample_params.map(|params| DFlashTreeSampleViews {
+                slot_descs: slot_descs_buf.view(),
+                params,
+            });
             let leviathan =
-                (use_leviathan && k > 0 && spec_tree_opt.is_none()).then(|| DFlashLeviathanViews {
+                (use_leviathan && k > 0 && tree_sample.is_none()).then(|| DFlashLeviathanViews {
                     slot_descs: slot_descs_buf.view(),
                     draft_ids: df_sess.s_draft_ids.view(),
                     draft_dist: df_sess.s_draft_dist.view(),
@@ -12245,6 +12823,7 @@ impl<B: Backend> Qwen4Model<B> {
                 true,
                 Some((cap_ids, cap_buf.view())),
                 leviathan,
+                tree_sample,
                 spec_tree_opt,
             )?;
             total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
@@ -12252,15 +12831,15 @@ impl<B: Backend> Qwen4Model<B> {
             let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
             total_verify_ms += f64::from(verify_ms);
 
-            let mut target_preds = vec![0_u32; verify_len];
-            out_tok_buf.read_into(&mut target_preds)?;
+            let target_preds = &mut target_preds_arr[..verify_len];
+            out_tok_buf.read_into(target_preds)?;
 
             let accepted_rows: Vec<u32> = match &proposal {
                 DraftProposal::Chain(proposed) => {
                     let mut accepted = 0_usize;
                     if use_leviathan && k > 0 {
-                        let mut acc_flags = vec![0_u32; k];
-                        accepted_buf.read_into(&mut acc_flags)?;
+                        let acc_flags = &mut acc_flags_arr[..k];
+                        accepted_buf.read_into(acc_flags)?;
                         while accepted < k && acc_flags[accepted] != 0 {
                             accepted += 1;
                         }
@@ -12272,8 +12851,10 @@ impl<B: Backend> Qwen4Model<B> {
                     (0..=(accepted as u32)).collect()
                 }
                 DraftProposal::Tree(tree) => {
-                    tree_cycles += 1;
-                    let (rows, _bonus) = tree.walk(&target_preds);
+                    if !tree.is_chain() {
+                        tree_cycles += 1;
+                    }
+                    let (rows, _bonus) = tree.walk(target_preds);
                     rows
                 }
             };
@@ -12292,27 +12873,43 @@ impl<B: Backend> Qwen4Model<B> {
                                 prev_processed,
                                 committed_len as u32,
                             );
-                            rollback_ids_buf.write_slice(&verify_ids)?;
+                            rollback_ids_buf.write_slice(verify_ids)?;
                             pending_commit = Some(PendingDFlashCommit::Chain(committed_len as u32));
                         }
                     }
                     DraftProposal::Tree(tree) => {
-                        let (commit_meta, needs_kv_compact) = tree.commit_meta(&accepted_rows);
-                        if needs_kv_compact {
-                            side_branch_accepts += 1;
+                        if tree.is_chain() {
+                            if accepted == k {
+                                Self::swap_commit_verify_state(&mut cache, &mut trace);
+                            } else {
+                                Self::apply_partial_qsa_rollback(
+                                    &mut cache,
+                                    &prev_qsa_offsets,
+                                    prev_processed,
+                                    committed_len as u32,
+                                );
+                                rollback_ids_buf.write_slice(verify_ids)?;
+                                pending_commit =
+                                    Some(PendingDFlashCommit::Chain(committed_len as u32));
+                            }
+                        } else {
+                            let (commit_meta, needs_kv_compact) = tree.commit_meta(&accepted_rows);
+                            if needs_kv_compact {
+                                side_branch_accepts += 1;
+                            }
+                            Self::apply_partial_qsa_rollback(
+                                &mut cache,
+                                &prev_qsa_offsets,
+                                prev_processed,
+                                committed_len as u32,
+                            );
+                            rollback_ids_buf.write_slice(verify_ids)?;
+                            pending_commit = Some(PendingDFlashCommit::Tree {
+                                meta: commit_meta,
+                                prev_qsa_offsets: prev_qsa_offsets.clone(),
+                                needs_kv_compact,
+                            });
                         }
-                        Self::apply_partial_qsa_rollback(
-                            &mut cache,
-                            &prev_qsa_offsets,
-                            prev_processed,
-                            committed_len as u32,
-                        );
-                        rollback_ids_buf.write_slice(&verify_ids)?;
-                        pending_commit = Some(PendingDFlashCommit::Tree {
-                            meta: commit_meta,
-                            prev_qsa_offsets,
-                            needs_kv_compact,
-                        });
                     }
                 }
                 df_sess.observe_verify(k, accepted, verify_ms);
@@ -12324,18 +12921,19 @@ impl<B: Backend> Qwen4Model<B> {
                 .enumerate()
                 .all(|(i, &r)| r == (i as u32));
             if is_contiguous_prefix {
-                let mut cap_host = vec![0_u16; committed_len * concat_dim];
-                cap_buf.read_into(&mut cap_host)?;
-                df_sess.push_captured_bf16(&cap_host)?;
+                let n = committed_len * concat_dim;
+                cap_buf.read_into(&mut cap_host_scratch[..n])?;
+                df_sess.push_captured_bf16(&cap_host_scratch[..n])?;
             } else {
-                let mut cap_all = vec![0_u16; verify_len * concat_dim];
-                cap_buf.read_into(&mut cap_all)?;
-                let mut cap_gathered = Vec::with_capacity(committed_len * concat_dim);
+                let n_all = verify_len * concat_dim;
+                cap_buf.read_into(&mut cap_host_scratch[..n_all])?;
+                cap_gathered_scratch.clear();
                 for &r in &accepted_rows {
                     let off = (r as usize) * concat_dim;
-                    cap_gathered.extend_from_slice(&cap_all[off..off + concat_dim]);
+                    cap_gathered_scratch
+                        .extend_from_slice(&cap_host_scratch[off..off + concat_dim]);
                 }
-                df_sess.push_captured_bf16(&cap_gathered)?;
+                df_sess.push_captured_bf16(&cap_gathered_scratch)?;
             }
 
             cycles += 1;
@@ -15440,9 +16038,9 @@ pub(crate) fn encode_qsa_block<B: Backend>(
             batch.barrier()?;
             Ok(())
         }
-        LayerCache::DeltaNet { .. } => Err(EngineError::InvalidInput(
-            "expected QSA cache slot for QSA layer".to_owned(),
-        )),
+        LayerCache::DeltaNet { .. } | LayerCache::QsaFrozenQ8 { .. } => Err(
+            EngineError::InvalidInput("expected live QSA cache slot for QSA layer".to_owned()),
+        ),
     }
 }
 
@@ -16184,6 +16782,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
 
     let is_mxfp4_routed = matches!(&mlp.routed, MoeRoutedWeights::Mxfp4 { .. });
+    let is_raw3b_routed = matches!(&mlp.routed, MoeRoutedWeights::Raw3b { .. });
     if matches!(&mlp.routed, MoeRoutedWeights::Paged { .. }) {
         return Err(EngineError::InvalidInput(
             "paged MoE layer requires encode_moe_block_paged (solo decode/prefill/MTP path)"
@@ -16197,6 +16796,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = !is_mxfp4_routed
+        && !is_raw3b_routed
         && use_fused_shared
         && match &mlp.shared_down {
             LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_down(
@@ -16241,7 +16841,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    let use_grouped_moe = pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
+    let use_grouped_moe = !is_raw3b_routed && pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
     let fuse_topk_bucket_sort =
         use_grouped_moe && !fuse_router_topk && pipes.can_fuse_moe_topk_bucket_sort(moe_p);
 
@@ -16454,6 +17054,45 @@ pub(crate) fn encode_moe_block<B: Backend>(
                     )?;
                 }
             }
+        }
+        MoeRoutedWeights::Raw3b {
+            switch_gate_w,
+            switch_gate_s,
+            switch_gate_b,
+            switch_up_w,
+            switch_up_s,
+            switch_up_b,
+            switch_down_w,
+            switch_down_s,
+            switch_down_b,
+        } => {
+            pipes.moe_gate_up_swiglu_3b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                switch_gate_w.view(),
+                switch_gate_s.view(),
+                switch_gate_b.view(),
+                switch_up_w.view(),
+                switch_up_s.view(),
+                switch_up_b.view(),
+                moe_inter_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            pipes.moe_down_combine_3b(
+                batch,
+                moe_inter_v,
+                moe_idx_v,
+                moe_w_v,
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+            )?;
         }
         MoeRoutedWeights::Marlin { .. } | MoeRoutedWeights::Paged { .. } => {
             return Err(EngineError::InvalidInput(
@@ -17050,6 +17689,19 @@ fn extract_quant_embed_row<B: Backend>(
     tc: &TextConfig,
     token_id: u32,
 ) -> Result<Vec<f32>> {
+    let mut out = vec![0.0_f32; tc.hidden_size as usize];
+    extract_quant_embed_row_into(ctx, pipes, embed, tc, token_id, &mut out)?;
+    Ok(out)
+}
+
+fn extract_quant_embed_row_into<B: Backend>(
+    ctx: &B,
+    pipes: &Qwen4Kernels<B>,
+    embed: &QuantWeight<B>,
+    tc: &TextConfig,
+    token_id: u32,
+    out: &mut [f32],
+) -> Result<()> {
     if token_id >= embed.out_dim {
         return Err(EngineError::InvalidInput(format!(
             "embed token_id {token_id} out of range (vocab {})",
@@ -17057,6 +17709,12 @@ fn extract_quant_embed_row<B: Backend>(
         )));
     }
     let d = tc.hidden_size as usize;
+    if out.len() != d {
+        return Err(EngineError::InvalidInput(format!(
+            "embed_row_f32_into output len {} != hidden_size {d}",
+            out.len()
+        )));
+    }
     let tok = token_id as usize;
     if matches!(embed.bits, 0 | 4 | 6 | 8)
         && let Ok(wq_all) = embed.w_q.as_bytes()
@@ -17064,12 +17722,11 @@ fn extract_quant_embed_row<B: Backend>(
         if embed.bits == 0 {
             let off = tok * d * 2;
             if let Some(row) = wq_all.get(off..off + d * 2) {
-                let mut out = Vec::with_capacity(d);
-                for c in 0..d {
+                for (c, slot) in out.iter_mut().enumerate() {
                     let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
-                    out.push(half::bf16::from_bits(bits).to_f32());
+                    *slot = half::bf16::from_bits(bits).to_f32();
                 }
-                return Ok(out);
+                return Ok(());
             }
         } else if let (Ok(sc_all), Ok(bi_all)) = (embed.scales.as_bytes(), embed.biases.as_bytes())
         {
@@ -17083,8 +17740,7 @@ fn extract_quant_embed_row<B: Backend>(
                 sc_all.get(sb_off..sb_off + n_groups * 2),
                 bi_all.get(sb_off..sb_off + n_groups * 2),
             ) {
-                let mut out = Vec::with_capacity(d);
-                for c in 0..d {
+                for (c, slot) in out.iter_mut().enumerate() {
                     let q = match embed.bits {
                         8 => u32::from(row[c]),
                         4 => {
@@ -17117,9 +17773,9 @@ fn extract_quant_embed_row<B: Backend>(
                     ]))
                     .to_f32();
                     let bf = half::bf16::from_f32((q as f32).mul_add(sc, bi));
-                    out.push(bf.to_f32());
+                    *slot = bf.to_f32();
                 }
-                return Ok(out);
+                return Ok(());
             }
         }
     }
@@ -17149,8 +17805,8 @@ fn extract_quant_embed_row<B: Backend>(
     batch.commit_and_wait()?;
     let mut raw = vec![0_u16; d];
     out_buf.read_into(&mut raw)?;
-    Ok(raw
-        .into_iter()
-        .map(|bits| half::bf16::from_bits(bits).to_f32())
-        .collect())
+    for (slot, bits) in out.iter_mut().zip(raw) {
+        *slot = half::bf16::from_bits(bits).to_f32();
+    }
+    Ok(())
 }

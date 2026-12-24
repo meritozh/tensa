@@ -22,7 +22,7 @@ use qwen4_rs_backend::{
     Backend, BatchOptions, CommandList, DFlashAttnParams, DFlashConvParams, DFlashGemmParams,
     DFlashNormParams, DFlashRopeParams, DFlashSelectorParams, DFlashTopKEntry, DFlashTopKParams,
     DeviceBuffer, MxfpFormat, MxfpWeight, Placement, QuantWeight, Qwen4Kernels, SafetensorsRepo,
-    SpecTreeMetaW8, quantize_mxfp4_cpu,
+    SpecTreeMetaW8, SpecTreeSampleW8, quantize_mxfp4_cpu,
 };
 use serde_json::Value;
 
@@ -487,6 +487,33 @@ impl DraftTreeW8 {
         meta
     }
 
+    /// Converts tree parent-child structure into GPU uniform [`SpecTreeSampleW8`] for lossless
+    /// stochastic multi-branch set verification (`clade:DES-477` V4-P2).
+    #[must_use]
+    pub fn to_sample_w8(&self, v: u32, use_vocab_map: bool, stage_salt: u32) -> SpecTreeSampleW8 {
+        let width = self.tokens.len().min(8);
+        let mut s = SpecTreeSampleW8 {
+            width: width as u32,
+            v,
+            use_vocab_map: u32::from(use_vocab_map),
+            stage_salt,
+            child_count: [0; 8],
+            child_toks: [[u32::MAX; 8]; 8],
+        };
+        for r in 1..width {
+            let p = self.parent[r];
+            if p >= 0 && (p as usize) < width {
+                let pu = p as usize;
+                let idx = s.child_count[pu] as usize;
+                if idx < 7 {
+                    s.child_toks[pu][idx] = self.tokens[r];
+                    s.child_count[pu] = (idx + 1) as u32;
+                }
+            }
+        }
+        s
+    }
+
     /// Returns a commit [`SpecTreeMetaW8`] populated with `accepted_rows` (plus whether side-branch
     /// QSA KV compaction is required).
     #[must_use]
@@ -912,6 +939,12 @@ pub struct DFlash2Session<B: Backend> {
     /// equal-width `W <= 8` draft trees (`clade:DES-476` P3).
     s_lattice_ids: B::Buffer,
     s_lattice_lps: B::Buffer,
+    /// Pre-filled reusable host staging buffers (`rows 1..8` pre-populated with `mask_embedding`)
+    /// eliminating per-cycle 96 KiB allocations & BF16 conversions (`clade:DES-477` V4-P2).
+    host_h_f32: Vec<f32>,
+    host_h_bf16: Vec<u16>,
+    host_cand_ids: Vec<u32>,
+    host_logprobs: Vec<f32>,
     /// Number of target context tokens already ingested into `kv_ring`.
     fed: usize,
     /// Pending captured target feature rows (`[n_pending * concat_dim]` raw BF16 bits).
@@ -1066,8 +1099,10 @@ pub struct DFlash2Model<B: Backend> {
     pred_cb: CodebookStorage<B>,
     succ_cb: CodebookStorage<B>,
     mask_embedding: Vec<f32>,
+    mask_embedding_bf16: Vec<u16>,
     use_selector: bool,
     use_tree: bool,
+    use_stoch_tree: bool,
     use_ring8: bool,
     vocab_subset: bool,
     throughput_sizing: bool,
@@ -1299,6 +1334,14 @@ impl<B: Backend> DFlash2Model<B> {
         let use_tree = !std::env::var("TENSA_DFLASH2_TREE")
             .ok()
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let use_stoch_tree = use_tree
+            && !std::env::var("TENSA_DFLASH2_STOCH_TREE")
+                .ok()
+                .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let mask_embedding_bf16: Vec<u16> = mask_embedding
+            .iter()
+            .map(|&v| f32_to_bf16_bits(v))
+            .collect();
 
         Ok(Self {
             config,
@@ -1312,8 +1355,10 @@ impl<B: Backend> DFlash2Model<B> {
             pred_cb,
             succ_cb,
             mask_embedding,
+            mask_embedding_bf16,
             use_selector: true,
             use_tree,
+            use_stoch_tree,
             use_ring8,
             vocab_subset: true,
             throughput_sizing,
@@ -1367,6 +1412,13 @@ impl<B: Backend> DFlash2Model<B> {
                 CodebookStorage::GpuInt8 { .. }
             )
         )
+    }
+
+    /// Whether lossless stochastic `W <= 8` best-first tree verification is enabled
+    /// (`clade:DES-477` V4-P2; opt-out via `TENSA_DFLASH2_STOCH_TREE=0`).
+    #[must_use]
+    pub const fn use_stoch_tree(&self) -> bool {
+        self.use_stoch_tree && self.has_gpu_selector()
     }
 
     /// Cumulative telemetry snapshot.
@@ -1427,6 +1479,12 @@ impl<B: Backend> DFlash2Model<B> {
         };
         let depth_model = DFlash2DepthModel::new(self.format);
         let tail_len = (active_vocab.saturating_sub(tail_start) as usize).max(16);
+        let mut host_h_f32 = vec![0.0_f32; max_m * h];
+        let mut host_h_bf16 = vec![0_u16; max_m * h];
+        for r in 1..max_m {
+            host_h_f32[r * h..(r + 1) * h].copy_from_slice(&self.mask_embedding);
+            host_h_bf16[r * h..(r + 1) * h].copy_from_slice(&self.mask_embedding_bf16);
+        }
 
         Ok(DFlash2Session {
             kv_ring,
@@ -1461,6 +1519,10 @@ impl<B: Backend> DFlash2Model<B> {
             s_probs: alloc(max_m, 4, Placement::Host)?,
             s_lattice_ids: alloc(max_m * 16, 4, Placement::Host)?,
             s_lattice_lps: alloc(max_m * 16 * 16, 4, Placement::Host)?,
+            host_h_f32,
+            host_h_bf16,
+            host_cand_ids: vec![0_u32; max_m * 16],
+            host_logprobs: vec![-1e30_f32; max_m * 16 * 16],
             fed: 0,
             pending: Vec::new(),
             concat_dim,
@@ -2093,14 +2155,13 @@ impl<B: Backend> DFlash2Model<B> {
         }
 
         let block_len = self.backbone_len(drafts) as usize;
-        let mut blk = Vec::with_capacity(block_len * h);
-        blk.extend_from_slice(anchor_emb);
-        for _ in 1..block_len {
-            blk.extend_from_slice(&self.mask_embedding);
+        sess.host_h_f32[..h].copy_from_slice(anchor_emb);
+        for (dst, &v) in sess.host_h_bf16[..h].iter_mut().zip(anchor_emb.iter()) {
+            *dst = f32_to_bf16_bits(v);
         }
-        let blk_bf16: Vec<u16> = blk.iter().map(|&v| f32_to_bf16_bits(v)).collect();
-        sess.s_h.write_slice(&blk)?;
-        sess.s_h_bf16.write_slice(&blk_bf16)?;
+        sess.s_h.write_slice(&sess.host_h_f32[..block_len * h])?;
+        sess.s_h_bf16
+            .write_slice(&sess.host_h_bf16[..block_len * h])?;
 
         sess.observe_tokens(&[anchor_tok]);
         let active_vocab = lm_head.out_dim();
@@ -2318,9 +2379,10 @@ impl<B: Backend> DFlash2Model<B> {
     where
         F: FnOnce(&mut B::Batch) -> Result<()>,
     {
+        let stoch_tree_ok = !sampling.is_greedy() && self.use_stoch_tree;
         if !allow_tree
             || !self.use_tree
-            || !sampling.is_greedy()
+            || (!sampling.is_greedy() && !stoch_tree_ok)
             || !self.has_gpu_selector()
             || max_drafts <= 1
         {
@@ -2369,14 +2431,13 @@ impl<B: Backend> DFlash2Model<B> {
         }
 
         let block_len = self.backbone_len(drafts) as usize;
-        let mut blk = Vec::with_capacity(block_len * h);
-        blk.extend_from_slice(anchor_emb);
-        for _ in 1..block_len {
-            blk.extend_from_slice(&self.mask_embedding);
+        sess.host_h_f32[..h].copy_from_slice(anchor_emb);
+        for (dst, &v) in sess.host_h_bf16[..h].iter_mut().zip(anchor_emb.iter()) {
+            *dst = f32_to_bf16_bits(v);
         }
-        let blk_bf16: Vec<u16> = blk.iter().map(|&v| f32_to_bf16_bits(v)).collect();
-        sess.s_h.write_slice(&blk)?;
-        sess.s_h_bf16.write_slice(&blk_bf16)?;
+        sess.s_h.write_slice(&sess.host_h_f32[..block_len * h])?;
+        sess.s_h_bf16
+            .write_slice(&sess.host_h_bf16[..block_len * h])?;
 
         sess.observe_tokens(&[anchor_tok]);
         let active_vocab = lm_head.out_dim();
@@ -2405,7 +2466,7 @@ impl<B: Backend> DFlash2Model<B> {
             head_tail_start,
             None,
             true,
-            SamplingConfig::default(),
+            sampling,
             selector_seed,
         )?;
         batch.commit_and_wait()?;
@@ -2415,16 +2476,24 @@ impl<B: Backend> DFlash2Model<B> {
         self.ingest_tokens.fetch_add(tail_rows, Ordering::Relaxed);
         self.calls.fetch_add(1, Ordering::Relaxed);
 
-        let mut cand_ids = vec![0_u32; drafts * 16];
-        let mut logprobs = vec![-1e30_f32; drafts * 16 * 16];
-        sess.s_lattice_ids.read_into(&mut cand_ids)?;
-        sess.s_lattice_lps.read_into(&mut logprobs)?;
+        let cid_len = drafts * 16;
+        let lp_len = drafts * 16 * 16;
+        sess.s_lattice_ids
+            .read_into(&mut sess.host_cand_ids[..cid_len])?;
+        sess.s_lattice_lps
+            .read_into(&mut sess.host_logprobs[..lp_len])?;
 
         // First expand the full `drafts`-node best-first frontier to obtain exact per-node
         // path log-probabilities in best-first order, then size via Dinkelbach renewal reward!
         let k_lim = c.selector_top_k as usize;
-        let full_tree =
-            build_best_first_tree_w8(anchor_tok, &cand_ids, &logprobs, drafts, k_lim, drafts);
+        let full_tree = build_best_first_tree_w8(
+            anchor_tok,
+            &sess.host_cand_ids[..cid_len],
+            &sess.host_logprobs[..lp_len],
+            drafts,
+            k_lim,
+            drafts,
+        );
         let mut sorted_lps: Vec<f32> = full_tree.path_logprobs[1..].to_vec();
         sorted_lps.sort_by(|a, b| b.total_cmp(a));
 
@@ -2449,7 +2518,14 @@ impl<B: Backend> DFlash2Model<B> {
         let tree = if chosen_n == full_tree.n_nodes() {
             full_tree
         } else {
-            build_best_first_tree_w8(anchor_tok, &cand_ids, &logprobs, drafts, k_lim, chosen_n)
+            build_best_first_tree_w8(
+                anchor_tok,
+                &sess.host_cand_ids[..cid_len],
+                &sess.host_logprobs[..lp_len],
+                drafts,
+                k_lim,
+                chosen_n,
+            )
         };
         let n_nodes = tree.n_nodes();
         sess.last_was_tree = true;
@@ -2464,7 +2540,11 @@ impl<B: Backend> DFlash2Model<B> {
         self.drafted_tokens.fetch_add(n_nodes, Ordering::Relaxed);
         self.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
 
-        if tree.is_chain() {
+        // Greedy chains use the zero-overhead chain verify path (`lm_head_argmax_affine`);
+        // stochastic trees (even single-chain shapes) return `DraftProposal::Tree` so the
+        // 3-pass exact deterministic-set kernel `gpu_tree_verify_sample_w8_native` handles them
+        // uniformly with zero extra passes!
+        if sampling.is_greedy() && tree.is_chain() {
             Ok(DraftProposal::Chain(tree.tokens[1..].to_vec()))
         } else {
             Ok(DraftProposal::Tree(tree))
@@ -3396,5 +3476,295 @@ mod tests {
         assert!(needs_compact);
         assert_eq!(meta_s.accepted_len, 2);
         assert_eq!(&meta_s.accepted_rows[..2], &[0, 4]);
+    }
+
+    #[test]
+    fn test_should_run_concurrent_multi_slot_dflash2_proposals_without_cross_contamination() {
+        let h = 128_usize;
+        let inter = 256_usize;
+        let num_layers = 2_usize;
+        let nq = 4_usize;
+        let nk = 2_usize;
+        let hd = 32_usize;
+        let q_dim = nq * hd;
+        let kv_dim = nk * hd;
+        let vocab = 256_usize;
+        let block_size = 4_usize;
+        let window = 16_usize;
+        let ks = 2_usize;
+        let gs = 32_usize;
+        let dyn_dim = 2 * ks * (h / gs);
+        let rank = 64_usize;
+        let top_k = 8_usize;
+        let target_layers = [1_usize, 5_usize];
+        let concat_dim = target_layers.len() * h;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tensa-dflash2-batched-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+
+        let cfg_json = serde_json::json!({
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "block_size": block_size,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "dflash_config": {
+                "target_layer_ids": target_layers,
+                "mask_token_id": 7,
+                "sliding_window": window,
+                "conv_kernel_size": ks,
+                "conv_group_size": gs,
+                "selector_rank": rank,
+                "selector_top_k": top_k,
+                "is_causal": true
+            }
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&cfg_json).expect("serialize"),
+        )
+        .expect("write config");
+
+        let mut rng = 0xB47C_4ED0_0001_u64;
+        let mut rand_vec = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let u = ((rng >> 40) as f32) / ((1_u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_t = |name: &str, shape: Vec<usize>, vals: &[f32]| {
+            tensors.push((name.to_owned(), shape, bf16_bytes(vals)));
+        };
+        push_t(
+            "fc.weight",
+            vec![h, concat_dim],
+            &rand_vec(h * concat_dim, 0.15),
+        );
+        push_t("hidden_norm.weight", vec![h], &vec![1.0_f32; h]);
+        push_t("norm.weight", vec![h], &vec![1.0_f32; h]);
+        push_t(
+            "candidate_selector.hidden_projection.weight",
+            vec![rank, h],
+            &rand_vec(rank * h, 0.15),
+        );
+        push_t(
+            "candidate_selector.predecessor_codebook",
+            vec![vocab, rank],
+            &rand_vec(vocab * rank, 0.2),
+        );
+        push_t(
+            "candidate_selector.successor_codebook",
+            vec![vocab, rank],
+            &rand_vec(vocab * rank, 0.2),
+        );
+        for l in 0..num_layers {
+            let p = |s: &str| format!("layers.{l}.{s}");
+            push_t(&p("input_layernorm.weight"), vec![h], &vec![1.0_f32; h]);
+            push_t(
+                &p("post_attention_layernorm.weight"),
+                vec![h],
+                &vec![1.0_f32; h],
+            );
+            push_t(
+                &p("attention_conv.base_kernel"),
+                vec![2, ks, h],
+                &rand_vec(2 * ks * h, 0.1),
+            );
+            push_t(
+                &p("attention_conv.kernel_projection.weight"),
+                vec![dyn_dim, h],
+                &rand_vec(dyn_dim * h, 0.1),
+            );
+            push_t(
+                &p("mlp_conv.base_kernel"),
+                vec![2, ks, h],
+                &rand_vec(2 * ks * h, 0.1),
+            );
+            push_t(
+                &p("mlp_conv.kernel_projection.weight"),
+                vec![dyn_dim, h],
+                &rand_vec(dyn_dim * h, 0.1),
+            );
+            push_t(
+                &p("self_attn.q_proj.weight"),
+                vec![q_dim, h],
+                &rand_vec(q_dim * h, 0.15),
+            );
+            push_t(
+                &p("self_attn.k_proj.weight"),
+                vec![kv_dim, h],
+                &rand_vec(kv_dim * h, 0.15),
+            );
+            push_t(
+                &p("self_attn.v_proj.weight"),
+                vec![kv_dim, h],
+                &rand_vec(kv_dim * h, 0.15),
+            );
+            push_t(
+                &p("self_attn.o_proj.weight"),
+                vec![h, q_dim],
+                &rand_vec(h * q_dim, 0.15),
+            );
+            push_t(&p("self_attn.q_norm.weight"), vec![hd], &vec![1.0_f32; hd]);
+            push_t(&p("self_attn.k_norm.weight"), vec![hd], &vec![1.0_f32; hd]);
+            push_t(
+                &p("mlp.gate_proj.weight"),
+                vec![inter, h],
+                &rand_vec(inter * h, 0.15),
+            );
+            push_t(
+                &p("mlp.up_proj.weight"),
+                vec![inter, h],
+                &rand_vec(inter * h, 0.15),
+            );
+            push_t(
+                &p("mlp.down_proj.weight"),
+                vec![h, inter],
+                &rand_vec(h * inter, 0.15),
+            );
+        }
+        let borrowed: Vec<(&str, Vec<usize>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), s.clone(), b.clone()))
+            .collect();
+        write_safetensors(&dir.join("model.safetensors"), &borrowed);
+
+        let tc: TextConfig = serde_json::from_value(serde_json::json!({
+            "hidden_size": h,
+            "num_hidden_layers": 10,
+            "vocab_size": vocab,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "rms_norm_eps": 1e-6,
+            "hc_count": 4,
+            "hc_lowrank_dim": 64
+        }))
+        .expect("parse TextConfig");
+
+        let ctx = DefaultBackend::open().expect("open backend");
+        let pipes = Qwen4Kernels::load(&ctx).expect("load kernels");
+        let lm_w = bf16_bytes(&quant_bf16_vec(&rand_vec(vocab * h, 0.4)));
+        let lm_head = LinearWeight::Raw(
+            QuantWeight::from_bf16_bytes(&ctx, &lm_w, vocab, h, 8, 64).expect("lm_head"),
+        );
+        let model = DFlash2Model::load(
+            &ctx,
+            &dir,
+            &tc,
+            rand_vec(h, 0.3),
+            DFlash2WeightFormat::Mxfp4,
+        )
+        .expect("load DFlash2");
+
+        // Create 4 distinct slots with distinct prompt features, anchors, and sampling configs.
+        let slot_ctxs: Vec<Vec<f32>> = (0..4)
+            .map(|i| rand_vec((3 + i) * concat_dim, 0.25))
+            .collect();
+        let slot_embs: Vec<Vec<f32>> = (0..4).map(|_| rand_vec(h, 0.3)).collect();
+        let slot_anchors = [11_u32, 37, 89, 145];
+        let slot_samps = [
+            crate::mtp::SamplingConfig::default(),
+            crate::mtp::SamplingConfig {
+                temperature: 0.7,
+                top_p: 0.9,
+                ..crate::mtp::SamplingConfig::default()
+            },
+            crate::mtp::SamplingConfig::default(),
+            crate::mtp::SamplingConfig {
+                temperature: 1.0,
+                top_p: 0.95,
+                ..crate::mtp::SamplingConfig::default()
+            },
+        ];
+
+        // 1. Solo reference runs (independent per slot)
+        let mut solo_ids = Vec::new();
+        for i in 0..4 {
+            let mut s = model.new_session(&ctx, vocab as u32).expect("solo sess");
+            s.push_captured_flat(&slot_ctxs[i]).expect("push");
+            let mut b = ctx.begin_concurrent_batch(true).expect("batch");
+            model
+                .encode_propose_into(
+                    &ctx,
+                    &pipes,
+                    &mut b,
+                    &mut s,
+                    slot_anchors[i],
+                    &slot_embs[i],
+                    &lm_head,
+                    None,
+                    None,
+                    2,
+                    slot_samps[i],
+                    0x5000 + (i as u32),
+                )
+                .expect("solo encode");
+            b.commit_and_wait().expect("wait");
+            let mut ids = [0_u32; 2];
+            s.s_draft_ids.read_into(&mut ids).expect("read");
+            solo_ids.push(ids);
+        }
+
+        // 2. Concurrent B=4 batched run inside ONE shared GPU command buffer!
+        let mut batched_sessions: Vec<_> = (0..4)
+            .map(|i| {
+                let mut s = model.new_session(&ctx, vocab as u32).expect("batch sess");
+                s.push_captured_flat(&slot_ctxs[i]).expect("push");
+                s
+            })
+            .collect();
+        let mut b_all = ctx.begin_concurrent_batch(true).expect("shared batch");
+        for (i, s) in batched_sessions.iter_mut().enumerate() {
+            model
+                .encode_propose_into(
+                    &ctx,
+                    &pipes,
+                    &mut b_all,
+                    s,
+                    slot_anchors[i],
+                    &slot_embs[i],
+                    &lm_head,
+                    None,
+                    None,
+                    2,
+                    slot_samps[i],
+                    0x5000 + (i as u32),
+                )
+                .expect("batched encode");
+        }
+        b_all.commit_and_wait().expect("wait shared");
+        for (i, s) in batched_sessions.iter().enumerate() {
+            let mut ids = [0_u32; 2];
+            s.s_draft_ids.read_into(&mut ids).expect("read");
+            assert_eq!(
+                ids, solo_ids[i],
+                "batched DFlash2 slot {i} diverged from solo reference (cross-slot contamination!)"
+            );
+        }
     }
 }
