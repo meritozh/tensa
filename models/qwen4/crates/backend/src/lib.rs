@@ -19,11 +19,12 @@ pub use mxfp::{
 };
 pub use params::{
     BatchedMtpSampleParams, BatchedSampleSlotDesc, DFlashAttnParams, DFlashCaptureParams,
-    DFlashConvParams, DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashTopKEntry,
-    DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, GdnSlotDesc,
+    DFlashConvParams, DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
+    DFlashTopKEntry, DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, GdnSlotDesc,
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,
     IndexerParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams, PleSlotDesc,
     QsaDenseIdxParams, QsaParams, QsaRemapParams, QsaSlotDesc, RequantParams, SampleParams,
+    SpecTreeMetaW8,
 };
 pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};

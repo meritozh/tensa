@@ -346,6 +346,48 @@ pub struct DFlashTopKParams {
     pub pad0: u32,
 }
 
+/// Uniform parameters for single-sync GPU DFlash2 `CandidateSelector`
+/// (`dflash_selector_walk_i8`). Byte-identical to `DFlashSelectorParams` in
+/// `dflash2_ops.metal` and `dflash2_ops.cu` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashSelectorParams {
+    /// Anchor token ID written to `out_verify_ids[0]` and used as initial predecessor.
+    pub anchor_tok: u32,
+    /// Number of draft positions to walk (`1..=7`).
+    pub drafts: u32,
+    /// Candidate pool width per position (`1..=16`).
+    pub k: u32,
+    /// Codebook rank (`<= 256`).
+    pub rank: u32,
+    /// Full vocabulary size.
+    pub vocab_size: u32,
+    /// Non-zero when `vocab_map` remaps compact Top-K indices to original vocab IDs.
+    pub use_vocab_map: u32,
+    /// Non-zero to score bilinear predecessor/successor codebooks; `0` for unary Top-K only.
+    pub use_selector: u32,
+    /// Sparse draft distribution width per position (`<= 64`, typically `16`).
+    pub sparse_m: u32,
+    /// `1.0 / temperature` (`<= 0.0` runs exact greedy `walk_greedy`).
+    pub inv_temp: f32,
+    /// Nucleus Top-P cutoff (`0 < top_p <= 1.0`).
+    pub top_p: f32,
+    /// Relative Min-P cutoff (`0.0` = disabled).
+    pub min_p: f32,
+    /// Top-K cutoff (`0` = disabled).
+    pub top_k: u32,
+    /// Deterministic Philox2x32 RNG seed for `walk_sampled`.
+    pub rng_seed: u32,
+    /// Explicit padding.
+    pub pad0: u32,
+    /// Explicit padding.
+    pub pad1: u32,
+    /// Explicit padding.
+    pub pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DFlashSelectorParams>() == 64);
+
 /// Uniform parameters for the QSA attention kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -603,3 +645,43 @@ pub struct GdnVarlenPrefillSlotDesc {
 }
 
 const _: () = assert!(std::mem::size_of::<GdnVarlenPrefillSlotDesc>() == 40);
+
+/// Equal-width `W <= 8` speculative draft-tree metadata (`clade:DES-476` P3).
+///
+/// 136 bytes, 4-byte aligned, shared verbatim by Metal tree-verify kernels (GDN, PLE, QSA) and
+/// indexed accepted-path commit/compaction kernels.
+///
+/// Row `0` is always the verified anchor (`parent[0] = -1, depth[0] = 0, anc_mask[0] = 1`).
+/// Rows `1..width` are in topological order (`0 <= parent[r] < r`) laid out main-path-first so
+/// main-chain accepts commit with O(1) zero-copy QSA KV trim.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpecTreeMetaW8 {
+    /// Active tree width `W` (`1..=8`, anchor + drafted nodes).
+    pub width: u32,
+    /// Number of accepted rows during indexed commit/replay (`1..=8`).
+    pub accepted_len: u32,
+    /// Parent row index per tree row (`parent[0] = -1`, `0 <= parent[r] < r`).
+    pub parent: [i32; 8],
+    /// Distance from anchor (`depth[0] = 0`, `depth[r] = depth[parent[r]] + 1`).
+    pub depth: [u32; 8],
+    /// Ancestor-or-self bitmask (`bit c` set iff `c` lies on root-to-`r` path).
+    pub anc_mask: [u32; 8],
+    /// Accepted tree row indices in ascending topological order (`accepted_rows[0] = 0`).
+    pub accepted_rows: [u32; 8],
+}
+
+impl Default for SpecTreeMetaW8 {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            accepted_len: 1,
+            parent: [-1, 0, 1, 2, 3, 4, 5, 6],
+            depth: [0, 1, 2, 3, 4, 5, 6, 7],
+            anc_mask: [1, 3, 7, 15, 31, 63, 127, 255],
+            accepted_rows: [0, 1, 2, 3, 4, 5, 6, 7],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<SpecTreeMetaW8>() == 136);

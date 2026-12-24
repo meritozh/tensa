@@ -8,14 +8,19 @@ use std::{
     time::Instant,
 };
 
-use qwen4_rs_backend::{Backend, BackendError, CommandList, DeviceBuffer, Placement};
+use qwen4_rs_backend::{
+    Backend, BackendError, BatchedSampleSlotDesc, CommandList, DeviceBuffer, Placement,
+};
 use qwen4_rs_core::{FinishReason, SamplingParams};
 
 use crate::{
     cache::{DFlash2TailContext, LayerCache, ModelCache, Scratch, VerifyTrace},
-    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Session},
+    dflash2::{DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Session, DraftProposal},
     error::{EngineError, Result},
-    model::{BatchedMtpSlotOutcome, BatchedSlotSampling, Qwen4Model},
+    model::{
+        BatchedMtpSlotOutcome, BatchedSlotSampling, DFlashLeviathanViews, PendingDFlashCommit,
+        Qwen4Model,
+    },
     mtp::{
         AdaptiveDraftVocab, DegenerateLoopDetector, DinkelbachDepthModel, GrammarDriver,
         MaskAction, PromptLookupDrafter, SamplingConfig, StreamGenerationStats, matched_draft_len,
@@ -128,11 +133,13 @@ struct DFlash2DecodeState<B: Backend> {
     rollback_ids_buf: B::Buffer,
     cap_buf: B::Buffer,
     out_tok_buf: B::Buffer,
+    slot_descs_buf: B::Buffer,
+    accepted_buf: B::Buffer,
     df_sess: DFlash2Session<B>,
     tail_ctx: DFlash2TailContext,
     keep_ctx: usize,
     last_committed_tok: u32,
-    pending_rollback: Option<u32>,
+    pending_rollback: Option<PendingDFlashCommit>,
     total_drafted: usize,
     total_accepted: usize,
     verify_cycles: usize,
@@ -958,6 +965,13 @@ impl<B: Backend> StreamSession<B> {
                     let out_tok_buf = model
                         .ctx
                         .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+                    let slot_descs_buf = model.ctx.alloc_zeroed_buffer(
+                        DFLASH2_MAX_BLOCK * std::mem::size_of::<BatchedSampleSlotDesc>(),
+                        Placement::Host,
+                    )?;
+                    let accepted_buf = model
+                        .ctx
+                        .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
                     cache.dflash2_tail = Some(tail_ctx.clone());
                     self.phase = StreamPhase::DecodeDFlash2(Box::new(DFlash2DecodeState {
                         verify_scratch,
@@ -966,6 +980,8 @@ impl<B: Backend> StreamSession<B> {
                         rollback_ids_buf,
                         cap_buf,
                         out_tok_buf,
+                        slot_descs_buf,
+                        accepted_buf,
                         df_sess,
                         tail_ctx,
                         keep_ctx: df_keep_ctx,
@@ -1723,31 +1739,84 @@ impl<B: Backend> StreamSession<B> {
                     }
                     let rem = self.max_new_tokens - self.generated_ids.len();
                     let max_d = rem.saturating_sub(1).min(df.max_drafts());
-                    let shortlist_head = model.mtp.as_ref().map(|m| &m.draft_lm_head);
-                    let proposed = if max_d > 0 {
+                    let use_leviathan = max_d > 0
+                        && df.has_gpu_selector()
+                        && !self.sampling.is_greedy()
+                        && !self.sampling.has_penalties();
+                    let allow_tree =
+                        self.sampling.is_greedy() && model.can_use_spec_tree(cache, max_d);
+
+                    let selector_seed = self.next_seed();
+                    let commit_for_draft = st.pending_rollback.take();
+                    let proposal = if max_d > 0 {
                         let anchor_emb = model.embed_row_f32(st.last_committed_tok)?;
-                        df.propose(
+                        df.propose_tree_or_chain(
                             model.ctx(),
                             &model.pipes,
                             &mut st.df_sess,
                             st.last_committed_tok,
                             &anchor_emb,
                             &model.lm_head,
-                            shortlist_head,
                             model.vocab_map.as_deref(),
                             max_d,
+                            if use_leviathan {
+                                self.sampling
+                            } else {
+                                SamplingConfig::default()
+                            },
+                            selector_seed,
+                            allow_tree,
+                            |batch| {
+                                if let Some(pending) = commit_for_draft {
+                                    model.encode_pending_dflash_commit(
+                                        batch,
+                                        cache,
+                                        &st.verify_trace,
+                                        st.rollback_ids_buf.view(),
+                                        pending,
+                                    )?;
+                                }
+                                Ok(())
+                            },
                         )?
                     } else {
-                        Vec::new()
+                        st.pending_rollback = commit_for_draft;
+                        DraftProposal::Chain(Vec::new())
                     };
-                    let k = proposed.len();
-                    let verify_len = 1 + k;
-                    let mut verify_ids = Vec::with_capacity(verify_len);
-                    verify_ids.push(i32::try_from(st.last_committed_tok).unwrap_or(0));
-                    for &t in &proposed {
-                        verify_ids.push(i32::try_from(t).unwrap_or(0));
-                    }
+
+                    let (k, verify_ids, spec_tree_opt) = match &proposal {
+                        DraftProposal::Chain(proposed) => {
+                            let mut vids = Vec::with_capacity(1 + proposed.len());
+                            vids.push(i32::try_from(st.last_committed_tok).unwrap_or(0));
+                            for &t in proposed {
+                                vids.push(i32::try_from(t).unwrap_or(0));
+                            }
+                            (proposed.len(), vids, None)
+                        }
+                        DraftProposal::Tree(tree) => {
+                            let vids: Vec<i32> = tree
+                                .tokens
+                                .iter()
+                                .map(|&t| i32::try_from(t).unwrap_or(0))
+                                .collect();
+                            (tree.n_nodes(), vids, Some(tree.to_meta()))
+                        }
+                    };
+                    let verify_len = verify_ids.len();
                     st.ids_buf.write_slice(&verify_ids)?;
+                    if use_leviathan && k > 0 && spec_tree_opt.is_none() {
+                        let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
+                            .map(|_| BatchedSampleSlotDesc {
+                                inv_temp: 1.0 / self.sampling.temperature,
+                                top_p: self.sampling.top_p,
+                                min_p: self.sampling.min_p,
+                                top_k: self.sampling.top_k,
+                                rng_seed: self.next_seed(),
+                                ..BatchedSampleSlotDesc::default()
+                            })
+                            .collect();
+                        st.slot_descs_buf.write_slice(&descs)?;
+                    }
 
                     let prev_processed = cache.processed_tokens;
                     let prev_qsa_offsets: Vec<u32> = cache
@@ -1759,17 +1828,27 @@ impl<B: Backend> StreamSession<B> {
                     let verify_seed = self.next_seed();
                     let t_v = Instant::now();
                     let mut batch = model.begin_decode_batch()?;
-                    if let Some(rb_len) = st.pending_rollback.take() {
-                        model.encode_rollback_partial_verify(
+                    if let Some(pending) = st.pending_rollback.take() {
+                        model.encode_pending_dflash_commit(
                             &mut batch,
                             cache,
                             &st.verify_trace,
                             st.rollback_ids_buf.view(),
-                            rb_len,
+                            pending,
                         )?;
                         batch.barrier()?;
                     }
-                    model.encode_forward_impl(
+                    let leviathan =
+                        (use_leviathan && k > 0 && spec_tree_opt.is_none()).then(|| {
+                            DFlashLeviathanViews {
+                                slot_descs: st.slot_descs_buf.view(),
+                                draft_ids: st.df_sess.s_draft_ids.view(),
+                                draft_dist: st.df_sess.s_draft_dist.view(),
+                                out_accepted: st.accepted_buf.view(),
+                                sparse_m: DFLASH2_SPARSE_M as u32,
+                            }
+                        });
+                    model.encode_forward_with_verify_tree(
                         &mut batch,
                         st.ids_buf.view(),
                         verify_len as u32,
@@ -1786,41 +1865,102 @@ impl<B: Backend> StreamSession<B> {
                         false,
                         true,
                         Some((cap_ids, st.cap_buf.view())),
+                        leviathan,
+                        spec_tree_opt,
                     )?;
                     batch.commit_and_wait()?;
                     let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
 
                     let mut target_preds = vec![0_u32; verify_len];
                     st.out_tok_buf.read_into(&mut target_preds)?;
-                    let mut accepted = 0_usize;
-                    while accepted < k && target_preds[accepted] == proposed[accepted] {
-                        accepted += 1;
-                    }
-                    let committed_len = accepted + 1;
+                    let accepted_rows: Vec<u32> = match &proposal {
+                        DraftProposal::Chain(proposed) => {
+                            let mut accepted = 0_usize;
+                            if use_leviathan && k > 0 {
+                                let mut acc_flags = vec![0_u32; k];
+                                st.accepted_buf.read_into(&mut acc_flags)?;
+                                while accepted < k && acc_flags[accepted] != 0 {
+                                    accepted += 1;
+                                }
+                            } else {
+                                while accepted < k && target_preds[accepted] == proposed[accepted] {
+                                    accepted += 1;
+                                }
+                            }
+                            (0..=(accepted as u32)).collect()
+                        }
+                        DraftProposal::Tree(tree) => {
+                            let (rows, _bonus) = tree.walk(&target_preds);
+                            rows
+                        }
+                    };
+                    let committed_len = accepted_rows.len();
+                    let accepted = committed_len - 1;
 
                     if k > 0 {
-                        if accepted == k {
-                            Qwen4Model::swap_commit_verify_state(cache, &mut st.verify_trace);
-                        } else {
-                            Qwen4Model::apply_partial_qsa_rollback(
-                                cache,
-                                &prev_qsa_offsets,
-                                prev_processed,
-                                committed_len as u32,
-                            );
-                            st.rollback_ids_buf.write_slice(&verify_ids)?;
-                            st.pending_rollback = Some(committed_len as u32);
+                        match &proposal {
+                            DraftProposal::Chain(_) => {
+                                if accepted == k {
+                                    Qwen4Model::swap_commit_verify_state(
+                                        cache,
+                                        &mut st.verify_trace,
+                                    );
+                                } else {
+                                    Qwen4Model::apply_partial_qsa_rollback(
+                                        cache,
+                                        &prev_qsa_offsets,
+                                        prev_processed,
+                                        committed_len as u32,
+                                    );
+                                    st.rollback_ids_buf.write_slice(&verify_ids)?;
+                                    st.pending_rollback =
+                                        Some(PendingDFlashCommit::Chain(committed_len as u32));
+                                }
+                            }
+                            DraftProposal::Tree(tree) => {
+                                let (commit_meta, needs_kv_compact) =
+                                    tree.commit_meta(&accepted_rows);
+                                Qwen4Model::apply_partial_qsa_rollback(
+                                    cache,
+                                    &prev_qsa_offsets,
+                                    prev_processed,
+                                    committed_len as u32,
+                                );
+                                st.rollback_ids_buf.write_slice(&verify_ids)?;
+                                st.pending_rollback = Some(PendingDFlashCommit::Tree {
+                                    meta: commit_meta,
+                                    prev_qsa_offsets,
+                                    needs_kv_compact,
+                                });
+                            }
                         }
                         st.df_sess.observe_verify(k, accepted, verify_ms);
                     }
 
-                    // Record committed token inputs (`verify_ids[..committed_len]`) into
-                    // `cached_generated_ids` and DFlash2 captured features!
-                    for &vid in verify_ids.iter().take(committed_len) {
-                        self.cached_generated_ids.push(vid.cast_unsigned());
+                    // Record committed token inputs into `cached_generated_ids` and DFlash2
+                    // captured features along `accepted_rows`!
+                    for &r in &accepted_rows {
+                        self.cached_generated_ids
+                            .push(verify_ids[r as usize].cast_unsigned());
                     }
-                    let mut cap_host = vec![0_u16; committed_len * concat_dim];
-                    st.cap_buf.read_into(&mut cap_host)?;
+                    let is_contiguous_prefix = accepted_rows
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &r)| r == (i as u32));
+                    let cap_host = if is_contiguous_prefix {
+                        let mut buf = vec![0_u16; committed_len * concat_dim];
+                        st.cap_buf.read_into(&mut buf)?;
+                        buf
+                    } else {
+                        let mut cap_all = vec![0_u16; verify_len * concat_dim];
+                        st.cap_buf.read_into(&mut cap_all)?;
+                        let mut gathered = Vec::with_capacity(committed_len * concat_dim);
+                        for &r in &accepted_rows {
+                            let off = (r as usize) * concat_dim;
+                            gathered.extend_from_slice(&cap_all[off..off + concat_dim]);
+                        }
+                        gathered
+                    };
                     st.df_sess.push_captured_bf16(&cap_host)?;
                     st.tail_ctx.push_features(&cap_host, st.keep_ctx);
                     st.tail_ctx.aligned_processed = cache.processed_tokens;
@@ -1831,7 +1971,8 @@ impl<B: Backend> StreamSession<B> {
                     cycles_this_step += 1;
 
                     let mut stopped = false;
-                    for &tok in target_preds.iter().take(committed_len) {
+                    for &r in &accepted_rows {
+                        let tok = target_preds[r as usize];
                         if self.eos_ids.contains(&tok) {
                             finish_reason = Some(FinishReason::Stop);
                             stopped = true;
@@ -1915,14 +2056,14 @@ impl<B: Backend> StreamSession<B> {
         cache: &mut ModelCache<B>,
         st: &mut DFlash2DecodeState<B>,
     ) -> Result<()> {
-        if let Some(rb_len) = st.pending_rollback.take() {
+        if let Some(pending) = st.pending_rollback.take() {
             let mut b_end = model.begin_decode_batch()?;
-            model.encode_rollback_partial_verify(
+            model.encode_pending_dflash_commit(
                 &mut b_end,
                 cache,
                 &st.verify_trace,
                 st.rollback_ids_buf.view(),
-                rb_len,
+                pending,
             )?;
             b_end.commit_and_wait()?;
         }

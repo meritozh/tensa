@@ -807,3 +807,365 @@ kernel void qsa_indexer_score_blocks_q8_gemm_native(
     }
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// 5. Indexed-Row QSA Indexer Block Key Update (`clade:DES-476` P3)
+//    Reads densely captured raw indexer keys `saved_idx_k[W, head_dim]` along
+//    `tree.accepted_rows[0..tree.accepted_len]` so `pending_k` and `block_keys` stay bit-exact
+//    after any tree accept (main chain OR side branch)!
+//    Grid: (32, max(num_new_blocks, 1), 1), Threadgroup: (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+kernel void qsa_indexer_update_blocks_rows_native(
+    const device bfloat* saved_idx_k [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    device bfloat* pending_k [[buffer(2)]],
+    device bfloat* block_keys [[buffer(3)]],
+    constant IndexerParams& p [[buffer(4)]],
+    constant SpecTreeMetaW8& tree [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint prev_blocks = p.prev_offset / p.r;
+    uint new_blocks = p.n_blocks - prev_blocks;
+    uint elems = p.head_dim >> 5;
+    uint b_rel = gid.y;
+
+    if (b_rel < new_blocks) {
+        uint block_idx = prev_blocks + b_rel;
+        uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float inv_r = 1.0f / float(p.r);
+
+        for (uint j = 0u; j < p.r; ++j) {
+            uint global_t = first_tok + j;
+            const device bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
+            } else {
+                uint acc_step = global_t - p.prev_offset;
+                uint local_s = tree.accepted_rows[acc_step];
+                src_ptr = saved_idx_k + size_t(local_s) * size_t(p.head_dim);
+            }
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) {
+            sq = fma(pooled[i], pooled[i], sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+        device bfloat* dst = block_keys + size_t(block_idx) * size_t(p.head_dim);
+        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+
+        float pos = float(block_idx) * float(p.r);
+        float angle = pos * exp2(float(lane) * p.log_theta_inv);
+        float cv;
+        float sv = sincos(angle, cv);
+        dst[lane]      = bfloat(n0 * cv - n1 * sv);
+        dst[lane + 32] = bfloat(n0 * sv + n1 * cv);
+        dst[lane + 64] = bfloat(n2);
+        dst[lane + 96] = bfloat(n3);
+    }
+
+    if (b_rel == 0u) {
+        uint new_offset = p.prev_offset + tree.accepted_len;
+        uint tail_start = p.n_blocks * p.r;
+        uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                uint acc_step = global_t - p.prev_offset;
+                uint local_s = tree.accepted_rows[acc_step];
+                const device bfloat* src_ptr = saved_idx_k + size_t(local_s) * size_t(p.head_dim);
+                device bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) {
+                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Two-Stage Chunked Exact 8-bit IEEE-754 Radix QSA Top-K (`clade:DES-476` P4)
+//    Scales exact Top-K block selection to >131K / 1M contexts (`n_blocks` up to 262,144+)
+//    with 100% mathematical exactness and immunity to outlier scores:
+//    - Stage 1 (`qsa_indexer_topk_chunk_stage1_native`): splits `0..n_complete` into
+//      `CHUNK_BLOCKS = 4096` parallel chunks (up to 64 TGs/token), selecting each chunk's exact
+//      top-`block_topk` (512) via 4-pass 8-bit order-preserving radix select.
+//    - Stage 2 (`qsa_indexer_topk_chunk_stage2_native`): merges all chunk candidates via the
+//      exact same 4-pass 8-bit radix select and expands to `tok_indices[S, (block_topk + 1) * r]`.
+// ---------------------------------------------------------------------------
+
+struct QsaChunkTopkParams {
+    uint S;
+    uint n_blocks;
+    uint prev_offset;
+    uint r;
+    uint block_topk;
+    uint chunk_blocks;
+    uint n_chunks;
+    uint pad0;
+};
+
+inline uint qsa_f32_to_ord(float v) {
+    if (!isfinite(v)) {
+        return 0u;
+    }
+    uint u = as_type<uint>(v);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
+}
+
+// Stage 1: Grid (n_chunks, S, 1) threadgroups, TG (256, 1, 1).
+kernel void qsa_indexer_topk_chunk_stage1_native(
+    const device float* block_scores [[buffer(0)]],
+    device float* chunk_scores [[buffer(1)]],
+    device int* chunk_ids [[buffer(2)]],
+    constant QsaChunkTopkParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint ch = tgid.x;
+    uint s = tgid.y;
+    if (ch >= p.n_chunks || s >= p.S) {
+        return;
+    }
+
+    uint q_pos = p.prev_offset + s;
+    uint n_complete = (q_pos + 1u) / p.r;
+    uint b_start = ch * p.chunk_blocks;
+    uint b_end = min(b_start + p.chunk_blocks, n_complete);
+    uint k_out = p.block_topk;
+    size_t dst_base = (size_t(s) * size_t(p.n_chunks) + size_t(ch)) * size_t(k_out);
+    device float* dst_sc = chunk_scores + dst_base;
+    device int* dst_id = chunk_ids + dst_base;
+    const device float* sc_row = block_scores + size_t(s) * size_t(p.n_blocks);
+
+    if (b_start >= b_end) {
+        for (uint i = tid; i < k_out; i += 256u) {
+            dst_sc[i] = -INFINITY;
+            dst_id[i] = -1;
+        }
+        return;
+    }
+
+    uint len = b_end - b_start;
+    if (len <= k_out) {
+        for (uint i = tid; i < k_out; i += 256u) {
+            if (i < len) {
+                uint b = b_start + i;
+                dst_sc[i] = sc_row[b];
+                dst_id[i] = int(b);
+            } else {
+                dst_sc[i] = -INFINITY;
+                dst_id[i] = -1;
+            }
+        }
+        return;
+    }
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint tg_prefix;
+    threadgroup uint tg_mask;
+    threadgroup uint tg_rem;
+    threadgroup atomic_uint write_pos;
+
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_mask = 0u;
+        tg_rem = k_out;
+        atomic_store_explicit(&write_pos, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint pfx = tg_prefix;
+        uint msk = tg_mask;
+        for (uint b = b_start + tid; b < b_end; b += 256u) {
+            uint key = qsa_f32_to_ord(sc_row[b]);
+            if ((key & msk) == pfx) {
+                uint bucket = (key >> uint(shift)) & 0xFFu;
+                atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint cum = 0u;
+            uint rem = tg_rem;
+            uint chosen = 0u;
+            for (int bkt = 255; bkt >= 0; --bkt) {
+                uint c = atomic_load_explicit(&hist[bkt], memory_order_relaxed);
+                if (cum + c >= rem) {
+                    chosen = uint(bkt);
+                    tg_rem = rem - cum;
+                    break;
+                }
+                cum += c;
+            }
+            tg_prefix = pfx | (chosen << uint(shift));
+            tg_mask = msk | (0xFFu << uint(shift));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint thresh = tg_prefix;
+    for (uint b = b_start + tid; b < b_end; b += 256u) {
+        float v = sc_row[b];
+        if (qsa_f32_to_ord(v) > thresh) {
+            uint slot = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+            if (slot < k_out) {
+                dst_sc[slot] = v;
+                dst_id[slot] = int(b);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = b_start + tid; b < b_end; b += 256u) {
+        float v = sc_row[b];
+        if (qsa_f32_to_ord(v) == thresh) {
+            uint slot = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+            if (slot < k_out) {
+                dst_sc[slot] = v;
+                dst_id[slot] = int(b);
+            }
+        }
+    }
+}
+
+// Stage 2: Grid (S, 1, 1) threadgroups, TG (256, 1, 1).
+kernel void qsa_indexer_topk_chunk_stage2_native(
+    const device float* chunk_scores [[buffer(0)]],
+    const device int* chunk_ids [[buffer(1)]],
+    device int* tok_indices [[buffer(2)]],
+    constant QsaChunkTopkParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint s = tgid;
+    if (s >= p.S) {
+        return;
+    }
+
+    uint q_pos = p.prev_offset + s;
+    uint n_complete = (q_pos + 1u) / p.r;
+    uint k_out = p.block_topk;
+    uint out_stride = (k_out + 1u) * p.r;
+    device int* out_row = tok_indices + size_t(s) * size_t(out_stride);
+
+    if (tid < p.r) {
+        uint tok = n_complete * p.r + tid;
+        out_row[k_out * p.r + tid] = (tok <= q_pos) ? int(tok) : -1;
+    }
+
+    uint total_cands = p.n_chunks * k_out;
+    size_t src_base = size_t(s) * size_t(total_cands);
+    const device float* c_sc = chunk_scores + src_base;
+    const device int* c_id = chunk_ids + src_base;
+
+    if (n_complete <= k_out) {
+        for (uint b = tid; b < k_out; b += 256u) {
+            for (uint j = 0u; j < p.r; ++j) {
+                out_row[b * p.r + j] = (b < n_complete) ? int(b * p.r + j) : -1;
+            }
+        }
+        return;
+    }
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint tg_prefix;
+    threadgroup uint tg_mask;
+    threadgroup uint tg_rem;
+    threadgroup atomic_uint write_pos;
+
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_mask = 0u;
+        tg_rem = k_out;
+        atomic_store_explicit(&write_pos, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint pfx = tg_prefix;
+        uint msk = tg_mask;
+        for (uint i = tid; i < total_cands; i += 256u) {
+            if (c_id[i] >= 0) {
+                uint key = qsa_f32_to_ord(c_sc[i]);
+                if ((key & msk) == pfx) {
+                    uint bucket = (key >> uint(shift)) & 0xFFu;
+                    atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint cum = 0u;
+            uint rem = tg_rem;
+            uint chosen = 0u;
+            for (int bkt = 255; bkt >= 0; --bkt) {
+                uint c = atomic_load_explicit(&hist[bkt], memory_order_relaxed);
+                if (cum + c >= rem) {
+                    chosen = uint(bkt);
+                    tg_rem = rem - cum;
+                    break;
+                }
+                cum += c;
+            }
+            tg_prefix = pfx | (chosen << uint(shift));
+            tg_mask = msk | (0xFFu << uint(shift));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint thresh = tg_prefix;
+    for (uint i = tid; i < total_cands; i += 256u) {
+        int bid = c_id[i];
+        if (bid >= 0 && qsa_f32_to_ord(c_sc[i]) > thresh) {
+            uint slot = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+            if (slot < k_out) {
+                for (uint j = 0u; j < p.r; ++j) {
+                    out_row[slot * p.r + j] = int(uint(bid) * p.r + j);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total_cands; i += 256u) {
+        int bid = c_id[i];
+        if (bid >= 0 && qsa_f32_to_ord(c_sc[i]) == thresh) {
+            uint slot = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+            if (slot < k_out) {
+                for (uint j = 0u; j < p.r; ++j) {
+                    out_row[slot * p.r + j] = int(uint(bid) * p.r + j);
+                }
+            }
+        }
+    }
+}

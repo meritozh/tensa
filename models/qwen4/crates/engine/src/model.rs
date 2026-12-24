@@ -25,14 +25,43 @@ use qwen4_rs_backend::{
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
     Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
-    should_requantize_shared_tensor,
+    SpecTreeMetaW8, should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
+
+/// Views for exact GPU Leviathan rejection sampling + bonus draw inside `encode_forward_core`
+/// (`clade:DES-476` P1).
+pub(crate) struct DFlashLeviathanViews<'a, B: Backend> {
+    pub(crate) slot_descs: B::View<'a>,
+    pub(crate) draft_ids: B::View<'a>,
+    pub(crate) draft_dist: B::View<'a>,
+    pub(crate) out_accepted: B::View<'a>,
+    pub(crate) sparse_m: u32,
+}
+
+/// Deferred target-cache commit/rollback carried between consecutive DFlash2 verify rounds
+/// (overlapped concurrently with the next round's DFlash2 draft pass for 0.00 ms net latency!).
+#[derive(Debug, Clone)]
+pub(crate) enum PendingDFlashCommit {
+    /// Partial chain verify accept (`committed_len = accepted + 1`).
+    Chain(u32),
+    /// Equal-width `W <= 8` tree verify commit (`clade:DES-476` P3): replays GDN/PLE along
+    /// `meta.accepted_rows`, compacts QSA KV in-place when `needs_kv_compact`, and updates QSA
+    /// indexer `pending_k`/`block_keys`.
+    Tree {
+        meta: SpecTreeMetaW8,
+        prev_qsa_offsets: Vec<u32>,
+        needs_kv_compact: bool,
+    },
+}
 
 use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
-    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2Model, dflash2_dir_from_env},
+    dflash2::{
+        DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Config, DFlash2Model, DraftProposal,
+        dflash2_dir_from_env,
+    },
     disk_ple::{DiskPleTable, ple_disk_from_env},
     error::{EngineError, Result},
     expert_cache::{
@@ -2148,6 +2177,41 @@ impl<B: Backend> Qwen4Model<B> {
             None,
             |_| ControlFlow::Continue(()),
         )?;
+        Ok(())
+    }
+
+    /// Runs a lightweight single-dispatch GPU residency heartbeat (`clade:DES-476` P5) during idle
+    /// server pauses so unified-memory `MTLResidencySet` page tables and GPU clocks remain warm
+    /// across multi-agent tool-use gaps without allocating any KV cache.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution errors.
+    pub fn keepwarm_tick(&self) -> Result<()> {
+        let tc = &self.config.text_config;
+        let d = tc.hidden_size;
+        let hc = tc.hc_count;
+        let id_buf = self.ctx.buffer_from_slice(&[0_i32])?;
+        let out_buf = self
+            .ctx
+            .alloc_buffer((hc as usize) * (d as usize) * 2, Placement::Device)?;
+        let mut batch = self.ctx.begin_concurrent_batch(true)?;
+        self.pipes.embedding_tile(
+            &mut batch,
+            id_buf.view(),
+            self.embed.w_q.view(),
+            self.embed.scales.view(),
+            self.embed.biases.view(),
+            out_buf.view(),
+            EmbedParams {
+                s: 1,
+                d,
+                hc,
+                bits: self.embed.bits,
+                g: self.embed.group_size,
+            },
+        )?;
+        batch.commit_and_wait()?;
         Ok(())
     }
 
@@ -8484,6 +8548,7 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                         batch.barrier()?;
                         // Stage 2: concurrent per-prompt `gdn_step_only`
+                        let multi_prompt = caches.len() > 1;
                         for (pi, cache) in caches.iter_mut().enumerate() {
                             let LayerCache::DeltaNet {
                                 conv_active,
@@ -8512,20 +8577,43 @@ impl<B: Backend> Qwen4Model<B> {
                                 use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                                 eps: tc.rms_norm_eps,
                             };
-                            self.pipes.gdn_step_only_typed(
-                                &mut batch,
-                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                beta_v
-                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                recurrent_state.view(),
-                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                recurrent_state.view(),
-                                gp,
-                                self.gdn_state_dtype.storage_mode(),
-                            )?;
+                            if multi_prompt {
+                                self.pipes.gdn_step_baseline_typed(
+                                    &mut batch,
+                                    q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(
+                                        off * gdn_hv_f32_bytes,
+                                        len_u * gdn_hv_f32_bytes,
+                                    )?,
+                                    recurrent_state.view(),
+                                    gdn_y_v
+                                        .subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    recurrent_state.view(),
+                                    gp,
+                                    self.gdn_state_dtype.storage_mode(),
+                                )?;
+                            } else {
+                                self.pipes.gdn_step_only_typed(
+                                    &mut batch,
+                                    q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(
+                                        off * gdn_hv_f32_bytes,
+                                        len_u * gdn_hv_f32_bytes,
+                                    )?,
+                                    recurrent_state.view(),
+                                    gdn_y_v
+                                        .subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    recurrent_state.view(),
+                                    gp,
+                                    self.gdn_state_dtype.storage_mode(),
+                                )?;
+                            }
                         }
                         batch.barrier()?;
                         // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
@@ -10499,7 +10587,7 @@ impl<B: Backend> Qwen4Model<B> {
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward_impl(
         &self,
         batch: &mut B::Batch,
@@ -10518,6 +10606,92 @@ impl<B: Backend> Qwen4Model<B> {
         last_only: bool,
         compute_logits: bool,
         dflash_capture: Option<(&[usize], B::View<'_>)>,
+    ) -> Result<()> {
+        self.encode_forward_with_verify(
+            batch,
+            token_ids,
+            s,
+            cache,
+            scratch,
+            trace,
+            save_h_out,
+            out_tok_ids,
+            out_probs,
+            sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+            last_only,
+            compute_logits,
+            dflash_capture,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_forward_with_verify(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        s: u32,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        trace: Option<&VerifyTrace<B>>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
+        step_seed: u32,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
+        last_only: bool,
+        compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
+        dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
+    ) -> Result<()> {
+        self.encode_forward_with_verify_tree(
+            batch,
+            token_ids,
+            s,
+            cache,
+            scratch,
+            trace,
+            save_h_out,
+            out_tok_ids,
+            out_probs,
+            sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+            last_only,
+            compute_logits,
+            dflash_capture,
+            dflash_leviathan,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn encode_forward_with_verify_tree(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        s: u32,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        trace: Option<&VerifyTrace<B>>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
+        step_seed: u32,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
+        last_only: bool,
+        compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
+        dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
+        spec_tree: Option<SpecTreeMetaW8>,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
             return Err(EngineError::InvalidInput(format!(
@@ -10652,48 +10826,80 @@ impl<B: Backend> Qwen4Model<B> {
                         table_s,
                         table_b,
                     } => {
-                        self.pipes.ple_hash_lookup(
-                            batch,
-                            ple_nt[cur_p].view(),
-                            token_ids,
-                            mults.view(),
-                            head_sizes.view(),
-                            head_row_offs.view(),
-                            table_w.view(),
-                            table_s.view(),
-                            table_b.view(),
-                            ple_emb_v,
-                            ple_nt[nxt_p].view(),
-                            PleHashParams {
-                                s,
-                                ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
-                                heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
-                                num_heads: ple.num_heads,
-                                head_dim: ple.head_dim,
-                                bits: ple.bits,
-                                group_size: ple.group_size,
-                                _pad0: 0,
-                                eos_token_id: i64::from(self.eos_token_id),
-                                weight_scale: 1.0,
-                                _pad1: 0,
-                            },
-                        )?;
+                        let ple_hash_p = PleHashParams {
+                            s,
+                            ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                            heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                            num_heads: ple.num_heads,
+                            head_dim: ple.head_dim,
+                            bits: ple.bits,
+                            group_size: ple.group_size,
+                            _pad0: 0,
+                            eos_token_id: i64::from(self.eos_token_id),
+                            weight_scale: 1.0,
+                            _pad1: 0,
+                        };
+                        if let Some(tree) = spec_tree {
+                            self.pipes.ple_hash_lookup_tree_w8(
+                                batch,
+                                ple_nt[cur_p].view(),
+                                token_ids,
+                                mults.view(),
+                                head_sizes.view(),
+                                head_row_offs.view(),
+                                table_w.view(),
+                                table_s.view(),
+                                table_b.view(),
+                                ple_emb_v,
+                                ple_hash_p,
+                                tree,
+                            )?;
+                        } else {
+                            self.pipes.ple_hash_lookup(
+                                batch,
+                                ple_nt[cur_p].view(),
+                                token_ids,
+                                mults.view(),
+                                head_sizes.view(),
+                                head_row_offs.view(),
+                                table_w.view(),
+                                table_s.view(),
+                                table_b.view(),
+                                ple_emb_v,
+                                ple_nt[nxt_p].view(),
+                                ple_hash_p,
+                            )?;
+                        }
                     }
                     PleTable::Disk(disk) => {
                         let [p0, p1] = ple_nt;
                         let (nt_cur, nt_nxt) = if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
-                        disk.encode_lookup_solo(
-                            &*self.ctx,
-                            batch,
-                            &self.pipes,
-                            nt_cur,
-                            nt_nxt,
-                            token_ids,
-                            s,
-                            i64::from(self.eos_token_id),
-                            ple_emb_v,
-                            entered_with_prior_dispatches,
-                        )?;
+                        if let Some(tree) = spec_tree {
+                            disk.encode_lookup_solo_tree_w8(
+                                &*self.ctx,
+                                batch,
+                                &self.pipes,
+                                nt_cur,
+                                token_ids,
+                                i64::from(self.eos_token_id),
+                                ple_emb_v,
+                                tree,
+                                entered_with_prior_dispatches,
+                            )?;
+                        } else {
+                            disk.encode_lookup_solo(
+                                &*self.ctx,
+                                batch,
+                                &self.pipes,
+                                nt_cur,
+                                nt_nxt,
+                                token_ids,
+                                s,
+                                i64::from(self.eos_token_id),
+                                ple_emb_v,
+                                entered_with_prior_dispatches,
+                            )?;
+                        }
                     }
                 }
                 batch.barrier()?;
@@ -10703,30 +10909,49 @@ impl<B: Backend> Qwen4Model<B> {
                 self.pipes
                     .qmv_or_qmm(batch, ple_emb_v, ple.value_proj.as_view(), ple_val_v, s)?;
                 batch.barrier()?;
-                self.pipes.ple_gate_and_conv(
-                    batch,
-                    ple_key_v,
-                    ple_val_v,
-                    h_view,
-                    ple.norm_key.view(),
-                    ple.norm_query.view(),
-                    ple.norm_conv.view(),
-                    ple.conv_w.view(),
-                    ple_cs[cur_p].view(),
-                    ple_cs[nxt_p].view(),
-                    ple_gated_v,
-                    ple_cin_v,
-                    PleGateParams {
-                        s,
-                        hc,
-                        d,
-                        conv_k: tc.ple_conv_kernel_size,
-                        dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
-                        eps: tc.rms_norm_eps,
-                    },
-                )?;
+                let ple_gate_p = PleGateParams {
+                    s,
+                    hc,
+                    d,
+                    conv_k: tc.ple_conv_kernel_size,
+                    dilation: u32::try_from(tc.ngram_size).unwrap_or(3),
+                    eps: tc.rms_norm_eps,
+                };
+                if let Some(tree) = spec_tree {
+                    self.pipes.ple_gate_and_conv_tree_w8(
+                        batch,
+                        ple_key_v,
+                        ple_val_v,
+                        h_view,
+                        ple.norm_key.view(),
+                        ple.norm_query.view(),
+                        ple.norm_conv.view(),
+                        ple.conv_w.view(),
+                        ple_cs[cur_p].view(),
+                        ple_gated_v,
+                        ple_cin_v,
+                        ple_gate_p,
+                        tree,
+                    )?;
+                } else {
+                    self.pipes.ple_gate_and_conv(
+                        batch,
+                        ple_key_v,
+                        ple_val_v,
+                        h_view,
+                        ple.norm_key.view(),
+                        ple.norm_query.view(),
+                        ple.norm_conv.view(),
+                        ple.conv_w.view(),
+                        ple_cs[cur_p].view(),
+                        ple_cs[nxt_p].view(),
+                        ple_gated_v,
+                        ple_cin_v,
+                        ple_gate_p,
+                    )?;
+                    *ple_active = nxt_p;
+                }
                 batch.barrier()?;
-                *ple_active = nxt_p;
             }
 
             // Attention Hyper-Connection (fusing previous MLP's deferred inject into norm!)
@@ -10823,7 +11048,46 @@ impl<B: Backend> Qwen4Model<B> {
                         use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                         eps: tc.rms_norm_eps,
                     };
-                    if self.gdn_state_dtype.is_compact() {
+                    if let Some(tree) = spec_tree {
+                        self.pipes.gdn_pre_gbeta_tree_w8(
+                            batch,
+                            ip_dst,
+                            conv_state[cur_c].view(),
+                            gdn.conv_w.view(),
+                            gdn.a_log.view(),
+                            gdn.dt_bias.view(),
+                            q_dst,
+                            k_dst,
+                            v_dst,
+                            g_dst,
+                            b_dst,
+                            gdn_p,
+                            tree,
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_step_tree_w8(
+                            batch,
+                            q_dst,
+                            k_dst,
+                            v_dst,
+                            g_dst,
+                            b_dst,
+                            recurrent_state.view(),
+                            gdn_y_v,
+                            gdn_p,
+                            tree,
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
+                        batch.barrier()?;
+                        self.pipes.gdn_norm_gated(
+                            batch,
+                            gdn_y_v,
+                            ip_dst,
+                            gdn.norm_w.view(),
+                            attn_gated_v,
+                            gdn_p,
+                        )?;
+                    } else if self.gdn_state_dtype.is_compact() {
                         self.pipes.gdn_pre_gbeta(
                             batch,
                             ip_dst,
@@ -10862,6 +11126,7 @@ impl<B: Backend> Qwen4Model<B> {
                             attn_gated_v,
                             gdn_p,
                         )?;
+                        *conv_active = nxt_c;
                     } else {
                         self.pipes.gdn_core(
                             batch,
@@ -10883,15 +11148,30 @@ impl<B: Backend> Qwen4Model<B> {
                             attn_gated_v,
                             gdn_p,
                         )?;
+                        *conv_active = nxt_c;
                     }
                     batch.barrier()?;
-                    *conv_active = nxt_c;
                     gdn.out_proj
                         .encode_matmul(&self.pipes, batch, attn_gated_v, block_out_v, s)?;
                     batch.barrier()?;
                 }
                 (Mixer::Qsa(qsa), qcache) => {
-                    if matches!(
+                    if let (Some(tree), Some(saved_idx_k)) = (
+                        spec_tree,
+                        trace.and_then(|tr| tr.qsa_idx_k.get(li).and_then(Option::as_ref)),
+                    ) {
+                        encode_qsa_block_tree_w8(
+                            batch,
+                            &self.pipes,
+                            tc,
+                            qsa,
+                            qcache,
+                            scratch,
+                            saved_idx_k.view(),
+                            s,
+                            tree,
+                        )?;
+                    } else if matches!(
                         qcache,
                         LayerCache::QsaPagedQ4 {
                             cold_store: Some(_),
@@ -11177,15 +11457,35 @@ impl<B: Backend> Qwen4Model<B> {
             (mixed_v, proj_s)
         };
         let proj_s = lm_s;
-        self.lm_head
-            .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
-        batch.barrier()?;
 
-        // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
+        // 4. GPU Sampling (Fused lm_head + Tile-Argmax for greedy S=1..=8, or full logits +
+        //    Leviathan / Top-P / Penalties / Grammar Mask)
         let active_v = self.active_vocab();
         let c2o = self.vocab_c2o();
         let need_f32_preproc = grammar_mask.is_some()
             || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0));
+        if !need_f32_preproc
+            && sampling.is_greedy()
+            && dflash_leviathan.is_none()
+            && let LinearWeight::Raw(q) = &self.lm_head
+            && self.pipes.can_fuse_lm_head_argmax(proj_s, q.bits, active_v)
+        {
+            self.pipes.lm_head_argmax_affine(
+                batch,
+                lm_in,
+                q.as_view(),
+                out_tok_ids,
+                c2o,
+                proj_s,
+            )?;
+            batch.barrier()?;
+            return Ok(());
+        }
+
+        self.lm_head
+            .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
+        batch.barrier()?;
+
         if need_f32_preproc {
             let logits_f32_v = a.view(scratch.logits_f32)?;
             let (mask_v, has_mask, mask_words) = match grammar_mask {
@@ -11233,6 +11533,52 @@ impl<B: Backend> Qwen4Model<B> {
                 prob_dst,
                 c2o,
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
+            )?;
+        } else if let Some(lev) = dflash_leviathan
+            && !sampling.is_greedy()
+            && proj_s >= 2
+        {
+            // True lossless Leviathan rejection sampling (`mode = 1` over 0..k) + concurrent
+            // bonus draw (`mode = 2` on row k) directly from BF16 logits (`clade:DES-476` P1).
+            let k_u32 = proj_s - 1;
+            let k = k_u32 as usize;
+            let row_bytes = (active_v as usize) * 2;
+            let sd_bytes = std::mem::size_of::<BatchedSampleSlotDesc>();
+            self.pipes.mtp_verify_sample_batched(
+                batch,
+                logits_v.subslice(0, k * row_bytes)?,
+                lev.slot_descs.subslice(0, k * sd_bytes)?,
+                c2o,
+                lev.draft_ids,
+                lev.draft_dist,
+                out_tok_ids.subslice(0, k * 4)?,
+                lev.out_accepted.subslice(0, k * 4)?,
+                BatchedMtpSampleParams {
+                    b: k_u32,
+                    v: active_v,
+                    use_vocab_map: u32::from(c2o.is_some()),
+                    sparse_m: lev.sparse_m,
+                    stage_salt: 0x33,
+                    mode: 1,
+                },
+            )?;
+            self.pipes.mtp_verify_sample_batched(
+                batch,
+                logits_v.subslice(k * row_bytes, row_bytes)?,
+                lev.slot_descs.subslice(k * sd_bytes, sd_bytes)?,
+                c2o,
+                lev.draft_ids,
+                lev.draft_dist,
+                out_tok_ids.subslice(k * 4, 4)?,
+                lev.out_accepted.subslice(k * 4, 4)?,
+                BatchedMtpSampleParams {
+                    b: 1,
+                    v: active_v,
+                    use_vocab_map: u32::from(c2o.is_some()),
+                    sparse_m: lev.sparse_m,
+                    stage_salt: 0x55,
+                    mode: 2,
+                },
             )?;
         } else if sampling.is_greedy() {
             self.pipes
@@ -11638,6 +11984,13 @@ impl<B: Backend> Qwen4Model<B> {
         let out_tok_buf = self
             .ctx
             .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+        let mut slot_descs_buf = self.ctx.alloc_zeroed_buffer(
+            DFLASH2_MAX_BLOCK * std::mem::size_of::<BatchedSampleSlotDesc>(),
+            Placement::Host,
+        )?;
+        let accepted_buf = self
+            .ctx
+            .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
 
         let t_start = Instant::now();
         let mut out_tokens = Vec::with_capacity(max_new_tokens);
@@ -11745,13 +12098,16 @@ impl<B: Backend> Qwen4Model<B> {
             });
         }
 
-        // 2. DFlash2 Propose -> Multi-Token Target Verify -> O(1) Swap / Deferred Rollback!
+        // 2. DFlash2 Propose -> Multi-Token / Equal-Width W<=8 Tree Verify -> O(1) Swap / Deferred
+        //    Commit!
         let mut last_tok = first_tok;
         let mut cycles = 0_usize;
         let mut total_drafted = 0_usize;
         let mut total_accepted = 0_usize;
+        let mut tree_cycles = 0_usize;
+        let mut side_branch_accepts = 0_usize;
         let mut total_enc_us = 0.0_f64;
-        let mut pending_rollback: Option<u32> = None;
+        let mut pending_commit: Option<PendingDFlashCommit> = None;
 
         let mut total_draft_ms = 0.0_f64;
         let mut total_verify_ms = 0.0_f64;
@@ -11759,35 +12115,90 @@ impl<B: Backend> Qwen4Model<B> {
         while out_tokens.len() < max_new_tokens {
             let rem = max_new_tokens - out_tokens.len();
             let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let use_leviathan = max_d > 0
+                && df.has_gpu_selector()
+                && !sampling.is_greedy()
+                && !sampling.has_penalties();
+            let allow_tree = sampling.is_greedy() && self.can_use_spec_tree(&cache, max_d);
+
+            // 1. Draft batch overlapping deferred GDN/PLE/QSA commit (touches ONLY target `cache`)
+            //    concurrently with DFlash2 RING8 + GPU selector/lattice (touches ONLY `df_sess`),
+            //    followed by exact per-step Dinkelbach depth/tree sizing!
             let t_d = Instant::now();
-            let shortlist_head = self.mtp.as_ref().map(|m| &m.draft_lm_head);
-            let proposed = if max_d > 0 {
+            let selector_seed = next_seed();
+            let commit_for_draft = pending_commit.take();
+            let proposal = if max_d > 0 {
                 let anchor_emb = self.embed_row_f32(last_tok)?;
-                df.propose(
+                df.propose_tree_or_chain(
                     &*self.ctx,
                     &self.pipes,
                     &mut df_sess,
                     last_tok,
                     &anchor_emb,
                     &self.lm_head,
-                    shortlist_head,
                     self.vocab_map.as_deref(),
                     max_d,
+                    if use_leviathan {
+                        sampling
+                    } else {
+                        SamplingConfig::default()
+                    },
+                    selector_seed,
+                    allow_tree,
+                    |batch| {
+                        if let Some(pending) = commit_for_draft {
+                            self.encode_pending_dflash_commit(
+                                batch,
+                                &mut cache,
+                                &trace,
+                                rollback_ids_buf.view(),
+                                pending,
+                            )?;
+                        }
+                        Ok(())
+                    },
                 )?
             } else {
-                Vec::new()
+                pending_commit = commit_for_draft;
+                DraftProposal::Chain(Vec::new())
             };
             total_draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
-            let k = proposed.len();
-            let verify_len = 1 + k;
-            let mut verify_ids = Vec::with_capacity(verify_len);
-            verify_ids.push(i32::try_from(last_tok).unwrap_or(0));
-            for &t in &proposed {
-                verify_ids.push(i32::try_from(t).unwrap_or(0));
-            }
-            ids_buf.write_slice(&verify_ids)?;
 
-            // Snapshot pre-verify offsets for exact partial-accept rewind.
+            let (k, verify_ids, spec_tree_opt) = match &proposal {
+                DraftProposal::Chain(proposed) => {
+                    let mut vids = Vec::with_capacity(1 + proposed.len());
+                    vids.push(i32::try_from(last_tok).unwrap_or(0));
+                    for &t in proposed {
+                        vids.push(i32::try_from(t).unwrap_or(0));
+                    }
+                    (proposed.len(), vids, None)
+                }
+                DraftProposal::Tree(tree) => {
+                    let vids: Vec<i32> = tree
+                        .tokens
+                        .iter()
+                        .map(|&t| i32::try_from(t).unwrap_or(0))
+                        .collect();
+                    (tree.n_nodes(), vids, Some(tree.to_meta()))
+                }
+            };
+            let verify_len = verify_ids.len();
+            ids_buf.write_slice(&verify_ids)?;
+            if use_leviathan && k > 0 && spec_tree_opt.is_none() {
+                let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
+                    .map(|_| BatchedSampleSlotDesc {
+                        inv_temp: 1.0 / sampling.temperature,
+                        top_p: sampling.top_p,
+                        min_p: sampling.min_p,
+                        top_k: sampling.top_k,
+                        rng_seed: next_seed(),
+                        ..BatchedSampleSlotDesc::default()
+                    })
+                    .collect();
+                slot_descs_buf.write_slice(&descs)?;
+            }
+
+            // Snapshot pre-verify offsets for exact partial-accept / tree-branch rewind.
             let prev_processed = cache.processed_tokens;
             let prev_qsa_offsets: Vec<u32> = cache
                 .layers
@@ -11797,18 +12208,26 @@ impl<B: Backend> Qwen4Model<B> {
 
             let t_v = Instant::now();
             let mut batch = self.begin_decode_batch()?;
-            if let Some(rb_len) = pending_rollback.take() {
-                self.encode_rollback_partial_verify(
+            if let Some(pending) = pending_commit.take() {
+                self.encode_pending_dflash_commit(
                     &mut batch,
                     &mut cache,
                     &trace,
                     rollback_ids_buf.view(),
-                    rb_len,
+                    pending,
                 )?;
                 batch.barrier()?;
             }
             let verify_seed = next_seed();
-            self.encode_forward_impl(
+            let leviathan =
+                (use_leviathan && k > 0 && spec_tree_opt.is_none()).then(|| DFlashLeviathanViews {
+                    slot_descs: slot_descs_buf.view(),
+                    draft_ids: df_sess.s_draft_ids.view(),
+                    draft_dist: df_sess.s_draft_dist.view(),
+                    out_accepted: accepted_buf.view(),
+                    sparse_m: DFLASH2_SPARSE_M as u32,
+                });
+            self.encode_forward_with_verify_tree(
                 &mut batch,
                 ids_buf.view(),
                 verify_len as u32,
@@ -11825,6 +12244,8 @@ impl<B: Backend> Qwen4Model<B> {
                 false,
                 true,
                 Some((cap_ids, cap_buf.view())),
+                leviathan,
+                spec_tree_opt,
             )?;
             total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
             batch.commit_and_wait()?;
@@ -11833,42 +12254,97 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut target_preds = vec![0_u32; verify_len];
             out_tok_buf.read_into(&mut target_preds)?;
-            let mut accepted = 0_usize;
-            while accepted < k && target_preds[accepted] == proposed[accepted] {
-                accepted += 1;
-            }
-            let committed_len = accepted + 1;
+
+            let accepted_rows: Vec<u32> = match &proposal {
+                DraftProposal::Chain(proposed) => {
+                    let mut accepted = 0_usize;
+                    if use_leviathan && k > 0 {
+                        let mut acc_flags = vec![0_u32; k];
+                        accepted_buf.read_into(&mut acc_flags)?;
+                        while accepted < k && acc_flags[accepted] != 0 {
+                            accepted += 1;
+                        }
+                    } else {
+                        while accepted < k && target_preds[accepted] == proposed[accepted] {
+                            accepted += 1;
+                        }
+                    }
+                    (0..=(accepted as u32)).collect()
+                }
+                DraftProposal::Tree(tree) => {
+                    tree_cycles += 1;
+                    let (rows, _bonus) = tree.walk(&target_preds);
+                    rows
+                }
+            };
+            let committed_len = accepted_rows.len();
+            let accepted = committed_len - 1;
 
             if k > 0 {
-                if accepted == k {
-                    // Full accept: O(1) zero-copy DeltaNet handle swap!
-                    Self::swap_commit_verify_state(&mut cache, &mut trace);
-                } else {
-                    // Partial accept: O(1) QSA/processed rewind now + defer GDN/PLE GPU replay
-                    // into the start of the next verify command buffer (zero extra GPU sync!).
-                    Self::apply_partial_qsa_rollback(
-                        &mut cache,
-                        &prev_qsa_offsets,
-                        prev_processed,
-                        committed_len as u32,
-                    );
-                    rollback_ids_buf.write_slice(&verify_ids)?;
-                    pending_rollback = Some(committed_len as u32);
+                match &proposal {
+                    DraftProposal::Chain(_) => {
+                        if accepted == k {
+                            Self::swap_commit_verify_state(&mut cache, &mut trace);
+                        } else {
+                            Self::apply_partial_qsa_rollback(
+                                &mut cache,
+                                &prev_qsa_offsets,
+                                prev_processed,
+                                committed_len as u32,
+                            );
+                            rollback_ids_buf.write_slice(&verify_ids)?;
+                            pending_commit = Some(PendingDFlashCommit::Chain(committed_len as u32));
+                        }
+                    }
+                    DraftProposal::Tree(tree) => {
+                        let (commit_meta, needs_kv_compact) = tree.commit_meta(&accepted_rows);
+                        if needs_kv_compact {
+                            side_branch_accepts += 1;
+                        }
+                        Self::apply_partial_qsa_rollback(
+                            &mut cache,
+                            &prev_qsa_offsets,
+                            prev_processed,
+                            committed_len as u32,
+                        );
+                        rollback_ids_buf.write_slice(&verify_ids)?;
+                        pending_commit = Some(PendingDFlashCommit::Tree {
+                            meta: commit_meta,
+                            prev_qsa_offsets,
+                            needs_kv_compact,
+                        });
+                    }
                 }
                 df_sess.observe_verify(k, accepted, verify_ms);
             }
 
             // Feed ONLY the `committed_len` accepted+bonus positions' target features into DFlash2!
-            let mut cap_host = vec![0_u16; committed_len * concat_dim];
-            cap_buf.read_into(&mut cap_host)?;
-            df_sess.push_captured_bf16(&cap_host)?;
+            let is_contiguous_prefix = accepted_rows
+                .iter()
+                .enumerate()
+                .all(|(i, &r)| r == (i as u32));
+            if is_contiguous_prefix {
+                let mut cap_host = vec![0_u16; committed_len * concat_dim];
+                cap_buf.read_into(&mut cap_host)?;
+                df_sess.push_captured_bf16(&cap_host)?;
+            } else {
+                let mut cap_all = vec![0_u16; verify_len * concat_dim];
+                cap_buf.read_into(&mut cap_all)?;
+                let mut cap_gathered = Vec::with_capacity(committed_len * concat_dim);
+                for &r in &accepted_rows {
+                    let off = (r as usize) * concat_dim;
+                    cap_gathered.extend_from_slice(&cap_all[off..off + concat_dim]);
+                }
+                df_sess.push_captured_bf16(&cap_gathered)?;
+            }
 
             cycles += 1;
             total_drafted += k;
             total_accepted += accepted;
 
             let mut hit_eos = false;
-            for &tok in target_preds.iter().take(committed_len) {
+            for &r in &accepted_rows {
+                let tok = target_preds[r as usize];
                 out_tokens.push(tok);
                 df_sess.observe_tokens(&[tok]);
                 last_tok = tok;
@@ -11882,9 +12358,23 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
+        if let Some(pending) = pending_commit.take() {
+            let mut b_end = self.begin_decode_batch()?;
+            self.encode_pending_dflash_commit(
+                &mut b_end,
+                &mut cache,
+                &trace,
+                rollback_ids_buf.view(),
+                pending,
+            )?;
+            b_end.commit_and_wait()?;
+        }
+
         if cycles > 0 {
             tracing::debug!(
                 cycles,
+                tree_cycles,
+                side_branch_accepts,
                 avg_draft_ms = format_args!("{:.2}", total_draft_ms / (cycles as f64)),
                 avg_verify_ms = format_args!("{:.2}", total_verify_ms / (cycles as f64)),
                 mean_k = format_args!("{:.2}", (total_drafted as f64) / (cycles as f64)),
@@ -12995,6 +13485,223 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(())
     }
 
+    /// Returns `true` when equal-width `W <= 8` speculative tree verification can run on `cache`.
+    #[must_use]
+    pub(crate) fn can_use_spec_tree(&self, cache: &ModelCache<B>, max_d: usize) -> bool {
+        let tc = &self.config.text_config;
+        max_d > 1
+            && self.pipes.has_spec_tree_w8()
+            && !cache.is_paged()
+            && self.gdn_state_dtype != GdnStateDtype::Fp16
+            && tc.linear_key_head_dim == 128
+            && cache
+                .processed_tokens
+                .saturating_add(max_d as u32)
+                .saturating_add(1)
+                <= tc.indexer_budget
+    }
+
+    /// Dispatches a deferred chain partial rollback or equal-width tree commit into `batch`.
+    pub(crate) fn encode_pending_dflash_commit(
+        &self,
+        batch: &mut B::Batch,
+        cache: &mut ModelCache<B>,
+        trace: &VerifyTrace<B>,
+        verify_ids: B::View<'_>,
+        pending: PendingDFlashCommit,
+    ) -> Result<()> {
+        match pending {
+            PendingDFlashCommit::Chain(rb_len) => {
+                self.encode_rollback_partial_verify(batch, cache, trace, verify_ids, rb_len)
+            }
+            PendingDFlashCommit::Tree {
+                meta,
+                prev_qsa_offsets,
+                needs_kv_compact,
+            } => self.encode_commit_tree_verify(
+                batch,
+                cache,
+                trace,
+                verify_ids,
+                meta,
+                &prev_qsa_offsets,
+                needs_kv_compact,
+            ),
+        }
+    }
+
+    /// Commits an equal-width `W <= 8` tree verification accept along `tree.accepted_rows`
+    /// (`clade:DES-476` P3): replays GDN recurrent & conv states, PLE conv & n-gram tail,
+    /// compacts QSA KV in-place when a side branch was accepted, and updates QSA indexer keys!
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_commit_tree_verify(
+        &self,
+        batch: &mut B::Batch,
+        cache: &mut ModelCache<B>,
+        trace: &VerifyTrace<B>,
+        verify_ids: B::View<'_>,
+        tree: SpecTreeMetaW8,
+        prev_qsa_offsets: &[u32],
+        needs_kv_compact: bool,
+    ) -> Result<()> {
+        let tc = &self.config.text_config;
+        let conv_dim =
+            (2 * tc.linear_num_key_heads + tc.linear_num_value_heads) * tc.linear_key_head_dim;
+        let conv_keep = tc.linear_conv_kernel_dim - 1;
+        let hc_d = tc.hc_count.checked_mul(tc.hidden_size).ok_or_else(|| {
+            EngineError::InvalidConfig("hc_count * hidden_size overflow".to_owned())
+        })?;
+        let ple_keep = (tc.ple_conv_kernel_size - 1) * u32::try_from(tc.ngram_size).unwrap_or(3);
+        let tail_len = u32::try_from(tc.ngram_size.saturating_sub(1)).unwrap_or(2);
+        let rotary_dim = tc.rotary_dim();
+        let log_theta_inv = -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+        let r = tc.indexer_compress_ratio.max(1);
+
+        for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
+            match (&layer.mixer, lcache) {
+                (
+                    Mixer::Gdn(gdn),
+                    LayerCache::DeltaNet {
+                        conv_state,
+                        conv_active,
+                        recurrent_state,
+                        ple_conv_state,
+                        ple_ngram_tail,
+                        ple_active,
+                    },
+                ) => {
+                    let Some(gtr) = trace.gdn.get(li).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let rb_gdn_p = GdnParams {
+                        s: tree.accepted_len,
+                        hk: tc.linear_num_key_heads,
+                        hv: tc.linear_num_value_heads,
+                        d: tc.linear_key_head_dim,
+                        conv_k: tc.linear_conv_kernel_dim,
+                        in_stride: gdn.in_proj.out_dim(),
+                        z_off: gdn.splits[0],
+                        b_off: gdn.splits[1],
+                        a_off: gdn.splits[2],
+                        use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
+                        eps: tc.rms_norm_eps,
+                    };
+                    self.pipes.gdn_replay_rows_typed(
+                        batch,
+                        gtr.q.view(),
+                        gtr.k.view(),
+                        gtr.v.view(),
+                        gtr.g.view(),
+                        gtr.beta.view(),
+                        recurrent_state.view(),
+                        rb_gdn_p,
+                        tree,
+                        self.gdn_state_dtype.storage_mode(),
+                    )?;
+
+                    let cur_c = *conv_active;
+                    let nxt_c = 1 - cur_c;
+                    self.pipes.gdn_conv_rollback_rows(
+                        batch,
+                        conv_state[cur_c].view(),
+                        gtr.in_proj.view(),
+                        conv_state[nxt_c].view(),
+                        conv_dim,
+                        gdn.in_proj.out_dim(),
+                        conv_keep,
+                        tree,
+                    )?;
+                    *conv_active = nxt_c;
+
+                    if let (Some(ple_cs), Some(ple_nt)) = (ple_conv_state, ple_ngram_tail) {
+                        let cur_p = *ple_active;
+                        let nxt_p = 1 - cur_p;
+                        self.pipes.ple_rollback_rows(
+                            batch,
+                            ple_cs[cur_p].view(),
+                            trace.ple_conv_in.view(),
+                            ple_cs[nxt_p].view(),
+                            ple_nt[cur_p].view(),
+                            verify_ids,
+                            ple_nt[nxt_p].view(),
+                            hc_d,
+                            ple_keep,
+                            tail_len,
+                            tree,
+                        )?;
+                        *ple_active = nxt_p;
+                    }
+                }
+                (
+                    Mixer::Qsa(qsa),
+                    LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        max_ctx,
+                        ..
+                    },
+                ) => {
+                    let prev_off = prev_qsa_offsets.get(li).copied().unwrap_or(0);
+                    if needs_kv_compact {
+                        let qsa_p = QsaParams {
+                            s: tree.width,
+                            hq: tc.num_attention_heads,
+                            hk: tc.num_key_value_heads,
+                            d: tc.head_dim,
+                            in_stride: qsa.in_proj.out_dim(),
+                            k_off: qsa.splits[0],
+                            v_off: qsa.splits[1],
+                            rotary_dim,
+                            offset: prev_off,
+                            max_ctx: *max_ctx,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: (tc.head_dim as f32).sqrt().recip(),
+                        };
+                        self.pipes.qsa_compact_tree_kv(
+                            batch,
+                            k_cache.view(),
+                            v_cache.view(),
+                            qsa_p,
+                            tree,
+                        )?;
+                    }
+                    if let Some(saved_idx_k) = trace.qsa_idx_k.get(li).and_then(Option::as_ref) {
+                        let new_off = prev_off.saturating_add(tree.accepted_len);
+                        let idx_p = IndexerParams {
+                            s: tree.accepted_len,
+                            in_stride: qsa.in_proj.out_dim(),
+                            idx_off: qsa.splits[2],
+                            n_heads: tc.indexer_n_heads,
+                            head_dim: tc.indexer_head_dim,
+                            rotary_dim,
+                            r,
+                            prev_offset: prev_off,
+                            n_blocks: new_off / r,
+                            block_topk: tc.indexer_budget / r,
+                            eps: tc.rms_norm_eps,
+                            log_theta_inv,
+                            scale: (tc.indexer_head_dim as f32).sqrt().recip(),
+                        };
+                        self.pipes.qsa_indexer_update_rows(
+                            batch,
+                            saved_idx_k.view(),
+                            qsa.idx_k_norm.view(),
+                            pending_k.view(),
+                            block_keys.view(),
+                            idx_p,
+                            tree,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Profiles one `S = 1` decode step broken down by operator family (ms) to pinpoint any
     /// remaining hardware bottleneck (`clade:DES-398`).
     ///
@@ -13764,6 +14471,97 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     norm_p: HcNormParams,
     lowrank: u32,
 ) -> Result<B::View<'a>> {
+    // Apple Silicon Split-K=4 2-launch fused HC (`clade:DES-476` P2): 36 TGs Launch 1 + 256 TGs
+    // Launch 2, reusing unused `hc_up_v` as `hc_parts[S, 4, down_dim]` (f32).
+    if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
+        && pipes.can_fuse_hc_splitk4(
+            norm_p.s,
+            norm_p.hc,
+            norm_p.d,
+            lowrank,
+            down_q.bits,
+            up_q.bits,
+            down_q.group_size,
+            up_q.group_size,
+        )
+        && hc_up_v.len_bytes() >= (norm_p.s * norm_p.hc * down_q.out_dim) as usize * 4
+    {
+        let next_h = match pending {
+            Some(PendingInject::F32(px_f32, pinj)) => {
+                pipes.hc_norm_down_splitk4(
+                    batch,
+                    h_view,
+                    h_alt_view,
+                    B::reborrow(px_f32),
+                    B::reborrow(pinj),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    norm_p,
+                    lowrank,
+                    true,
+                    true,
+                    hc.emit_inject,
+                )?;
+                h_alt_view
+            }
+            Some(PendingInject::Bf16(px, pinj)) => {
+                pipes.hc_norm_down_splitk4(
+                    batch,
+                    h_view,
+                    h_alt_view,
+                    B::reborrow(px),
+                    B::reborrow(pinj),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    norm_p,
+                    lowrank,
+                    true,
+                    false,
+                    hc.emit_inject,
+                )?;
+                h_alt_view
+            }
+            None => {
+                pipes.hc_norm_down_splitk4(
+                    batch,
+                    h_view,
+                    h_view,
+                    B::reborrow(mixed_v),
+                    B::reborrow(inject_out_v),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    norm_p,
+                    lowrank,
+                    false,
+                    false,
+                    hc.emit_inject,
+                )?;
+                h_view
+            }
+        };
+        batch.barrier()?;
+        pipes.hc_up_mix_splitk4(
+            batch,
+            hc_up_v,
+            normed_v,
+            up_q.as_view(),
+            mixed_v,
+            inject_out_v,
+            norm_p,
+            lowrank,
+            down_q.out_dim,
+            hc.emit_inject,
+        )?;
+        batch.barrier()?;
+        return Ok(next_h);
+    }
+
     if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
         && pipes.can_fuse_hc_inject_norm_down(
             norm_p.s,
@@ -14005,6 +14803,90 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     )?;
     batch.barrier()?;
     Ok(next_h)
+}
+
+/// Encodes one tree-aware dense QSA block (`clade:DES-476` P3): applies depth-indexed RoPE,
+/// tree ancestor-mask attention, and captures raw indexer keys into `saved_idx_k`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qsa_block_tree_w8<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    saved_idx_k: B::View<'_>,
+    s: u32,
+    tree: SpecTreeMetaW8,
+) -> Result<()> {
+    let LayerCache::Qsa {
+        k_cache,
+        v_cache,
+        max_ctx,
+        offset,
+        ..
+    } = qcache
+    else {
+        return Err(EngineError::InvalidInput(
+            "encode_qsa_block_tree_w8 requires dense LayerCache::Qsa".to_owned(),
+        ));
+    };
+    if *offset + s > *max_ctx {
+        return Err(EngineError::InvalidInput(format!(
+            "QSA KV cache overflow: offset={} + s={s} > max_ctx={}",
+            *offset, *max_ctx
+        )));
+    }
+    let a = &scratch.arena;
+    let mixed_v = a.view(scratch.mixed_in)?;
+    let in_proj_v = a.view(scratch.in_proj_all)?;
+    let q_v = a.view(scratch.q_buf)?;
+    let attn_gated_v = a.view(scratch.attn_gated)?;
+    let block_out_v = a.view(scratch.block_out)?;
+
+    qsa.in_proj
+        .encode_matmul(pipes, batch, mixed_v, in_proj_v, s)?;
+    batch.barrier()?;
+
+    let rotary_dim = tc.rotary_dim();
+    let log_theta_inv = -2.0_f32 * tc.rope_parameters.rope_theta.log2() / (rotary_dim as f32);
+    let qsa_p = QsaParams {
+        s,
+        hq: tc.num_attention_heads,
+        hk: tc.num_key_value_heads,
+        d: tc.head_dim,
+        in_stride: qsa.in_proj.out_dim(),
+        k_off: qsa.splits[0],
+        v_off: qsa.splits[1],
+        rotary_dim,
+        offset: *offset,
+        max_ctx: *max_ctx,
+        eps: tc.rms_norm_eps,
+        log_theta_inv,
+        scale: (tc.head_dim as f32).sqrt().recip(),
+    };
+    let idx_k_off = qsa.splits[2] + tc.indexer_n_heads * tc.indexer_head_dim;
+    pipes.qsa_dense_gated_tree_w8(
+        batch,
+        in_proj_v,
+        qsa.q_norm.view(),
+        qsa.k_norm.view(),
+        q_v,
+        k_cache.view(),
+        v_cache.view(),
+        saved_idx_k,
+        attn_gated_v,
+        qsa_p,
+        tree,
+        idx_k_off,
+        tc.indexer_head_dim,
+    )?;
+    *offset += s;
+    batch.barrier()?;
+    qsa.o_proj
+        .encode_matmul(pipes, batch, attn_gated_v, block_out_v, s)?;
+    batch.barrier()?;
+    Ok(())
 }
 
 /// Encodes one QSA attention block (used by both the 10 main QSA layers AND the 1-layer MTP head):

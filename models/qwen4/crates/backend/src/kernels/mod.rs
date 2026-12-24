@@ -27,9 +27,10 @@ use tensa_core::{
 use crate::{
     params::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
-        DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashTopKParams, EmbedParams,
-        ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams,
-        PleGateParams, PleHashParams, QsaParams, QsaRemapParams, RequantParams, SampleParams,
+        DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
+        DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
+        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams,
+        RequantParams, SampleParams, SpecTreeMetaW8,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -40,6 +41,142 @@ use crate::{
 const FUSED_ATOMIC_MAX_S: u32 = 192;
 /// Number of blocks per token launched by `argmax_bf16_multiblock`.
 const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
+/// Number of threadgroups launched by fused `lm_head + Stage-1 Tile-Argmax` (`<= 256` so Stage 2
+/// reduces all tiles in one 256-thread pass; 256 TGs x 4 SGs = 1,024 SGs saturating M5 Pro/Max).
+const LM_HEAD_ARGMAX_TILES: u32 = 256;
+
+/// Optional Metal 4.1+ & P4 advanced kernels (`clade:DES-476` P4):
+/// - 16-row WY block-matrix GDN prefill (`simdgroup_float8x8`, portable M1-M5+)
+/// - Two-stage chunked exact 8-bit radix QSA Top-K (`> 32K` / `> 131K` / `1M` ctx)
+/// - Opt-in (`TENSA_CHAINED_MOE=1`) deadlock-free Metal 4.1 chained NAX MoE
+#[derive(Debug)]
+struct P4AdvancedKernels<B: Backend> {
+    gdn_wy_solve: Option<B::Kernel>,
+    gdn_wy_scan: Option<B::Kernel>,
+    gdn_wy_sol_buf: Option<B::Buffer>,
+    use_gdn_wy: bool,
+    qsa_topk_chunk_s1: Option<B::Kernel>,
+    qsa_topk_chunk_s2: Option<B::Kernel>,
+    qsa_chunk_scores: Option<B::Buffer>,
+    qsa_chunk_ids: Option<B::Buffer>,
+    moe_chained_zero: Option<B::Kernel>,
+    moe_chained_nax: Option<B::Kernel>,
+    moe_chained_sync: Option<B::Buffer>,
+    use_chained_moe: bool,
+}
+
+impl<B: Backend> P4AdvancedKernels<B> {
+    const GDN_WY_MAX_HV: usize = 32;
+    const GDN_WY_MAX_BLKS: usize = 64; // covers up to S = 1024 prefill chunks!
+    const GDN_WY_SOL_FLOATS: usize = 544;
+    const QSA_CHUNK_MAX_S: usize = 64;
+    const QSA_CHUNK_MAX_CHUNKS: usize = 64;
+    const QSA_CHUNK_TOPK: usize = 512;
+
+    fn load(dev: &B, lib: &B::Library) -> Result<Self> {
+        let gdn_wy_solve = lib.kernel("gdn_wy_solve_blk16_native").ok();
+        // Opt-in Metal 4.1 NAX 16-row WY block scan (`TENSA_GDN_WY=1`, default off: while 1.26x-
+        // 1.76x faster in isolated S=512 microbenchmarks, real 35B M5 Pro A/B showed BF16 WY
+        // staging shifts multi-layer prefill hidden states and lowers DFlash2 acceptance on
+        // 6420t LongCtx vs exact FP32 P2 `gdn_tree4`).
+        let gdn_wy_scan = lib.kernel("gdn_wy_scan_blk16_nax").ok();
+        let use_gdn_wy = std::env::var("TENSA_GDN_WY")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let gdn_wy_sol_buf = if gdn_wy_solve.is_some() && gdn_wy_scan.is_some() {
+            let elems = Self::GDN_WY_MAX_HV * Self::GDN_WY_MAX_BLKS * Self::GDN_WY_SOL_FLOATS;
+            Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?)
+        } else {
+            None
+        };
+
+        let qsa_topk_chunk_s1 = lib.kernel("qsa_indexer_topk_chunk_stage1_native").ok();
+        let qsa_topk_chunk_s2 = lib.kernel("qsa_indexer_topk_chunk_stage2_native").ok();
+        let (qsa_chunk_scores, qsa_chunk_ids) = if qsa_topk_chunk_s1.is_some()
+            && qsa_topk_chunk_s2.is_some()
+        {
+            let elems = Self::QSA_CHUNK_MAX_S * Self::QSA_CHUNK_MAX_CHUNKS * Self::QSA_CHUNK_TOPK;
+            (
+                Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?),
+                Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let moe_chained_zero = lib.kernel("moe_chained_zero_sync_native").ok();
+        let moe_chained_nax = lib.kernel("moe_chained_grouped_nax_4b").ok();
+        let use_chained_moe = std::env::var("TENSA_CHAINED_MOE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let moe_chained_sync = if moe_chained_zero.is_some() && moe_chained_nax.is_some() {
+            Some(dev.alloc_zeroed_buffer(3 * 256 * 4, Placement::Device)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            gdn_wy_solve,
+            gdn_wy_scan,
+            gdn_wy_sol_buf,
+            use_gdn_wy,
+            qsa_topk_chunk_s1,
+            qsa_topk_chunk_s2,
+            qsa_chunk_scores,
+            qsa_chunk_ids,
+            moe_chained_zero,
+            moe_chained_nax,
+            moe_chained_sync,
+            use_chained_moe,
+        })
+    }
+}
+
+/// Optional equal-width `W <= 8` speculative tree-verify & indexed-row commit kernels
+/// (`clade:DES-476` P3). Loaded via `.ok()?` so Metal 3/4/4.1 enable tree verify automatically
+/// while backends without tree shaders gracefully stay on chain verification.
+#[derive(Debug)]
+struct SpecTreeKernels<B: Backend> {
+    gdn_pre_gbeta_tree: B::Kernel,
+    gdn_step_tree_f32: B::Kernel,
+    gdn_step_tree_i8: B::Kernel,
+    gdn_replay_rows_f32: B::Kernel,
+    gdn_replay_rows_i8: B::Kernel,
+    gdn_conv_rollback_rows: B::Kernel,
+    ple_hash_lookup_tree: B::Kernel,
+    ple_short_conv_add_tree: B::Kernel,
+    ple_rollback_rows: B::Kernel,
+    qsa_qk_rope_kv_tree: B::Kernel,
+    qsa_dense_sdpa_tree: B::Kernel,
+    qsa_compact_kv: B::Kernel,
+    qsa_indexer_update_rows: B::Kernel,
+}
+
+impl<B: Backend> SpecTreeKernels<B> {
+    fn load(lib: &B::Library) -> Option<Self> {
+        Some(Self {
+            gdn_pre_gbeta_tree: lib
+                .kernel("gdn_conv_silu_qknorm_gbeta_tree_w8_native")
+                .ok()?,
+            gdn_step_tree_f32: lib.kernel("gdn_gated_delta_step_tree_w8_native").ok()?,
+            gdn_step_tree_i8: lib
+                .kernel("gdn_gated_delta_step_int8_tree_w8_native")
+                .ok()?,
+            gdn_replay_rows_f32: lib.kernel("gdn_gated_delta_replay_rows_native").ok()?,
+            gdn_replay_rows_i8: lib.kernel("gdn_gated_delta_replay_rows_int8_native").ok()?,
+            gdn_conv_rollback_rows: lib.kernel("gdn_conv_state_rollback_rows_native").ok()?,
+            ple_hash_lookup_tree: lib.kernel("ple_ngram_hash_lookup_tree_w8_native").ok()?,
+            ple_short_conv_add_tree: lib.kernel("ple_short_conv_add_tree_w8_native").ok()?,
+            ple_rollback_rows: lib.kernel("ple_state_rollback_rows_native").ok()?,
+            qsa_qk_rope_kv_tree: lib
+                .kernel("qsa_qk_norm_rope_kv_write_tree_w8_native")
+                .ok()?,
+            qsa_dense_sdpa_tree: lib.kernel("qsa_dense_sdpa_gated_tree_w8_native").ok()?,
+            qsa_compact_kv: lib.kernel("qsa_compact_tree_kv_native").ok()?,
+            qsa_indexer_update_rows: lib.kernel("qsa_indexer_update_blocks_rows_native").ok()?,
+        })
+    }
+}
 
 /// Indirect pointer-table batched kernels for per-slot stateful GDN/QSA/PLE decode steps.
 #[derive(Debug)]
@@ -250,8 +387,18 @@ pub struct Qwen4Kernels<B: Backend> {
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
     /// Optional single-launch atomic multi-block BF16 argmax (CUDA, `S <= 192`).
     pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Optional 2-Launch Apple Silicon Split-K=4 fused HC (`down`, `f32_down`, `up_mix m1..4`),
+    /// loaded on Metal (`S = 1..=4`, `HC = 4`, `lowrank = 256`, `D <= 2048`).
+    pub hc_splitk4_down: Option<[B::Kernel; 3]>,
+    /// FP32-prev_x Split-K=4 fused HC down (`[8b/6b/4b]`).
+    pub hc_splitk4_f32_down: Option<[B::Kernel; 3]>,
+    /// Split-K=4 fused HC up + post-mix (`m1..m4 x [8b/6b/4b]`).
+    pub hc_splitk4_up_mix: Option<[[B::Kernel; 3]; 4]>,
     /// Optional 2-stage barrier-synchronized multi-block BF16 argmax (Metal, portable M1–M5+).
     pub argmax_bf16_two_stage: Option<(B::Kernel, B::Kernel)>,
+    /// Optional fused `lm_head + Stage-1 Tile-Argmax` kernels (`S == 1` QMV, `[8b/6b/4b]`),
+    /// paired with `argmax_bf16_two_stage.1` via explicit `batch.barrier()`.
+    pub lm_head_argmax_qmv: Option<[B::Kernel; 3]>,
     /// Optional zero-TG-memory compact active-expert MoE kernels (`gate_up`, `down`) for small-S
     /// grouped batching (`S <= LaunchTuning::compact_moe_qmv_max_s`), loaded on Metal.
     pub moe_compact_qmv_4b: Option<(B::Kernel, B::Kernel)>,
@@ -263,6 +410,11 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional indirect pointer-table batched kernels for GDN/QSA/PLE continuous batching,
     /// loaded when `LaunchTuning::batched_slot_tables` is set.
     batched_slots: Option<BatchedSlotKernels<B>>,
+    /// Optional equal-width `W <= 8` speculative tree-verify & indexed-row commit kernels
+    /// (`clade:DES-476` P3).
+    spec_tree: Option<SpecTreeKernels<B>>,
+    /// P4 advanced kernels: TB=12 GDN prefill, 2-stage chunked QSA Top-K, opt-in chained NAX MoE.
+    p4: P4AdvancedKernels<B>,
     /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for `moe_router_topk_fused`.
     moe_router_done: Option<B::Buffer>,
     /// Scratch partial max values `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (f32).
@@ -288,6 +440,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let quant = QuantKernels::load(dev, &lib, tuning)?;
         let mxfp = MxfpKernels::load(dev, &lib);
         let dflash2 = DFlash2Kernels::load(&lib);
+        let spec_tree = SpecTreeKernels::load(&lib);
+        let p4 = P4AdvancedKernels::load(dev, &lib)?;
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
             if tuning.fuse_hc_inject_norm_down {
                 (
@@ -386,7 +540,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             argmax_partial_idxs,
             argmax_done,
         ) = if tuning.multiblock_argmax {
-            let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+            let max_blocks = ARGMAX_MULTIBLOCK_BLOCKS.max(LM_HEAD_ARGMAX_TILES) as usize;
+            let slots = (FUSED_ATOMIC_MAX_S as usize) * max_blocks * 4;
             if let (Ok(s1), Ok(s2)) = (
                 lib.kernel("gpu_argmax_bf16_stage1_native"),
                 lib.kernel("gpu_argmax_bf16_stage2_native"),
@@ -415,6 +570,54 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             (None, None, None, None, None)
         };
+        let lm_head_argmax_qmv = match (
+            lib.kernel("qmv_lm_head_argmax_8b"),
+            lib.kernel("qmv_lm_head_argmax_6b"),
+            lib.kernel("qmv_lm_head_argmax_4b"),
+        ) {
+            (Ok(k8), Ok(k6), Ok(k4)) => Some([k8, k6, k4]),
+            _ => None,
+        };
+        let hc_splitk4_down = match (
+            lib.kernel("hc_norm_down_splitk4_8b"),
+            lib.kernel("hc_norm_down_splitk4_6b"),
+            lib.kernel("hc_norm_down_splitk4_4b"),
+        ) {
+            (Ok(k8), Ok(k6), Ok(k4)) => Some([k8, k6, k4]),
+            _ => None,
+        };
+        let hc_splitk4_f32_down = match (
+            lib.kernel("hc_norm_down_f32_splitk4_8b"),
+            lib.kernel("hc_norm_down_f32_splitk4_6b"),
+            lib.kernel("hc_norm_down_f32_splitk4_4b"),
+        ) {
+            (Ok(k8), Ok(k6), Ok(k4)) => Some([k8, k6, k4]),
+            _ => None,
+        };
+        let hc_splitk4_up_mix = (|| -> Option<[[B::Kernel; 3]; 4]> {
+            Some([
+                [
+                    lib.kernel("hc_up_mix_splitk4_m1_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m1_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m1_4b").ok()?,
+                ],
+                [
+                    lib.kernel("hc_up_mix_splitk4_m2_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m2_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m2_4b").ok()?,
+                ],
+                [
+                    lib.kernel("hc_up_mix_splitk4_m3_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m3_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m3_4b").ok()?,
+                ],
+                [
+                    lib.kernel("hc_up_mix_splitk4_m4_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m4_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m4_4b").ok()?,
+                ],
+            ])
+        })();
         let moe_compact_qmv_4b = if tuning.compact_moe_qmv_max_s > 0 {
             Some((
                 lib.kernel("moe_compact_qmv_gate_up_4b")?,
@@ -658,10 +861,16 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_down_shared_combine,
             argmax_bf16_multiblock,
             argmax_bf16_two_stage,
+            hc_splitk4_down,
+            hc_splitk4_f32_down,
+            hc_splitk4_up_mix,
+            lm_head_argmax_qmv,
             moe_compact_qmv_4b,
             moe_router_nax,
             moe_shared_fused_small_m,
             batched_slots,
+            spec_tree,
+            p4,
             moe_router_done,
             argmax_partial_vals,
             argmax_partial_idxs,
@@ -1125,6 +1334,640 @@ impl<B: Backend> Qwen4Kernels<B> {
             drafts,
             params,
         )
+    }
+
+    /// Writes DFlash2 context K/V into a RING8 symmetric INT8 sliding-window ring + per-head FP32
+    /// scale buffer (`clade:DES-476` P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_ctx_kv_write_i8(
+        &self,
+        batch: &mut B::Batch,
+        ck: B::View<'_>,
+        cv: B::View<'_>,
+        k_norm: B::View<'_>,
+        kv_cache_i8: B::View<'_>,
+        kv_scales: B::View<'_>,
+        params: DFlashRopeParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_ctx_kv_write_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.ctx_kv_write_i8(batch, ck, cv, k_norm, kv_cache_i8, kv_scales, params)
+    }
+
+    /// Vectorized 8-stripe GQA over RING8 INT8 DFlash2 sliding-window KV ring (`clade:DES-476`
+    /// P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn_gqa_i8(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        kv_cache_i8: B::View<'_>,
+        kv_scales: B::View<'_>,
+        pk: B::View<'_>,
+        pv: B::View<'_>,
+        out_bf16: B::View<'_>,
+        q_norm: B::View<'_>,
+        k_norm: B::View<'_>,
+        params: DFlashAttnParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_attn_gqa_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.attn_gqa_i8(
+            batch,
+            q,
+            kv_cache_i8,
+            kv_scales,
+            pk,
+            pv,
+            out_bf16,
+            q_norm,
+            k_norm,
+            params,
+        )
+    }
+
+    /// Single-sync GPU DFlash2 `CandidateSelector` (`walk_greedy` + `walk_sampled`,
+    /// `clade:DES-476` P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_selector_walk_i8(
+        &self,
+        batch: &mut B::Batch,
+        proj_bf16: B::View<'_>,
+        topk_in: B::View<'_>,
+        pred_cb_i8: B::View<'_>,
+        pred_cb_sc: B::View<'_>,
+        succ_cb_i8: B::View<'_>,
+        succ_cb_sc: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        out_verify_ids: B::View<'_>,
+        out_draft_ids: B::View<'_>,
+        out_draft_dist: B::View<'_>,
+        out_probs: B::View<'_>,
+        mut params: DFlashSelectorParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_selector_walk_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(v) => B::reborrow(v),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        df.selector_walk_i8(
+            batch,
+            proj_bf16,
+            topk_in,
+            pred_cb_i8,
+            pred_cb_sc,
+            succ_cb_i8,
+            succ_cb_sc,
+            map_view,
+            out_verify_ids,
+            out_draft_ids,
+            out_draft_dist,
+            out_probs,
+            params,
+        )
+    }
+
+    /// Computes exact log-softmax edge log-probabilities `[drafts, 16, 16]` and mapped candidate
+    /// IDs `[drafts, 16]` over DFlash2's selector lattice for best-first `W <= 8` draft trees
+    /// (`clade:DES-476` P3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_selector_lattice_i8(
+        &self,
+        batch: &mut B::Batch,
+        proj_bf16: B::View<'_>,
+        topk_in: B::View<'_>,
+        pred_cb_i8: B::View<'_>,
+        pred_cb_sc: B::View<'_>,
+        succ_cb_i8: B::View<'_>,
+        succ_cb_sc: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        out_cand_ids: B::View<'_>,
+        out_logprobs: B::View<'_>,
+        mut params: DFlashSelectorParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_selector_lattice_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(v) => B::reborrow(v),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        df.selector_lattice_i8(
+            batch,
+            proj_bf16,
+            topk_in,
+            pred_cb_i8,
+            pred_cb_sc,
+            succ_cb_i8,
+            succ_cb_sc,
+            map_view,
+            out_cand_ids,
+            out_logprobs,
+            params,
+        )
+    }
+
+    /// Returns `true` when equal-width `W <= 8` speculative tree-verify kernels are loaded.
+    #[must_use]
+    pub const fn has_spec_tree_w8(&self) -> bool {
+        self.spec_tree.is_some()
+    }
+
+    /// Encodes tree-aware GDN Stage 1 (`Conv1d + SiLU + Q/K norm + (g, beta)` along ancestor
+    /// paths, leaving `prev_conv_state` untouched).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_pre_gbeta_tree_w8(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        prev_conv: B::View<'_>,
+        conv_w: B::View<'_>,
+        a_log: B::View<'_>,
+        dt_bias: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        params: GdnParams,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_pre_gbeta_tree_w8",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let total_heads = 2 * params.hk + params.hv;
+        let conv_head_grid = (total_heads + 1).div_ceil(4) * 4;
+        batch.set_kernel(&st.gdn_pre_gbeta_tree)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, prev_conv)?;
+        batch.set_buffer(2, conv_w)?;
+        batch.set_buffer(3, a_log)?;
+        batch.set_buffer(4, dt_bias)?;
+        batch.set_buffer(5, q_buf)?;
+        batch.set_buffer(6, k_buf)?;
+        batch.set_buffer(7, v_buf)?;
+        batch.set_buffer(8, g_buf)?;
+        batch.set_buffer(9, beta_buf)?;
+        batch.set_bytes(10, &params)?;
+        batch.set_bytes(11, &tree)?;
+        batch.dispatch_threads(
+            (32, conv_head_grid as usize, tree.width as usize),
+            (32, 4, 1),
+        )
+    }
+
+    /// Encodes topological `W <= 8` GDN recurrence (read-only state, FP32 or INT8).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_step_tree_w8(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        params: GdnParams,
+        tree: SpecTreeMetaW8,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_step_tree_w8",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let kern = match state_mode {
+            2 => &st.gdn_step_tree_i8,
+            _ => &st.gdn_step_tree_f32,
+        };
+        batch.set_kernel(kern)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_bytes(7, &params)?;
+        batch.set_bytes(8, &tree)?;
+        batch.dispatch_threads((32, params.d as usize, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Encodes indexed-row GDN recurrent state replay (in-place state-only update along
+    /// `tree.accepted_rows[0..tree.accepted_len]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_replay_rows_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_inout: B::View<'_>,
+        params: GdnParams,
+        tree: SpecTreeMetaW8,
+        state_mode: u8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_replay_rows_typed",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let kern = match state_mode {
+            2 => &st.gdn_replay_rows_i8,
+            _ => &st.gdn_replay_rows_f32,
+        };
+        let dv_groups = (params.d as usize) / 4;
+        batch.set_kernel(kern)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_inout)?;
+        batch.set_bytes(6, &params)?;
+        batch.set_bytes(7, &tree)?;
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Encodes indexed-row GDN Conv1d state commit/rollback along `tree.accepted_rows`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn gdn_conv_rollback_rows(
+        &self,
+        batch: &mut B::Batch,
+        prev_conv: B::View<'_>,
+        saved_proj: B::View<'_>,
+        out_conv: B::View<'_>,
+        conv_dim: u32,
+        in_stride: u32,
+        keep: u32,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gdn_conv_rollback_rows",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ConvRollbackParams {
+            conv_dim: u32,
+            in_stride: u32,
+            keep: u32,
+            accepted: u32,
+        }
+        batch.set_kernel(&st.gdn_conv_rollback_rows)?;
+        batch.set_buffer(0, prev_conv)?;
+        batch.set_buffer(1, saved_proj)?;
+        batch.set_buffer(2, out_conv)?;
+        batch.set_bytes(
+            3,
+            &ConvRollbackParams {
+                conv_dim,
+                in_stride,
+                keep,
+                accepted: tree.accepted_len,
+            },
+        )?;
+        batch.set_bytes(4, &tree)?;
+        batch.dispatch_threads(
+            (conv_dim as usize, 1, 1),
+            ((conv_dim as usize).min(256), 1, 1),
+        )
+    }
+
+    /// Encodes tree-aware PLE n-gram hash + 16-head lookup (leaves `prev_tail` untouched).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn ple_hash_lookup_tree_w8(
+        &self,
+        batch: &mut B::Batch,
+        prev_tail: B::View<'_>,
+        token_ids: B::View<'_>,
+        mults: B::View<'_>,
+        head_sizes: B::View<'_>,
+        head_row_offs: B::View<'_>,
+        table_w: B::View<'_>,
+        table_s: B::View<'_>,
+        table_b: B::View<'_>,
+        emb_out: B::View<'_>,
+        params: PleHashParams,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "ple_hash_lookup_tree_w8",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        batch.set_kernel(&st.ple_hash_lookup_tree)?;
+        batch.set_buffer(0, prev_tail)?;
+        batch.set_buffer(1, token_ids)?;
+        batch.set_buffer(2, mults)?;
+        batch.set_buffer(3, head_sizes)?;
+        batch.set_buffer(4, head_row_offs)?;
+        batch.set_buffer(5, table_w)?;
+        batch.set_buffer(6, table_s)?;
+        batch.set_buffer(7, table_b)?;
+        batch.set_buffer(8, emb_out)?;
+        batch.set_bytes(9, &params)?;
+        batch.set_bytes(10, &tree)?;
+        let tg_x = (params.head_dim as usize).min(128);
+        batch.dispatch_threads(
+            (
+                params.head_dim as usize,
+                params.num_heads as usize,
+                tree.width as usize,
+            ),
+            (tg_x, 1, 1),
+        )
+    }
+
+    /// Encodes tree-aware PLE gate/norm + dilated causal short-conv1d (leaves `prev_conv_state`
+    /// untouched).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn ple_gate_and_conv_tree_w8(
+        &self,
+        batch: &mut B::Batch,
+        key_raw: B::View<'_>,
+        val_raw: B::View<'_>,
+        hidden_inout: B::View<'_>,
+        w_key: B::View<'_>,
+        w_query: B::View<'_>,
+        w_conv: B::View<'_>,
+        conv_w: B::View<'_>,
+        prev_conv_state: B::View<'_>,
+        gated_buf: B::View<'_>,
+        conv_in_buf: B::View<'_>,
+        params: PleGateParams,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "ple_gate_and_conv_tree_w8",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let dim = params
+            .hc
+            .checked_mul(params.d)
+            .map(|v| v as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "ple_gate_and_conv_tree_w8",
+                reason: format!("dim overflow: hc={}, d={}", params.hc, params.d),
+            })?;
+        self.ple_gate_norm(
+            batch,
+            key_raw,
+            val_raw,
+            hidden_inout,
+            w_key,
+            w_query,
+            w_conv,
+            gated_buf,
+            conv_in_buf,
+            params,
+        )?;
+        batch.barrier()?;
+        batch.set_kernel(&st.ple_short_conv_add_tree)?;
+        batch.set_buffer(0, conv_in_buf)?;
+        batch.set_buffer(1, gated_buf)?;
+        batch.set_buffer(2, prev_conv_state)?;
+        batch.set_buffer(3, conv_w)?;
+        batch.set_buffer(4, hidden_inout)?;
+        batch.set_bytes(5, &params)?;
+        batch.set_bytes(6, &tree)?;
+        batch.dispatch_threads((dim, tree.width as usize, 1), (dim.min(256), 1, 1))
+    }
+
+    /// Encodes indexed-row PLE Conv1d + n-gram tail commit/rollback along `tree.accepted_rows`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn ple_rollback_rows(
+        &self,
+        batch: &mut B::Batch,
+        prev_conv: B::View<'_>,
+        saved_conv_in: B::View<'_>,
+        out_conv: B::View<'_>,
+        prev_tail: B::View<'_>,
+        verify_ids: B::View<'_>,
+        out_tail: B::View<'_>,
+        dim: u32,
+        conv_keep: u32,
+        tail_len: u32,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "ple_rollback_rows",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PleRollbackParams {
+            dim: u32,
+            conv_keep: u32,
+            tail_len: u32,
+            accepted: u32,
+        }
+        batch.set_kernel(&st.ple_rollback_rows)?;
+        batch.set_buffer(0, prev_conv)?;
+        batch.set_buffer(1, saved_conv_in)?;
+        batch.set_buffer(2, out_conv)?;
+        batch.set_buffer(3, prev_tail)?;
+        batch.set_buffer(4, verify_ids)?;
+        batch.set_buffer(5, out_tail)?;
+        batch.set_bytes(
+            6,
+            &PleRollbackParams {
+                dim,
+                conv_keep,
+                tail_len,
+                accepted: tree.accepted_len,
+            },
+        )?;
+        batch.set_bytes(7, &tree)?;
+        batch.dispatch_threads((dim as usize, 1, 1), ((dim as usize).min(256), 1, 1))
+    }
+
+    /// Encodes tree-aware QSA Q/K RMSNorm + depth-indexed NeoX RoPE + KV write (+ optional raw
+    /// indexer key capture) followed by tree-masked dense GQA SDPA + fused output gate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_dense_gated_tree_w8(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        saved_idx_k: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+        tree: SpecTreeMetaW8,
+        idx_k_off: u32,
+        idx_hd: u32,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_dense_gated_tree_w8",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let total_slots = (params.hq + 2 * params.hk + u32::from(idx_hd > 0)) as usize;
+        let idx_meta = [idx_k_off, idx_hd];
+        batch.set_kernel(&st.qsa_qk_rope_kv_tree)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_w)?;
+        batch.set_buffer(2, k_w)?;
+        batch.set_buffer(3, q_buf)?;
+        batch.set_buffer(4, k_cache)?;
+        batch.set_buffer(5, v_cache)?;
+        batch.set_buffer(6, saved_idx_k)?;
+        batch.set_bytes(7, &params)?;
+        batch.set_bytes(8, &tree)?;
+        batch.set_bytes(9, &idx_meta)?;
+        batch.dispatch_threads((32, total_slots, tree.width as usize), (32, 1, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&st.qsa_dense_sdpa_tree)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.set_bytes(6, &tree)?;
+        batch.dispatch_threadgroups((1, params.hq as usize, tree.width as usize), (256, 1, 1))
+    }
+
+    /// Encodes race-free sequential in-place QSA KV compaction for accepted side branches.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_compact_tree_kv(
+        &self,
+        batch: &mut B::Batch,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        params: QsaParams,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_compact_tree_kv",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        batch.set_kernel(&st.qsa_compact_kv)?;
+        batch.set_buffer(0, k_cache)?;
+        batch.set_buffer(1, v_cache)?;
+        batch.set_bytes(2, &params)?;
+        batch.set_bytes(3, &tree)?;
+        batch.dispatch_threads(
+            (params.d as usize, params.hk as usize, 1),
+            ((params.d as usize).min(256), 1, 1),
+        )
+    }
+
+    /// Encodes indexed-row QSA indexer `pending_k` + `block_keys` update along
+    /// `tree.accepted_rows`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or encoder errors.
+    pub fn qsa_indexer_update_rows(
+        &self,
+        batch: &mut B::Batch,
+        saved_idx_k: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pending_k: B::View<'_>,
+        block_keys: B::View<'_>,
+        params: IndexerParams,
+        tree: SpecTreeMetaW8,
+    ) -> Result<()> {
+        let Some(st) = &self.spec_tree else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_update_rows",
+                reason: "spec tree kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let prev_blocks = params.prev_offset / params.r;
+        let new_blocks = params.n_blocks.saturating_sub(prev_blocks).max(1);
+        batch.set_kernel(&st.qsa_indexer_update_rows)?;
+        batch.set_buffer(0, saved_idx_k)?;
+        batch.set_buffer(1, k_norm_w)?;
+        batch.set_buffer(2, pending_k)?;
+        batch.set_buffer(3, block_keys)?;
+        batch.set_bytes(4, &params)?;
+        batch.set_bytes(5, &tree)?;
+        batch.dispatch_threads((32, new_blocks as usize, 1), (32, 1, 1))
     }
 
     /// Returns `true` when indirect GPU-pointer paged MoE expert slab kernels are available.
@@ -1594,6 +2437,206 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(4, normed_out)?;
         batch.set_bytes(5, &params)?;
         batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Returns `true` when Apple Silicon Split-K=4 2-launch fused HC is loaded and supports the
+    /// shape (`S = 1..=4`, `HC = 4`, `lowrank == 256`, `D <= 2048`, `D % 256 == 0`, `bits in
+    /// {4, 6, 8}`, `G >= 32`).
+    #[must_use]
+    pub const fn can_fuse_hc_splitk4(
+        &self,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_bits: u32,
+        up_bits: u32,
+        down_g: u32,
+        up_g: u32,
+    ) -> bool {
+        self.hc_splitk4_down.is_some()
+            && self.hc_splitk4_f32_down.is_some()
+            && self.hc_splitk4_up_mix.is_some()
+            && matches!(s, 1..=4)
+            && hc == 4
+            && lowrank == 256
+            && d > 0
+            && d <= 2048
+            && d.is_multiple_of(256)
+            && matches!(down_bits, 8 | 6 | 4)
+            && matches!(up_bits, 8 | 6 | 4)
+            && down_g >= 32
+            && up_g >= 32
+            && down_g.is_power_of_two()
+            && up_g.is_power_of_two()
+            && d.is_multiple_of(down_g)
+            && lowrank.is_multiple_of(up_g)
+    }
+
+    /// Launch 1 of Apple Silicon Split-K=4 2-launch fused HC (`hc_norm_down_splitk4[_f32]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if unsupported or unavailable.
+    pub fn hc_norm_down_splitk4<'h>(
+        &self,
+        batch: &mut B::Batch,
+        h_in: B::View<'h>,
+        h_out: B::View<'h>,
+        prev_x: B::View<'_>,
+        inject: B::View<'_>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
+        down: QuantView<'_, B>,
+        hc_parts: B::View<'_>,
+        params: HcNormParams,
+        lowrank: u32,
+        has_inject: bool,
+        prev_is_f32: bool,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcSplitK4Params {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let ks = if prev_is_f32 {
+            self.hc_splitk4_f32_down.as_ref()
+        } else {
+            self.hc_splitk4_down.as_ref()
+        };
+        let Some(kernels) = ks else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_norm_down_splitk4",
+                reason: "Split-K=4 fused HC kernel not loaded".to_owned(),
+            });
+        };
+        let slot = match down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_norm_down_splitk4",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        let ndg = lowrank.div_ceil(32).max(params.d / 256);
+        let groups_y = (ndg + u32::from(emit_inject)) * params.hc;
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, h_in)?;
+        batch.set_buffer(1, h_out)?;
+        batch.set_buffer(2, prev_x)?;
+        batch.set_buffer(3, inject)?;
+        batch.set_buffer(4, w_norm)?;
+        batch.set_buffer(5, normed_out)?;
+        batch.set_buffer(6, down.w_q)?;
+        batch.set_buffer(7, down.scales)?;
+        batch.set_buffer(8, down.biases)?;
+        batch.set_buffer(9, hc_parts)?;
+        batch.set_bytes(
+            10,
+            &HcSplitK4Params {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down.out_dim,
+                lowrank,
+                g: down.group_size,
+                has_inject: u32::from(has_inject),
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups((1, groups_y as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Launch 2 of Apple Silicon Split-K=4 2-launch fused HC (`hc_up_mix_splitk4_m{1..4}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if unsupported or unavailable.
+    pub fn hc_up_mix_splitk4(
+        &self,
+        batch: &mut B::Batch,
+        hc_parts: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        params: HcNormParams,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcSplitK4Params {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let Some(kernels) = &self.hc_splitk4_up_mix else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_mix_splitk4",
+                reason: "Split-K=4 fused HC up_mix kernel not loaded".to_owned(),
+            });
+        };
+        if !(1..=4).contains(&params.s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_mix_splitk4",
+                reason: format!("unsupported s={}", params.s),
+            });
+        }
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_mix_splitk4",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[(params.s - 1) as usize][slot])?;
+        batch.set_buffer(0, hc_parts)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_buffer(6, inject_out)?;
+        batch.set_bytes(
+            7,
+            &HcSplitK4Params {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down_dim,
+                lowrank,
+                g: up.group_size,
+                has_inject: 0,
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups(((params.d as usize).div_ceil(8), 1, 1), (64, 1, 1))
     }
 
     /// Encodes standalone in-place Hyper-Connections inject add reading an L2-hot FP32 `[S, D]`
@@ -3291,6 +4334,43 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_bytes(8, &params)?;
             batch.dispatch_threads((32, dn_grid_y, grid_z), (32, 4, 1))?;
             batch.barrier()?;
+        } else if self.p4.use_chained_moe
+            && params.e <= 256
+            && let (Some(zero_k), Some(chain_k), Some(sync_buf)) = (
+                &self.p4.moe_chained_zero,
+                &self.p4.moe_chained_nax,
+                &self.p4.moe_chained_sync,
+            )
+        {
+            // Opt-in Metal 4.1 deadlock-free chained NAX MoE (`TENSA_CHAINED_MOE=1`,
+            // `clade:DES-476` P4): eliminates the chip-wide barrier between `gate_up` and `down`!
+            batch.set_kernel(zero_k)?;
+            batch.set_buffer(0, sync_buf.view())?;
+            batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+            batch.barrier()?;
+
+            let gu_tiles = (params.i as usize).div_ceil(64);
+            let dn_tiles = (params.d as usize).div_ceil(64);
+            batch.set_kernel(chain_k)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, top_weights)?;
+            batch.set_buffer(4, gate_w)?;
+            batch.set_buffer(5, gate_s)?;
+            batch.set_buffer(6, gate_b)?;
+            batch.set_buffer(7, up_w)?;
+            batch.set_buffer(8, up_s)?;
+            batch.set_buffer(9, up_b)?;
+            batch.set_buffer(10, down_w)?;
+            batch.set_buffer(11, down_s)?;
+            batch.set_buffer(12, down_b)?;
+            batch.set_buffer(13, inter_buf)?;
+            batch.set_buffer(14, expert_out_buf)?;
+            batch.set_buffer(15, sync_buf.view())?;
+            batch.set_bytes(16, &params)?;
+            batch.dispatch_threadgroups((gu_tiles.max(dn_tiles), 1, grid_z), (32, 4, 1))?;
+            batch.barrier()?;
         } else {
             // 2. Expert-grouped tiled fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
             batch.set_kernel(&self.moe_grouped_gate_up_4b)?;
@@ -3764,6 +4844,123 @@ impl<B: Backend> Qwen4Kernels<B> {
         self.argmax_bf16_mapped(batch, logits, out_ids, None, s, vocab)
     }
 
+    /// Returns `true` when fused `lm_head + Stage-1 Tile-Argmax` is available for affine `w`
+    /// (`S == 1`, `bits in {4, 6, 8}`, `vocab >= 4096`; `S >= 2` keeps hardware NAX / specialized
+    /// small-M `qmm`).
+    #[must_use]
+    pub const fn can_fuse_lm_head_argmax(&self, s: u32, bits: u32, vocab: u32) -> bool {
+        s == 1
+            && self.lm_head_argmax_qmv.is_some()
+            && self.argmax_bf16_two_stage.is_some()
+            && self.argmax_partial_vals.is_some()
+            && self.argmax_partial_idxs.is_some()
+            && matches!(bits, 8 | 6 | 4)
+            && vocab >= 4096
+    }
+
+    /// Encodes fused affine `lm_head + Stage-1 Tile-Argmax` -> explicit `batch.barrier()` ->
+    /// `gpu_argmax_bf16_stage2_native`, eliminating the `[S, V]` BF16 logits DRAM round-trip
+    /// (`clade:DES-476` P2, portable M1–M5+, zero cross-TG atomics).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the fused kernel is unavailable or unsupported.
+    pub fn lm_head_argmax_affine(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        out_ids: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        s: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QuantParams {
+            m: u32,
+            n: u32,
+            k: u32,
+            g: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgmaxParams {
+            s: u32,
+            v: u32,
+            use_vocab_map: u32,
+        }
+        let Some((_, stage2)) = &self.argmax_bf16_two_stage else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax_affine",
+                reason: "2-stage argmax stage2 kernel unavailable".to_owned(),
+            });
+        };
+        let (Some(pvals), Some(pidxs)) = (&self.argmax_partial_vals, &self.argmax_partial_idxs)
+        else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax_affine",
+                reason: "argmax partial scratch buffers unavailable".to_owned(),
+            });
+        };
+        let slot = match w.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "lm_head_argmax_affine",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        let stage1 = if s == 1 {
+            self.lm_head_argmax_qmv.as_ref().map(|ks| &ks[slot])
+        } else {
+            None
+        };
+        let Some(stage1) = stage1 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax_affine",
+                reason: format!("fused lm_head argmax unavailable for s={s}"),
+            });
+        };
+        let qp = QuantParams {
+            m: s,
+            n: w.out_dim,
+            k: w.in_dim,
+            g: w.group_size,
+        };
+        batch.set_kernel(stage1)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w.w_q)?;
+        batch.set_buffer(2, w.scales)?;
+        batch.set_buffer(3, w.biases)?;
+        batch.set_buffer(4, pvals.view())?;
+        batch.set_buffer(5, pidxs.view())?;
+        batch.set_bytes(6, &qp)?;
+        batch.dispatch_threadgroups((LM_HEAD_ARGMAX_TILES as usize, 1, 1), (32, 4, 1))?;
+        batch.barrier()?;
+
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        let ap = ArgmaxParams {
+            s,
+            v: w.out_dim,
+            use_vocab_map,
+        };
+        batch.set_kernel(stage2)?;
+        batch.set_buffer(0, pvals.view())?;
+        batch.set_buffer(1, pidxs.view())?;
+        batch.set_buffer(2, out_ids)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(4, &ap)?;
+        batch.set_bytes(5, &LM_HEAD_ARGMAX_TILES)?;
+        batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
+    }
+
     /// Encodes GPU argmax with optional compact-to-original vocabulary index remapping
     /// (`clade:DES-399`).
     ///
@@ -4125,6 +5322,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         state_out: B::View<'_>,
         params: GdnParams,
     ) -> Result<()> {
+        if self.p4.use_gdn_wy
+            && self.gdn_step_wy_blk16(
+                batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            )?
+        {
+            return Ok(());
+        }
         batch.set_kernel(&self.gdn_step)?;
         batch.set_buffer(0, q_buf)?;
         batch.set_buffer(1, k_buf)?;
@@ -4137,6 +5341,187 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(8, &params)?;
         let dv_groups = (params.d as usize).div_ceil(4);
         batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Directly invokes the opt-in Metal 4.1 NAX 16-row WY block-matrix GDN prefill kernel
+    /// (`clade:DES-476` P4), returning `Ok(true)` if dispatched or `Ok(false)` when unsupported for
+    /// the shape/tier.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_wy_blk16(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<bool> {
+        let n_blks = (params.s as usize).div_ceil(16);
+        if params.s >= 32
+            && params.d == 128
+            && (params.hv as usize) <= P4AdvancedKernels::<B>::GDN_WY_MAX_HV
+            && n_blks <= P4AdvancedKernels::<B>::GDN_WY_MAX_BLKS
+            && let (Some(solve_k), Some(scan_k), Some(sol_buf)) = (
+                &self.p4.gdn_wy_solve,
+                &self.p4.gdn_wy_scan,
+                &self.p4.gdn_wy_sol_buf,
+            )
+        {
+            batch.set_kernel(solve_k)?;
+            batch.set_buffer(0, q_buf)?;
+            batch.set_buffer(1, k_buf)?;
+            batch.set_buffer(2, g_buf)?;
+            batch.set_buffer(3, beta_buf)?;
+            batch.set_buffer(4, sol_buf.view())?;
+            batch.set_bytes(5, &params)?;
+            batch.dispatch_threadgroups((params.hk as usize, n_blks, 1), (128, 1, 1))?;
+            batch.barrier()?;
+
+            batch.set_kernel(scan_k)?;
+            batch.set_buffer(0, q_buf)?;
+            batch.set_buffer(1, k_buf)?;
+            batch.set_buffer(2, v_buf)?;
+            batch.set_buffer(3, sol_buf.view())?;
+            batch.set_buffer(4, state_in)?;
+            batch.set_buffer(5, y_buf)?;
+            batch.set_buffer(6, state_out)?;
+            batch.set_bytes(7, &params)?;
+            batch.dispatch_threadgroups((4, params.hv as usize, 1), (128, 1, 1))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Directly invokes baseline (non-pipelined) FP32/INT8 GDN step for A/B parity tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_baseline_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        let kern = if state_mode == 2 {
+            &self.gdn_step_int8
+        } else {
+            &self.gdn_step
+        };
+        batch.set_kernel(kern)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Returns `true` when 16-row WY block-matrix GDN prefill kernels are loaded.
+    #[must_use]
+    pub const fn has_gdn_wy_blk16(&self) -> bool {
+        self.p4.gdn_wy_solve.is_some() && self.p4.gdn_wy_scan.is_some()
+    }
+
+    /// Returns `true` when opt-in Metal 4.1 deadlock-free chained NAX MoE is loaded.
+    #[must_use]
+    pub const fn has_chained_moe_nax(&self) -> bool {
+        self.p4.moe_chained_nax.is_some()
+    }
+
+    /// Returns `true` when 2-stage chunked exact radix QSA Top-K is loaded.
+    #[must_use]
+    pub const fn has_qsa_topk_chunked(&self) -> bool {
+        self.p4.qsa_topk_chunk_s1.is_some() && self.p4.qsa_topk_chunk_s2.is_some()
+    }
+
+    /// Directly invokes Metal 4.1 deadlock-free chained NAX grouped MoE (`gate+up+SwiGLU` ->
+    /// coherent handoff -> `down_proj * top_weights`) for parity/stress tests (`clade:DES-476` P4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if chained NAX MoE is unavailable (e.g. Metal 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_chained_grouped_nax_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let (Some(zero_k), Some(chain_k), Some(sync_buf)) = (
+            &self.p4.moe_chained_zero,
+            &self.p4.moe_chained_nax,
+            &self.p4.moe_chained_sync,
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_chained_grouped_nax_4b",
+                reason: "Metal 4.1 chained NAX MoE unavailable on this backend/tier".to_owned(),
+            });
+        };
+        let grid_z =
+            (params.e as usize).min((params.s as usize).saturating_mul(params.top_k as usize));
+        batch.set_kernel(zero_k)?;
+        batch.set_buffer(0, sync_buf.view())?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        let gu_tiles = (params.i as usize).div_ceil(64);
+        let dn_tiles = (params.d as usize).div_ceil(64);
+        batch.set_kernel(chain_k)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_buffer(3, top_weights)?;
+        batch.set_buffer(4, gate_w)?;
+        batch.set_buffer(5, gate_s)?;
+        batch.set_buffer(6, gate_b)?;
+        batch.set_buffer(7, up_w)?;
+        batch.set_buffer(8, up_s)?;
+        batch.set_buffer(9, up_b)?;
+        batch.set_buffer(10, down_w)?;
+        batch.set_buffer(11, down_s)?;
+        batch.set_buffer(12, down_b)?;
+        batch.set_buffer(13, inter_buf)?;
+        batch.set_buffer(14, expert_out_buf)?;
+        batch.set_buffer(15, sync_buf.view())?;
+        batch.set_bytes(16, &params)?;
+        batch.dispatch_threadgroups((gu_tiles.max(dn_tiles), 1, grid_z), (32, 4, 1))
     }
 
     /// Whether the FP16-storage / FP32-compute DeltaNet kernels are available on this backend.
@@ -4838,10 +6223,93 @@ impl<B: Backend> Qwen4Kernels<B> {
         tok_indices: B::View<'_>,
         idx_params: IndexerParams,
     ) -> Result<()> {
+        if idx_params.n_blocks > 8192
+            && (idx_params.s as usize) <= P4AdvancedKernels::<B>::QSA_CHUNK_MAX_S
+            && (idx_params.block_topk as usize) <= P4AdvancedKernels::<B>::QSA_CHUNK_TOPK
+            && self.has_qsa_topk_chunked()
+        {
+            return self.qsa_indexer_topk_chunked(batch, block_scores, tok_indices, idx_params);
+        }
         batch.set_kernel(&self.qsa_indexer_topk)?;
         batch.set_buffer(0, block_scores)?;
         batch.set_buffer(1, tok_indices)?;
         batch.set_bytes(2, &idx_params)?;
+        batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Directly invokes 2-stage chunked exact 8-bit radix QSA Top-K (`clade:DES-476` P4) for
+    /// long-context (`> 32K` / `> 131K` / `1M` ctx) selection and unit parity verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if chunked Top-K kernels are unavailable or
+    /// parameters exceed scratch capacity.
+    pub fn qsa_indexer_topk_chunked(
+        &self,
+        batch: &mut B::Batch,
+        block_scores: B::View<'_>,
+        tok_indices: B::View<'_>,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaChunkTopkParams {
+            s: u32,
+            n_blocks: u32,
+            prev_offset: u32,
+            r: u32,
+            block_topk: u32,
+            chunk_blocks: u32,
+            n_chunks: u32,
+            pad0: u32,
+        }
+        let (Some(s1), Some(s2), Some(ch_sc), Some(ch_id)) = (
+            &self.p4.qsa_topk_chunk_s1,
+            &self.p4.qsa_topk_chunk_s2,
+            &self.p4.qsa_chunk_scores,
+            &self.p4.qsa_chunk_ids,
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_topk_chunked",
+                reason: "chunked QSA Top-K kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let chunk_blocks = 4096_u32;
+        let n_chunks = idx_params.n_blocks.div_ceil(chunk_blocks).max(1);
+        if (idx_params.s as usize) > P4AdvancedKernels::<B>::QSA_CHUNK_MAX_S
+            || (n_chunks as usize) > P4AdvancedKernels::<B>::QSA_CHUNK_MAX_CHUNKS
+            || (idx_params.block_topk as usize) > P4AdvancedKernels::<B>::QSA_CHUNK_TOPK
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_topk_chunked",
+                reason: format!(
+                    "chunked Top-K exceeds scratch: s={} n_chunks={} topk={}",
+                    idx_params.s, n_chunks, idx_params.block_topk
+                ),
+            });
+        }
+        let cp = QsaChunkTopkParams {
+            s: idx_params.s,
+            n_blocks: idx_params.n_blocks,
+            prev_offset: idx_params.prev_offset,
+            r: idx_params.r,
+            block_topk: idx_params.block_topk,
+            chunk_blocks,
+            n_chunks,
+            pad0: 0,
+        };
+        batch.set_kernel(s1)?;
+        batch.set_buffer(0, block_scores)?;
+        batch.set_buffer(1, ch_sc.view())?;
+        batch.set_buffer(2, ch_id.view())?;
+        batch.set_bytes(3, &cp)?;
+        batch.dispatch_threadgroups((n_chunks as usize, idx_params.s as usize, 1), (256, 1, 1))?;
+        batch.barrier()?;
+        batch.set_kernel(s2)?;
+        batch.set_buffer(0, ch_sc.view())?;
+        batch.set_buffer(1, ch_id.view())?;
+        batch.set_buffer(2, tok_indices)?;
+        batch.set_bytes(3, &cp)?;
         batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))
     }
 
