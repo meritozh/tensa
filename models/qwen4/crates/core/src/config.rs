@@ -488,6 +488,17 @@ pub struct ServerConfig {
     /// (default: `true`; set `false` to release ~12.2 GiB wired RAM with near-zero speed impact).
     #[serde(default = "default_true")]
     pub ple_resident: bool,
+    /// Read Layer-1 PLE n-gram rows on demand via direct `pread` instead of allocating the
+    /// 12.23 GiB GPU table (default: `false`; also honors `TENSA_PLE_DISK=1`).
+    #[serde(default)]
+    pub ple_disk: bool,
+    /// Optional local directory containing a DFlash2 parallel speculative draft checkpoint
+    /// (default: `None` — disabled unless explicitly configured).
+    #[serde(default)]
+    pub dflash2_dir: Option<PathBuf>,
+    /// Optional DFlash2 draft weight format (`mxfp4` | `bf16` | `q4` | `q8`; defaults to `mxfp4`).
+    #[serde(default)]
+    pub dflash2_format: Option<String>,
     /// Allow startup when NAX GEMM kernels are absent on M5+ hosts (testing only).
     #[serde(default)]
     pub allow_missing_nax: bool,
@@ -576,6 +587,7 @@ impl fmt::Debug for ServerConfig {
             .field("lm_head_bits", &self.lm_head_bits)
             .field("ple_bits", &self.ple_bits)
             .field("ple_resident", &self.ple_resident)
+            .field("ple_disk", &self.ple_disk)
             .field("allow_missing_nax", &self.allow_missing_nax)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_concurrency", &self.max_concurrency)
@@ -705,6 +717,9 @@ impl Default for ServerConfig {
             lm_head_bits: LmHeadBits::Native,
             ple_bits: PleBits::Native,
             ple_resident: true,
+            ple_disk: false,
+            dflash2_dir: None,
+            dflash2_format: None,
             allow_missing_nax: false,
             max_body_bytes: default_max_body_bytes(),
             max_concurrency: default_max_concurrency(),

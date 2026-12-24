@@ -1142,6 +1142,643 @@ mod metal {
             }
         }
 
+        // 7. Zero-conversion native BF16 pipeline (`clade:DES-474` Phase 1) vs FP32 reference!
+        {
+            let (m, dim, ks, gs, nq, nk, hd, ring_cap, window, total_ctx) = (
+                4_u32, 128_u32, 2_u32, 32_u32, 4_u32, 2_u32, 64_u32, 16_u32, 8_u32, 10_u32,
+            );
+            let groups = dim / gs;
+            let (eps, theta) = (1e-6_f32, 10_000.0_f32);
+            let x_f32: Vec<f32> = (0..(m * dim)).map(|_| quant_bf16(next_f32())).collect();
+            let w_f32: Vec<f32> = (0..dim).map(|_| quant_bf16(0.9 + next_f32())).collect();
+            let dyn_f32: Vec<f32> = (0..(m * 2 * ks * groups))
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let base_f32: Vec<f32> = (0..(2 * ks * dim))
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let h_init: Vec<f32> = (0..(m * dim)).map(|_| next_f32()).collect();
+
+            // 7a. capture_slice_bf16
+            let cap_dst_bf16 =
+                ctx.alloc_zeroed_buffer((m * 3 * dim * 2) as usize, Placement::Host)?;
+            let x_bf16_b = ctx.buffer_from_slice(&to_bf16(&x_f32))?;
+            let w_bf16_b = ctx.buffer_from_slice(&to_bf16(&w_f32))?;
+            let dyn_bf16_b = ctx.buffer_from_slice(&to_bf16(&dyn_f32))?;
+            let base_bf16_b = ctx.buffer_from_slice(&to_bf16(&base_f32))?;
+
+            let norm_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let prep_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let sw_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let h_f32_ref = ctx.buffer_from_slice(&h_init)?;
+            let h_f32_bf16 = ctx.buffer_from_slice(&h_init)?;
+            let crn_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let crn_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let crn_got_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+
+            let x_f32_b = ctx.buffer_from_slice(&x_f32)?;
+            let dyn_f32_b = ctx.buffer_from_slice(&dyn_f32)?;
+            let norm_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let norm_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let prep_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let prep_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let sw_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let sw_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_capture_slice_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                cap_dst_bf16.view(),
+                DFlashCaptureParams {
+                    s: m,
+                    d: dim,
+                    num_captures: 3,
+                    cap_idx: 1,
+                },
+            )?;
+            pipes.dflash_rms_norm(
+                &mut b,
+                x_f32_b.view(),
+                w_bf16_b.view(),
+                norm_ref_f32.view(),
+                norm_ref_bf16.view(),
+                DFlashNormParams {
+                    m,
+                    dim,
+                    out_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_rms_norm_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                w_bf16_b.view(),
+                norm_out_bf16.view(),
+                DFlashNormParams {
+                    m,
+                    dim,
+                    out_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_prepare(
+                &mut b,
+                x_f32_b.view(),
+                dyn_f32_b.view(),
+                base_bf16_b.view(),
+                prep_ref_f32.view(),
+                prep_ref_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 0,
+                    skip_first: 0,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_prepare_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                dyn_bf16_b.view(),
+                base_bf16_b.view(),
+                prep_out_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 0,
+                    skip_first: 0,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_res_norm(
+                &mut b,
+                x_f32_b.view(),
+                dyn_f32_b.view(),
+                base_bf16_b.view(),
+                h_f32_ref.view(),
+                w_bf16_b.view(),
+                crn_ref_f32.view(),
+                crn_ref_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 1,
+                    skip_first: 1,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_res_norm_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                dyn_bf16_b.view(),
+                base_bf16_b.view(),
+                h_f32_bf16.view(),
+                w_bf16_b.view(),
+                crn_got_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 1,
+                    skip_first: 1,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_swiglu_elem(
+                &mut b,
+                x_f32_b.view(),
+                x_f32_b.view(),
+                sw_ref_f32.view(),
+                sw_ref_bf16.view(),
+                m * dim,
+            )?;
+            pipes.dflash_swiglu_elem_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                x_bf16_b.view(),
+                sw_out_bf16.view(),
+                m * dim,
+            )?;
+            b.commit_and_wait()?;
+
+            let mut cap_got = vec![0_u16; (m * 3 * dim) as usize];
+            cap_dst_bf16.read_into(&mut cap_got)?;
+            let x_bits = to_bf16(&x_f32);
+            for si in 0..m as usize {
+                for di in 0..dim as usize {
+                    assert_eq!(
+                        cap_got[(si * 3 + 1) * (dim as usize) + di],
+                        x_bits[si * (dim as usize) + di]
+                    );
+                }
+            }
+            for (name, ref_b, got_b, len) in [
+                (
+                    "rms_norm_bf16",
+                    &norm_ref_bf16,
+                    &norm_out_bf16,
+                    (m * dim) as usize,
+                ),
+                (
+                    "conv_prepare_bf16",
+                    &prep_ref_bf16,
+                    &prep_out_bf16,
+                    (m * dim) as usize,
+                ),
+                (
+                    "conv_res_norm_bf16",
+                    &crn_ref_bf16,
+                    &crn_got_bf16,
+                    ((m - 1) * dim) as usize,
+                ),
+                (
+                    "swiglu_elem_bf16",
+                    &sw_ref_bf16,
+                    &sw_out_bf16,
+                    (m * dim) as usize,
+                ),
+            ] {
+                let mut rv = vec![0_u16; len];
+                let mut gv = vec![0_u16; len];
+                ref_b.read_into(&mut rv)?;
+                got_b.read_into(&mut gv)?;
+                assert_eq!(
+                    gv, rv,
+                    "{name} must be BIT-EXACT vs FP32 kernel on BF16 inputs"
+                );
+            }
+
+            // 7b. ctx_kv_write_bf16 + attn_gqa_bf16 vs FP32 ring attention
+            let kv_dim = (nk * hd) as usize;
+            let q_dim = (nq * hd) as usize;
+            let ck: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let cv: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let q_in: Vec<f32> = (0..(m as usize) * q_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let pk_in: Vec<f32> = (0..(m as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let pv_in: Vec<f32> = (0..(m as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let qn: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
+            let kn: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
+
+            let kv_ring_f32 =
+                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 4, Placement::Device)?;
+            let kv_ring_bf16 =
+                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 2, Placement::Device)?;
+            let ck_f = ctx.buffer_from_slice(&ck)?;
+            let cv_f = ctx.buffer_from_slice(&cv)?;
+            let q_f = ctx.buffer_from_slice(&q_in)?;
+            let pk_f = ctx.buffer_from_slice(&pk_in)?;
+            let pv_f = ctx.buffer_from_slice(&pv_in)?;
+            let ck_b = ctx.buffer_from_slice(&to_bf16(&ck))?;
+            let cv_b = ctx.buffer_from_slice(&to_bf16(&cv))?;
+            let q_b = ctx.buffer_from_slice(&to_bf16(&q_in))?;
+            let pk_b = ctx.buffer_from_slice(&to_bf16(&pk_in))?;
+            let pv_b = ctx.buffer_from_slice(&to_bf16(&pv_in))?;
+            let qn_b = ctx.buffer_from_slice(&to_bf16(&qn))?;
+            let kn_b = ctx.buffer_from_slice(&to_bf16(&kn))?;
+            let out_ref_f32 = ctx.alloc_zeroed_buffer((m as usize) * q_dim * 4, Placement::Host)?;
+            let out_ref_bf16 =
+                ctx.alloc_zeroed_buffer((m as usize) * q_dim * 2, Placement::Host)?;
+            let out_got_bf16 =
+                ctx.alloc_zeroed_buffer((m as usize) * q_dim * 2, Placement::Host)?;
+
+            let rope_p = DFlashRopeParams {
+                count: total_ctx,
+                nq,
+                nk,
+                hd,
+                ring_cap,
+                pos_base: 0,
+                eps,
+                theta,
+            };
+            let attn_p = DFlashAttnParams {
+                block_len: m,
+                nq,
+                nk,
+                hd,
+                ring_cap,
+                window,
+                total_ctx,
+                causal: 1,
+                out_bf16: 1,
+                eps,
+                theta,
+                pad0: 0,
+            };
+            let mut b2 = ctx.begin_batch()?;
+            pipes.dflash_ctx_kv_write(
+                &mut b2,
+                ck_f.view(),
+                cv_f.view(),
+                kn_b.view(),
+                kv_ring_f32.view(),
+                rope_p,
+            )?;
+            pipes.dflash_ctx_kv_write_bf16(
+                &mut b2,
+                ck_b.view(),
+                cv_b.view(),
+                kn_b.view(),
+                kv_ring_bf16.view(),
+                rope_p,
+            )?;
+            b2.barrier()?;
+            pipes.dflash_attn_gqa(
+                &mut b2,
+                q_f.view(),
+                kv_ring_f32.view(),
+                pk_f.view(),
+                pv_f.view(),
+                out_ref_f32.view(),
+                out_ref_bf16.view(),
+                qn_b.view(),
+                kn_b.view(),
+                attn_p,
+            )?;
+            pipes.dflash_attn_gqa_bf16(
+                &mut b2,
+                q_b.view(),
+                kv_ring_bf16.view(),
+                pk_b.view(),
+                pv_b.view(),
+                out_got_bf16.view(),
+                qn_b.view(),
+                kn_b.view(),
+                attn_p,
+            )?;
+            b2.commit_and_wait()?;
+
+            let mut ref_a = vec![0.0_f32; (m as usize) * q_dim];
+            let mut got_a = vec![0_u16; (m as usize) * q_dim];
+            out_ref_f32.read_into(&mut ref_a)?;
+            out_got_bf16.read_into(&mut got_a)?;
+            for (i, (&rv, &gb)) in ref_a.iter().zip(&got_a).enumerate() {
+                let gv = bf16::from_bits(gb).to_f32();
+                assert!(
+                    (gv - rv).abs() < 2e-2,
+                    "attn_gqa_bf16 mismatch at {i}: got={gv} ref={rv}"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_mxfp4_routed_moe_decode_compact_and_nax()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use qwen4_rs_backend::{
+            Backend, CommandList, DeviceBuffer, MoeParams, Placement, Qwen4Kernels,
+        };
+        #[inline]
+        fn f32_to_bf16(x: f32) -> u16 {
+            let bits = x.to_bits();
+            let round = 0x7FFF_u32 + ((bits >> 16) & 1);
+            ((bits.wrapping_add(round)) >> 16) as u16
+        }
+        #[inline]
+        fn bf16_to_f32(b: u16) -> f32 {
+            f32::from_bits(u32::from(b) << 16)
+        }
+
+        let dev = tensa_metal::MetalContext::open()?;
+        let pipes = Qwen4Kernels::load(&dev)?;
+        assert!(pipes.has_mxfp(), "MXFP kernels must be loaded on Metal");
+
+        let e: u32 = 16;
+        let top_k: u32 = 8;
+        let d: u32 = 256;
+        let inter: u32 = 512;
+        let g: u32 = 64;
+
+        type Buf = <tensa_metal::MetalContext as Backend>::Buffer;
+        let make_affine_stack = |rows: u32,
+                                 k: u32,
+                                 seed: usize|
+         -> Result<(Buf, Buf, Buf), Box<dyn std::error::Error>> {
+            let n = (rows as usize) * (k as usize);
+            let mut w_q = vec![0_u8; n / 2];
+            for (i, b) in w_q.iter_mut().enumerate() {
+                let lo = ((i.wrapping_mul(37).wrapping_add(seed * 13)) % 16) as u8;
+                let hi = ((i.wrapping_mul(53).wrapping_add(seed * 19 + 5)) % 16) as u8;
+                *b = lo | (hi << 4);
+            }
+            let ng = n / (g as usize);
+            let scales: Vec<u16> = (0..ng)
+                .map(|i| f32_to_bf16(0.02 + 0.005 * ((i + seed) % 5) as f32))
+                .collect();
+            let biases: Vec<u16> = (0..ng)
+                .map(|i| f32_to_bf16(-0.15 - 0.03 * ((i + seed) % 4) as f32))
+                .collect();
+            Ok((
+                dev.buffer_from_slice(&w_q)?,
+                dev.buffer_from_slice(&scales)?,
+                dev.buffer_from_slice(&biases)?,
+            ))
+        };
+
+        let (gw_raw, gs_raw, gb_raw) = make_affine_stack(e * inter, d, 1)?;
+        let (uw_raw, us_raw, ub_raw) = make_affine_stack(e * inter, d, 2)?;
+        let (dw_raw, ds_raw, db_raw) = make_affine_stack(e * d, inter, 3)?;
+
+        let mut rq = dev.begin_batch()?;
+        let (gw_mx, gs_mx) = pipes.requantize_moe_raw_to_mxfp4(
+            &dev,
+            &mut rq,
+            gw_raw.view(),
+            gs_raw.view(),
+            gb_raw.view(),
+            e * inter,
+            d,
+            4,
+            g,
+        )?;
+        let (uw_mx, us_mx) = pipes.requantize_moe_raw_to_mxfp4(
+            &dev,
+            &mut rq,
+            uw_raw.view(),
+            us_raw.view(),
+            ub_raw.view(),
+            e * inter,
+            d,
+            4,
+            g,
+        )?;
+        let (dw_mx, ds_mx) = pipes.requantize_moe_raw_to_mxfp4(
+            &dev,
+            &mut rq,
+            dw_raw.view(),
+            ds_raw.view(),
+            db_raw.view(),
+            e * d,
+            inter,
+            4,
+            g,
+        )?;
+        rq.commit_and_wait()?;
+
+        // Reference token 0 input + routing shared across S=1, S=4, and S=32 to check exact
+        // cross-kernel equivalence across `decode`, `compact_qmv`, and Metal 4.1 `grouped_nax`!
+        let mut decode_row0_mx = Vec::new();
+        for s in [1_u32, 4_u32, 32_u32] {
+            let s_us = s as usize;
+            let x_vals: Vec<u16> = (0..s_us * (d as usize))
+                .map(|i| {
+                    let row = i / (d as usize);
+                    let col = i % (d as usize);
+                    let base = if row == 0 {
+                        (((col as f32) * 0.13).sin()) * 0.6
+                    } else {
+                        ((((row * 31 + col) as f32) * 0.11).cos()) * 0.6
+                    };
+                    f32_to_bf16(base)
+                })
+                .collect();
+            let mut top_idx = Vec::with_capacity(s_us * (top_k as usize));
+            let mut top_w = Vec::with_capacity(s_us * (top_k as usize));
+            for t in 0..s_us {
+                for k_i in 0..(top_k as usize) {
+                    let eid = if t == 0 {
+                        (k_i as u32) * 2 % e
+                    } else {
+                        ((t + k_i * 2) as u32) % e
+                    };
+                    top_idx.push(eid);
+                    top_w.push(1.0 / (top_k as f32));
+                }
+            }
+            let sh_out_vals: Vec<u16> = (0..s_us * (d as usize))
+                .map(|i| f32_to_bf16(0.05 * (((i % d as usize) as f32) * 0.07).sin()))
+                .collect();
+            let sh_gate_vals: Vec<u16> = (0..s_us).map(|_| f32_to_bf16(0.25)).collect();
+
+            let x_buf = dev.buffer_from_slice(&x_vals)?;
+            let idx_buf = dev.buffer_from_slice(&top_idx)?;
+            let w_buf = dev.buffer_from_slice(&top_w)?;
+            let sh_out_buf = dev.buffer_from_slice(&sh_out_vals)?;
+            let sh_gate_buf = dev.buffer_from_slice(&sh_gate_vals)?;
+            let inter_ref = dev.alloc_buffer(
+                s_us * (top_k as usize) * (inter as usize) * 2,
+                Placement::Host,
+            )?;
+            let inter_mx = dev.alloc_buffer(
+                s_us * (top_k as usize) * (inter as usize) * 2,
+                Placement::Host,
+            )?;
+            let offsets_buf = dev.alloc_buffer(((e as usize) * 2 + 2) * 4, Placement::Host)?;
+            let slots_buf = dev.alloc_buffer(s_us * (top_k as usize) * 4, Placement::Host)?;
+            let exp_out_ref =
+                dev.alloc_buffer(s_us * (top_k as usize) * (d as usize) * 2, Placement::Host)?;
+            let exp_out_mx =
+                dev.alloc_buffer(s_us * (top_k as usize) * (d as usize) * 2, Placement::Host)?;
+            let out_ref = dev.alloc_buffer(s_us * (d as usize) * 2, Placement::Host)?;
+            let out_mx = dev.alloc_buffer(s_us * (d as usize) * 2, Placement::Host)?;
+
+            let params = MoeParams {
+                s,
+                d,
+                i: inter,
+                e,
+                top_k,
+                g,
+            };
+
+            let mut b = dev.begin_batch()?;
+            if s == 1 {
+                pipes.moe_gate_up_swiglu_4b(
+                    &mut b,
+                    x_buf.view(),
+                    idx_buf.view(),
+                    gw_raw.view(),
+                    gs_raw.view(),
+                    gb_raw.view(),
+                    uw_raw.view(),
+                    us_raw.view(),
+                    ub_raw.view(),
+                    inter_ref.view(),
+                    params,
+                )?;
+                b.barrier()?;
+                pipes.moe_down_combine_4b(
+                    &mut b,
+                    inter_ref.view(),
+                    idx_buf.view(),
+                    w_buf.view(),
+                    dw_raw.view(),
+                    ds_raw.view(),
+                    db_raw.view(),
+                    sh_out_buf.view(),
+                    sh_gate_buf.view(),
+                    out_ref.view(),
+                    params,
+                )?;
+                b.barrier()?;
+                pipes.moe_decode_and_combine_mxfp4(
+                    &mut b,
+                    x_buf.view(),
+                    idx_buf.view(),
+                    w_buf.view(),
+                    gw_mx.view(),
+                    gs_mx.view(),
+                    uw_mx.view(),
+                    us_mx.view(),
+                    dw_mx.view(),
+                    ds_mx.view(),
+                    sh_out_buf.view(),
+                    sh_gate_buf.view(),
+                    inter_mx.view(),
+                    out_mx.view(),
+                    params,
+                )?;
+            } else {
+                pipes.moe_grouped_prefill_4b(
+                    &mut b,
+                    x_buf.view(),
+                    idx_buf.view(),
+                    w_buf.view(),
+                    gw_raw.view(),
+                    gs_raw.view(),
+                    gb_raw.view(),
+                    uw_raw.view(),
+                    us_raw.view(),
+                    ub_raw.view(),
+                    dw_raw.view(),
+                    ds_raw.view(),
+                    db_raw.view(),
+                    sh_out_buf.view(),
+                    sh_gate_buf.view(),
+                    offsets_buf.view(),
+                    slots_buf.view(),
+                    inter_ref.view(),
+                    exp_out_ref.view(),
+                    out_ref.view(),
+                    params,
+                )?;
+                b.barrier()?;
+                pipes.moe_grouped_mxfp4_and_combine(
+                    &mut b,
+                    x_buf.view(),
+                    idx_buf.view(),
+                    w_buf.view(),
+                    gw_mx.view(),
+                    gs_mx.view(),
+                    uw_mx.view(),
+                    us_mx.view(),
+                    dw_mx.view(),
+                    ds_mx.view(),
+                    sh_out_buf.view(),
+                    sh_gate_buf.view(),
+                    offsets_buf.view(),
+                    slots_buf.view(),
+                    inter_mx.view(),
+                    exp_out_mx.view(),
+                    out_mx.view(),
+                    params,
+                    true,
+                )?;
+            }
+            b.commit_and_wait()?;
+
+            let mut ref_u16 = vec![0_u16; s_us * (d as usize)];
+            let mut mx_u16 = vec![0_u16; s_us * (d as usize)];
+            out_ref.read_into(&mut ref_u16)?;
+            out_mx.read_into(&mut mx_u16)?;
+            let ref_f32: Vec<f32> = ref_u16.iter().map(|&u| bf16_to_f32(u)).collect();
+            let mx_f32: Vec<f32> = mx_u16.iter().map(|&u| bf16_to_f32(u)).collect();
+
+            let mut dot = 0.0_f64;
+            let mut nr = 0.0_f64;
+            let mut nm = 0.0_f64;
+            for (&rv, &mv) in ref_f32.iter().zip(&mx_f32) {
+                assert!(mv.is_finite(), "non-finite MXFP4 MoE output at s={s}");
+                dot += f64::from(rv) * f64::from(mv);
+                nr += f64::from(rv) * f64::from(rv);
+                nm += f64::from(mv) * f64::from(mv);
+            }
+            let cos = dot / (nr.sqrt() * nm.sqrt()).max(1e-12);
+            assert!(
+                cos > 0.90,
+                "MXFP4 MoE cosine vs affine 4b too low at s={s}: cos={cos:.4}"
+            );
+
+            if s == 1 {
+                decode_row0_mx = mx_f32[..d as usize].to_vec();
+            } else {
+                for (i, (&base, &cur)) in
+                    decode_row0_mx.iter().zip(&mx_f32[..d as usize]).enumerate()
+                {
+                    let diff = (base - cur).abs();
+                    assert!(
+                        diff < 5e-2,
+                        "MXFP4 MoE cross-kernel drift at s={s} col={i}: decode={base} \
+                         grouped={cur}"
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 }

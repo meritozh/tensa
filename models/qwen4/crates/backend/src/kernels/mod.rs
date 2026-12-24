@@ -248,9 +248,10 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
     /// `LaunchTuning::fuse_moe_shared_down` is set.
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
-    /// Optional multi-block BF16 argmax (`S <= 16`), loaded when
-    /// `LaunchTuning::multiblock_argmax` is set.
+    /// Optional single-launch atomic multi-block BF16 argmax (CUDA, `S <= 192`).
     pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Optional 2-stage barrier-synchronized multi-block BF16 argmax (Metal, portable M1–M5+).
+    pub argmax_bf16_two_stage: Option<(B::Kernel, B::Kernel)>,
     /// Optional zero-TG-memory compact active-expert MoE kernels (`gate_up`, `down`) for small-S
     /// grouped batching (`S <= LaunchTuning::compact_moe_qmv_max_s`), loaded on Metal.
     pub moe_compact_qmv_4b: Option<(B::Kernel, B::Kernel)>,
@@ -285,7 +286,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let lib = dev.load_qwen4_library()?;
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
-        let mxfp = MxfpKernels::load(&lib);
+        let mxfp = MxfpKernels::load(dev, &lib);
         let dflash2 = DFlash2Kernels::load(&lib);
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
             if tuning.fuse_hc_inject_norm_down {
@@ -335,24 +336,30 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             None
         };
-        let (moe_router_topk_fused, moe_router_topk_tc, moe_router_done) = if tuning
-            .fuse_moe_router_topk
-        {
-            let tc = if tuning.marlin_sm80 {
-                Some(lib.kernel("moe_router_topk_tc_native")?)
+        let (moe_router_topk_fused, moe_router_topk_tc, moe_router_done) =
+            if tuning.fuse_moe_router_topk {
+                let tc = if tuning.marlin_sm80 {
+                    Some(lib.kernel("moe_router_topk_tc_native")?)
+                } else {
+                    None
+                };
+                // On Metal, `moe_router_topk_fused_native` uses Metal 3.2+ `coherent(device)`
+                // fences and is gracefully absent on older `metal3` / `metal2` fallback slices.
+                if let Ok(fused) = lib.kernel("moe_router_topk_fused_native") {
+                    (
+                        Some(fused),
+                        tc,
+                        Some(dev.alloc_zeroed_buffer(
+                            (FUSED_ATOMIC_MAX_S as usize) * 4,
+                            Placement::Device,
+                        )?),
+                    )
+                } else {
+                    (None, tc, None)
+                }
             } else {
-                None
+                (None, None, None)
             };
-            (
-                Some(lib.kernel("moe_router_topk_fused_native")?),
-                tc,
-                Some(
-                    dev.alloc_zeroed_buffer((FUSED_ATOMIC_MAX_S as usize) * 4, Placement::Device)?,
-                ),
-            )
-        } else {
-            (None, None, None)
-        };
         let marlin = MarlinKernels::load(dev, &lib, tuning)?;
         let (hc_inject_norm_f32, hc_inject_add_f32, gdn_step_fp16) = if tuning.marlin_sm80 {
             (
@@ -372,11 +379,29 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             None
         };
-        let (argmax_bf16_multiblock, argmax_partial_vals, argmax_partial_idxs, argmax_done) =
-            if tuning.multiblock_argmax {
-                let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+        let (
+            argmax_bf16_multiblock,
+            argmax_bf16_two_stage,
+            argmax_partial_vals,
+            argmax_partial_idxs,
+            argmax_done,
+        ) = if tuning.multiblock_argmax {
+            let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+            if let (Ok(s1), Ok(s2)) = (
+                lib.kernel("gpu_argmax_bf16_stage1_native"),
+                lib.kernel("gpu_argmax_bf16_stage2_native"),
+            ) {
                 (
-                    Some(lib.kernel("gpu_argmax_bf16_multiblock_native")?),
+                    None,
+                    Some((s1, s2)),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    None,
+                )
+            } else if let Ok(mb_k) = lib.kernel("gpu_argmax_bf16_multiblock_native") {
+                (
+                    Some(mb_k),
+                    None,
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(
@@ -385,8 +410,11 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                     )?),
                 )
             } else {
-                (None, None, None, None)
-            };
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
         let moe_compact_qmv_4b = if tuning.compact_moe_qmv_max_s > 0 {
             Some((
                 lib.kernel("moe_compact_qmv_gate_up_4b")?,
@@ -629,6 +657,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             gdn_step_int8: lib.kernel("gdn_gated_delta_step_int8_native")?,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
+            argmax_bf16_two_stage,
             moe_compact_qmv_4b,
             moe_router_nax,
             moe_shared_fused_small_m,
@@ -683,6 +712,172 @@ impl<B: Backend> Qwen4Kernels<B> {
             });
         };
         df.capture_slice_f32(batch, src_bf16, dst_f32, params)
+    }
+
+    /// Captures a target layer's BF16 hidden slice `[S, D]` into strided BF16 `[S, C * D]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_capture_slice_bf16(
+        &self,
+        batch: &mut B::Batch,
+        src_bf16: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        params: DFlashCaptureParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_capture_slice_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.capture_slice_bf16(batch, src_bf16, dst_bf16, params)
+    }
+
+    /// Zero-conversion BF16 RMSNorm (FP32 internal accumulation) for DFlash2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_rms_norm_bf16(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        y_bf16: B::View<'_>,
+        params: DFlashNormParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_rms_norm_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.rms_norm_bf16(batch, x, w, y_bf16, params)
+    }
+
+    /// Zero-conversion BF16 grouped dynamic convolution prepare stage (`set = 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_conv_prepare_bf16(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        dyn_w: B::View<'_>,
+        base_k: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        params: DFlashConvParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_conv_prepare_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.conv_prepare_bf16(batch, x, dyn_w, base_k, dst_bf16, params)
+    }
+
+    /// Fused BF16 `conv.finish (set = 1)` + FP32 residual add + BF16 RMSNorm.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_conv_res_norm_bf16(
+        &self,
+        batch: &mut B::Batch,
+        branch: B::View<'_>,
+        dyn_w: B::View<'_>,
+        base_k: B::View<'_>,
+        h_inout: B::View<'_>,
+        norm_w: B::View<'_>,
+        norm_bf16: B::View<'_>,
+        params: DFlashConvParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_conv_res_norm_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.conv_res_norm_bf16(
+            batch, branch, dyn_w, base_k, h_inout, norm_w, norm_bf16, params,
+        )
+    }
+
+    /// Writes normalized + NeoX-RoPE context `(K, V)` into a BF16 DFlash2 sliding-window ring.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_ctx_kv_write_bf16(
+        &self,
+        batch: &mut B::Batch,
+        ck: B::View<'_>,
+        cv: B::View<'_>,
+        k_norm: B::View<'_>,
+        kv_cache: B::View<'_>,
+        params: DFlashRopeParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_ctx_kv_write_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.ctx_kv_write_bf16(batch, ck, cv, k_norm, kv_cache, params)
+    }
+
+    /// Fused BF16 Q/K RMSNorm + NeoX RoPE + striped GQA over BF16 sliding-window ring KV.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn_gqa_bf16(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        kv_cache: B::View<'_>,
+        pk: B::View<'_>,
+        pv: B::View<'_>,
+        out_bf16: B::View<'_>,
+        q_norm: B::View<'_>,
+        k_norm: B::View<'_>,
+        params: DFlashAttnParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_attn_gqa_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.attn_gqa_bf16(batch, q, kv_cache, pk, pv, out_bf16, q_norm, k_norm, params)
+    }
+
+    /// Elementwise SwiGLU on BF16 gate & up (`y = silu(gate) * up`, FP32 internal math).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_swiglu_elem_bf16(
+        &self,
+        batch: &mut B::Batch,
+        gate: B::View<'_>,
+        up: B::View<'_>,
+        out_bf16: B::View<'_>,
+        count: u32,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_swiglu_elem_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.swiglu_elem_bf16(batch, gate, up, out_bf16, count)
     }
 
     /// Converts `count` FP32 elements to BF16 for DFlash2 quantized projection inputs.
@@ -1113,6 +1308,157 @@ impl<B: Backend> Qwen4Kernels<B> {
             });
         };
         mxfp.mxfp4_swiglu(batch, x, w_gate, w_up, y, m)
+    }
+
+    /// Requantizes a 3D stacked affine MoE expert weight tensor `[E * rows, K]` directly to
+    /// OCP MXFP4 `(w_q [E * rows, K/2], scales [E * rows, K/32])` on GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable or shape is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn requantize_moe_raw_to_mxfp4(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        src_w: B::View<'_>,
+        src_s: B::View<'_>,
+        src_b: B::View<'_>,
+        total_rows: u32,
+        k: u32,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<(B::Buffer, B::Buffer)> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "requantize_moe_raw_to_mxfp4",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.requantize_moe_raw_to_mxfp4(
+            dev, batch, src_w, src_s, src_b, total_rows, k, bits, group_size,
+        )
+    }
+
+    /// Encodes `S=1` decode MXFP4 MoE `gate+up+SwiGLU` -> barrier -> `down+shared_combine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_decode_and_combine_mxfp4(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_decode_and_combine_mxfp4",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.moe_decode_and_combine_mxfp4(
+            batch,
+            x,
+            top_idx,
+            top_weights,
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            shared_out,
+            shared_gate_logit,
+            inter_buf,
+            out,
+            params,
+        )
+    }
+
+    /// Encodes `S >= 2` grouped MXFP4 MoE (`compact_qmv_mxfp4` for `S <= 16` or M1–M4; Metal 4.1
+    /// hardware multi-plane FP4 NAX for `S >= 17`) followed by `moe_combine_shared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_mxfp4_and_combine(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+        presorted: bool,
+    ) -> Result<()> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_grouped_mxfp4_and_combine",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if !presorted {
+            batch.set_kernel(&self.moe_bucket_sort)?;
+            batch.set_buffer(0, top_idx)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+            batch.barrier()?;
+        }
+        mxfp.moe_grouped_mxfp4(
+            batch,
+            x,
+            expert_offsets,
+            sorted_slots,
+            top_weights,
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            inter_buf,
+            expert_out_buf,
+            params,
+        )?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
     }
 
     /// Encodes affine re-quantization of `params.n` rows from `(src_bits, src_g)` into
@@ -2450,7 +2796,16 @@ impl<B: Backend> Qwen4Kernels<B> {
             && params.s >= 5
             && params.d.is_multiple_of(64)
             && params.s.div_ceil(16) <= FUSED_ATOMIC_MAX_S;
-        let mv_ok = self.moe_router_topk_fused.is_some() && params.s <= FUSED_ATOMIC_MAX_S;
+        // On Metal, keep `S >= grouped_moe_min_s` on the Metal 4 NAX router GEMM + fused
+        // `moe_topk8_bucket_sort` path so speculative verify (`S = 4..8`) and prefill keep full
+        // NAX/bucket-sort fusion while `S = 1..3` eliminate Stage 2 completely.
+        let mv_max_s = if !self.quant.tuning().marlin_sm80 && self.moe_router_nax.is_some() {
+            let min_g = self.quant.tuning().grouped_moe_min_s;
+            if min_g > 1 { min_g - 1 } else { 1 }
+        } else {
+            FUSED_ATOMIC_MAX_S
+        };
+        let mv_ok = self.moe_router_topk_fused.is_some() && params.s <= mv_max_s;
         (tc_ok || mv_ok)
             && params.s > 0
             && params.e > 0
@@ -3436,6 +3791,39 @@ impl<B: Backend> Qwen4Kernels<B> {
             Some(view) => B::reborrow(view),
             None => B::reborrow(self.dummy_vocab_map.view()),
         };
+        if let (Some((stage1, stage2)), Some(pvals), Some(pidxs)) = (
+            &self.argmax_bf16_two_stage,
+            &self.argmax_partial_vals,
+            &self.argmax_partial_idxs,
+        ) && s > 0
+            && s <= FUSED_ATOMIC_MAX_S
+            && vocab >= 4096
+        {
+            let params = ArgmaxParams {
+                s,
+                v: vocab,
+                use_vocab_map,
+            };
+            batch.set_kernel(stage1)?;
+            batch.set_buffer(0, logits)?;
+            batch.set_buffer(1, pvals.view())?;
+            batch.set_buffer(2, pidxs.view())?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups(
+                (ARGMAX_MULTIBLOCK_BLOCKS as usize, s as usize, 1),
+                (256, 1, 1),
+            )?;
+            batch.barrier()?;
+
+            batch.set_kernel(stage2)?;
+            batch.set_buffer(0, pvals.view())?;
+            batch.set_buffer(1, pidxs.view())?;
+            batch.set_buffer(2, out_ids)?;
+            batch.set_buffer(3, map_view)?;
+            batch.set_bytes(4, &params)?;
+            batch.set_bytes(5, &ARGMAX_MULTIBLOCK_BLOCKS)?;
+            return batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1));
+        }
         if let (Some(kernel), Some(pvals), Some(pidxs), Some(done)) = (
             &self.argmax_bf16_multiblock,
             &self.argmax_partial_vals,

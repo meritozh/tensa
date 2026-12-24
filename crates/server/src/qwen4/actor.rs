@@ -1039,12 +1039,18 @@ fn run_gpu_thread(
     let _liveness = LivenessGuard(alive);
 
     let load_start = Instant::now();
+    let dflash2_format = cfg
+        .dflash2_format
+        .as_deref()
+        .and_then(qwen4_rs_engine::DFlash2WeightFormat::parse)
+        .unwrap_or_else(qwen4_rs_engine::DFlash2WeightFormat::from_env);
     let load_opts = ModelLoadOptions {
         dense_bits: cfg.dense_bits,
         vocab_filter: cfg.vocab_filter,
         lm_head_bits: cfg.lm_head_bits,
         ple_bits: cfg.ple_bits,
         ple_resident: cfg.ple_resident,
+        ple_disk: cfg.ple_disk,
         tokenizer_path: cfg.tokenizer_path.clone(),
         include_mtp: cfg.mtp_enabled,
         paged_kv_policy: cfg.qwen4_paged_kv,
@@ -1052,6 +1058,8 @@ fn run_gpu_thread(
         paged_kv_hot_tokens: cfg.qwen4_kv_hot_tokens,
         paged_kv_spill_dir: cfg.qwen4_kv_spill_dir.clone(),
         kv_snapshot_dir: cfg.qwen4_kv_snapshot_dir.clone(),
+        dflash2_dir: cfg.dflash2_dir.clone(),
+        dflash2_format,
         ..ModelLoadOptions::default()
     };
     let model = match shared_backend {
@@ -1112,12 +1120,14 @@ fn run_gpu_thread(
         lm_head_bits = model.lm_head_bits(),
         ple_bits = %cfg.ple_bits,
         ple_resident = cfg.ple_resident,
+        ple_disk = model.has_disk_ple(),
         wired_mib = model.wired_bytes() / (1024 * 1024),
         kernel_library_kb = model.kernel_library_bytes() / 1024,
         has_matrix_units = caps.has_matrix_units,
         has_native_bf16 = caps.has_native_bf16,
         is_wide_gpu = caps.is_wide_gpu,
         has_mtp = model.has_mtp(),
+        has_dflash2 = model.dflash2().is_some(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
         prefix_cache_entries = max_prefix_cache,
