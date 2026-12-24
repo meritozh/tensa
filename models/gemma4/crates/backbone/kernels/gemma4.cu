@@ -2019,3 +2019,882 @@ TENSA_KERNEL scatter_single_row_zero_bf16(
     dst[(size_t)row * (size_t)p.d + (size_t)col] =
         (row == p.target_row) ? src_row[col] : f32_to_bf16(0.0f);
 }
+
+// ===========================================================================
+// Causal Ring-KV Backbone & GPU Histogram Sampling Kernels (`clade:DES-479`)
+// ===========================================================================
+
+struct RmsNormResidualAddRmsNormParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+};
+
+struct RmsNormResidualAddScaledParams {
+    uint s;
+    uint d;
+    float eps;
+    float scalar;
+};
+
+struct QNormRopeParams {
+    uint s;
+    uint n_heads;
+    uint head_dim;
+    uint start_pos;
+    float eps;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct QkvWriteKvParams {
+    uint s;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint k_eq_v;
+    uint start_pos;
+    uint ring_capacity;
+    float eps;
+};
+
+struct CausalRingSdpaParams {
+    uint q_len;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint query_start_pos;
+    uint sliding_window;
+    uint ring_capacity;
+    float scale;
+};
+
+struct CausalRingSdpaSplitParams {
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint q_pos;
+    uint sliding_window;
+    uint ring_capacity;
+    uint num_splits;
+    float scale;
+};
+
+struct GemmaSampleParams {
+    uint vocab;
+    uint top_k;
+    float softcap;
+    float inv_temp;
+    float top_p;
+    float draw;
+    uint _pad0;
+    uint _pad1;
+};
+
+TENSA_KERNEL rmsnorm_residual_add_rmsnorm_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ delta,
+    const bf16_t* __restrict__ post_w,
+    const bf16_t* __restrict__ pre_w,
+    bf16_t* __restrict__ out,
+    RmsNormResidualAddRmsNormParams p
+) {
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    if (s >= p.s) return;
+    ulong base = static_cast<ulong>(s) * static_cast<ulong>(p.d);
+
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+
+    float sq_delta = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = bf16_to_f32(__ldg(delta + base + i));
+        sq_delta = fmaf(v, v, sq_delta);
+    }
+    float ssum_d = simd_sum(sq_delta);
+    if (lane == 0u) sg_sums[sg] = ssum_d;
+    __syncthreads();
+    __shared__ float inv_delta;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_delta = rsqrtf(tot / float(p.d) + p.eps);
+    }
+    __syncthreads();
+
+    float id = inv_delta;
+    float sq_h = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bf16_t nd = f32_to_bf16(bf16_to_f32(__ldg(delta + base + i)) * id * bf16_to_f32(__ldg(post_w + i)));
+        bf16_t hn = f32_to_bf16((bf16_to_f32(hidden[base + i]) + bf16_to_f32(nd)) * p.scalar);
+        hidden[base + i] = hn;
+        float hf = bf16_to_f32(hn);
+        sq_h = fmaf(hf, hf, sq_h);
+    }
+    float ssum_h = simd_sum(sq_h);
+    if (lane == 0u) sg_sums[sg] = ssum_h;
+    __syncthreads();
+    __shared__ float inv_h;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_h = rsqrtf(tot / float(p.d) + p.eps);
+    }
+    __syncthreads();
+
+    float ih = inv_h;
+    for (uint i = tid; i < p.d; i += 256u) {
+        out[base + i] = f32_to_bf16(bf16_to_f32(hidden[base + i]) * ih * bf16_to_f32(__ldg(pre_w + i)));
+    }
+}
+
+TENSA_KERNEL rmsnorm_residual_add_scaled_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ hidden,
+    const bf16_t* __restrict__ delta,
+    const bf16_t* __restrict__ post_w,
+    RmsNormResidualAddScaledParams p
+) {
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    if (s >= p.s) return;
+    ulong base = static_cast<ulong>(s) * static_cast<ulong>(p.d);
+
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+
+    float sq_delta = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float v = bf16_to_f32(__ldg(delta + base + i));
+        sq_delta = fmaf(v, v, sq_delta);
+    }
+    float ssum_d = simd_sum(sq_delta);
+    if (lane == 0u) sg_sums[sg] = ssum_d;
+    __syncthreads();
+    __shared__ float inv_delta;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_delta = rsqrtf(tot / float(p.d) + p.eps);
+    }
+    __syncthreads();
+
+    float id = inv_delta;
+    for (uint i = tid; i < p.d; i += 256u) {
+        bf16_t nd = f32_to_bf16(bf16_to_f32(__ldg(delta + base + i)) * id * bf16_to_f32(__ldg(post_w + i)));
+        hidden[base + i] = f32_to_bf16((bf16_to_f32(hidden[base + i]) + bf16_to_f32(nd)) * p.scalar);
+    }
+}
+
+TENSA_KERNEL q_norm_rope_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q_in,
+    const bf16_t* __restrict__ q_norm_w,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    bf16_t* __restrict__ q_out,
+    QNormRopeParams p
+) {
+    uint h = threadgroup_position_in_grid().x;
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    if (h >= p.n_heads || s >= p.s) return;
+
+    uint hd = p.head_dim;
+    uint half_d = hd >> 1;
+    ulong base = (static_cast<ulong>(s) * static_cast<ulong>(p.n_heads) + static_cast<ulong>(h)) * static_cast<ulong>(hd);
+
+    __shared__ float vec[512];
+    float sq = 0.0f;
+    for (uint i = tid; i < hd; i += 256u) {
+        float v = bf16_to_f32(__ldg(q_in + base + i));
+        vec[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) sg_sums[sg] = ssum;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_rms = rsqrtf(tot / float(hd) + p.eps);
+    }
+    __syncthreads();
+
+    float ir = inv_rms;
+    uint pos = p.start_pos + s;
+    for (uint i = tid; i < half_d; i += 256u) {
+        float x0 = bf16_to_f32(f32_to_bf16(vec[i] * ir * bf16_to_f32(__ldg(q_norm_w + i))));
+        float x1 = bf16_to_f32(f32_to_bf16(vec[half_d + i] * ir * bf16_to_f32(__ldg(q_norm_w + half_d + i))));
+        float c = __ldg(cos_tbl + static_cast<ulong>(pos) * static_cast<ulong>(half_d) + i);
+        float sn = __ldg(sin_tbl + static_cast<ulong>(pos) * static_cast<ulong>(half_d) + i);
+        q_out[base + i] = f32_to_bf16(x0 * c - x1 * sn);
+        q_out[base + half_d + i] = f32_to_bf16(x1 * c + x0 * sn);
+    }
+}
+
+TENSA_KERNEL qkv_norm_rope_write_kv_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ qkv,
+    const bf16_t* __restrict__ q_norm_w,
+    const bf16_t* __restrict__ k_norm_w,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    bf16_t* __restrict__ q_out,
+    bf16_t* __restrict__ k_cache,
+    bf16_t* __restrict__ v_cache,
+    QkvWriteKvParams p
+) {
+    uint h_slot = threadgroup_position_in_grid().x;
+    uint s = threadgroup_position_in_grid().y;
+    uint tid = thread_index_in_threadgroup();
+    uint total_heads = p.n_heads + ((p.k_eq_v != 0u) ? p.kv_heads : (2u * p.kv_heads));
+    if (h_slot >= total_heads || s >= p.s) return;
+
+    uint hd = p.head_dim;
+    uint half_d = hd >> 1;
+    ulong in_base = (static_cast<ulong>(s) * static_cast<ulong>(total_heads) + static_cast<ulong>(h_slot)) * static_cast<ulong>(hd);
+
+    __shared__ float vec[512];
+    float sq = 0.0f;
+    for (uint i = tid; i < hd; i += 256u) {
+        float v = bf16_to_f32(__ldg(qkv + in_base + i));
+        vec[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) sg_sums[sg] = ssum;
+    __syncthreads();
+    __shared__ float inv_rms;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_rms = rsqrtf(tot / float(hd) + p.eps);
+    }
+    __syncthreads();
+
+    float ir = inv_rms;
+    uint pos = p.start_pos + s;
+    uint phys_row = (p.ring_capacity > 0u) ? (pos % p.ring_capacity) : pos;
+
+    if (h_slot < p.n_heads) {
+        ulong out_base = (static_cast<ulong>(s) * static_cast<ulong>(p.n_heads) + static_cast<ulong>(h_slot)) * static_cast<ulong>(hd);
+        for (uint i = tid; i < half_d; i += 256u) {
+            float x0 = bf16_to_f32(f32_to_bf16(vec[i] * ir * bf16_to_f32(__ldg(q_norm_w + i))));
+            float x1 = bf16_to_f32(f32_to_bf16(vec[half_d + i] * ir * bf16_to_f32(__ldg(q_norm_w + half_d + i))));
+            float c = __ldg(cos_tbl + static_cast<ulong>(pos) * static_cast<ulong>(half_d) + i);
+            float sn = __ldg(sin_tbl + static_cast<ulong>(pos) * static_cast<ulong>(half_d) + i);
+            q_out[out_base + i] = f32_to_bf16(x0 * c - x1 * sn);
+            q_out[out_base + half_d + i] = f32_to_bf16(x1 * c + x0 * sn);
+        }
+    } else if (h_slot < p.n_heads + p.kv_heads) {
+        uint kvh = h_slot - p.n_heads;
+        ulong out_base = (static_cast<ulong>(phys_row) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * static_cast<ulong>(hd);
+        for (uint i = tid; i < half_d; i += 256u) {
+            float r0 = vec[i];
+            float r1 = vec[half_d + i];
+            float x0 = bf16_to_f32(f32_to_bf16(r0 * ir * bf16_to_f32(__ldg(k_norm_w + i))));
+            float x1 = bf16_to_f32(f32_to_bf16(r1 * ir * bf16_to_f32(__ldg(k_norm_w + half_d + i))));
+            float c = __ldg(cos_tbl + static_cast<ulong>(pos) * static_cast<ulong>(half_d) + i);
+            float sn = __ldg(sin_tbl + static_cast<ulong>(pos) * static_cast<ulong>(half_d) + i);
+            k_cache[out_base + i] = f32_to_bf16(x0 * c - x1 * sn);
+            k_cache[out_base + half_d + i] = f32_to_bf16(x1 * c + x0 * sn);
+            if (p.k_eq_v != 0u) {
+                v_cache[out_base + i] = f32_to_bf16(r0 * ir);
+                v_cache[out_base + half_d + i] = f32_to_bf16(r1 * ir);
+            }
+        }
+    } else {
+        uint kvh = h_slot - p.n_heads - p.kv_heads;
+        ulong out_base = (static_cast<ulong>(phys_row) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * static_cast<ulong>(hd);
+        for (uint i = tid; i < hd; i += 256u) {
+            v_cache[out_base + i] = f32_to_bf16(vec[i] * ir);
+        }
+    }
+}
+
+TENSA_KERNEL causal_ring_sdpa_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k_cache,
+    const bf16_t* __restrict__ v_cache,
+    bf16_t* __restrict__ out,
+    CausalRingSdpaParams p
+) {
+    uint lane = threadIdx.x;
+    uint sg_id = threadIdx.y;
+    uint q_idx = threadgroup_position_in_grid().y * 4u + sg_id;
+    uint h = threadgroup_position_in_grid().z;
+    if (q_idx >= p.q_len || h >= p.n_heads) return;
+
+    uint gqa_ratio = p.n_heads / p.kv_heads;
+    uint kvh = h / gqa_ratio;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+
+    const bf16_t* q_ptr = q + (static_cast<ulong>(q_idx) * static_cast<ulong>(p.n_heads) + static_cast<ulong>(h)) * static_cast<ulong>(p.head_dim);
+    float4 q_reg[4];
+    float4 acc[4];
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        q_reg[j] = bf16x4_to_f32x4(q_ptr + (lane + j * 32u) * 4u);
+        acc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    uint k_end = p.query_start_pos + q_idx + 1u;
+    uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
+        ? (k_end - p.sliding_window)
+        : 0u;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (uint ki = k_start; ki < k_end; ++ki) {
+        uint phys = (p.ring_capacity > 0u) ? (ki % p.ring_capacity) : ki;
+        ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * static_cast<ulong>(p.head_dim);
+        const bf16_t* k_ptr = k_cache + kv_off;
+        const bf16_t* v_ptr = v_cache + kv_off;
+
+        float dot_val = 0.0f;
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 kv = bf16x4_to_f32x4(k_ptr + (lane + j * 32u) * 4u);
+            dot_val += tensa_dot4(q_reg[j], kv);
+        }
+        float score = simd_sum(dot_val) * p.scale;
+
+        float m_new = (ki == k_start) ? score : fmaxf(m_max, score);
+        float alpha = (ki == k_start) ? 0.0f : expf(m_max - m_new);
+        float w = expf(score - m_new);
+        l_sum = fmaf(l_sum, alpha, w);
+        m_max = m_new;
+
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 vv = bf16x4_to_f32x4(v_ptr + (lane + j * 32u) * 4u);
+            acc[j].x = fmaf(acc[j].x, alpha, w * vv.x);
+            acc[j].y = fmaf(acc[j].y, alpha, w * vv.y);
+            acc[j].z = fmaf(acc[j].z, alpha, w * vv.z);
+            acc[j].w = fmaf(acc[j].w, alpha, w * vv.w);
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    bf16_t* o_ptr = out + (static_cast<ulong>(q_idx) * static_cast<ulong>(p.n_heads) + static_cast<ulong>(h)) * static_cast<ulong>(p.head_dim);
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        uint off = (lane + j * 32u) * 4u;
+        o_ptr[off] = f32_to_bf16(acc[j].x * inv_l);
+        o_ptr[off + 1u] = f32_to_bf16(acc[j].y * inv_l);
+        o_ptr[off + 2u] = f32_to_bf16(acc[j].z * inv_l);
+        o_ptr[off + 3u] = f32_to_bf16(acc[j].w * inv_l);
+    }
+}
+
+TENSA_KERNEL causal_ring_sdpa_split_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k_cache,
+    const bf16_t* __restrict__ v_cache,
+    float* __restrict__ partials,
+    CausalRingSdpaSplitParams p
+) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    uint lane = threadIdx.x;
+    uint split = threadgroup_position_in_grid().x;
+    uint kvh = threadgroup_position_in_grid().y;
+    if (split >= p.num_splits || kvh >= p.kv_heads) return;
+
+    uint k_end = p.q_pos + 1u;
+    uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
+        ? (k_end - p.sliding_window)
+        : 0u;
+    uint total = k_end - k_start;
+    uint per_split = (total + p.num_splits - 1u) / p.num_splits;
+    uint s_begin = k_start + split * per_split;
+    uint s_end = min(s_begin + per_split, k_end);
+
+    uint gqa_ratio = p.n_heads / p.kv_heads;
+    ulong stride = static_cast<ulong>(p.head_dim + 4u);
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+    float scale_log2 = p.scale * LOG2E;
+
+    for (uint gh = threadIdx.y; gh < gqa_ratio; gh += blockDim.y) {
+        uint h = kvh * gqa_ratio + gh;
+        float* p_out = partials + (static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) + static_cast<ulong>(split)) * stride;
+
+        if (s_begin >= s_end) {
+            if (lane == 0u) {
+                p_out[0] = -1e30f;
+                p_out[1] = 0.0f;
+                p_out[2] = 0.0f;
+                p_out[3] = 0.0f;
+            }
+            continue;
+        }
+
+        const bf16_t* q_ptr = q + static_cast<ulong>(h) * static_cast<ulong>(p.head_dim);
+        uint phys = (p.ring_capacity > 0u) ? (s_begin % p.ring_capacity) : s_begin;
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        float4* acc_out = reinterpret_cast<float4*>(p_out + 4u);
+
+        if (v4_per_lane == 2u) {
+            float4 q0 = bf16x4_to_f32x4(q_ptr + lane * 4u);
+            float4 q1 = bf16x4_to_f32x4(q_ptr + (lane + 32u) * 4u);
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * 256ull;
+                const bf16_t* k_ptr = k_cache + kv_off;
+                const bf16_t* v_ptr = v_cache + kv_off;
+                float dot_val = tensa_dot4(q0, bf16x4_to_f32x4(k_ptr + lane * 4u))
+                              + tensa_dot4(q1, bf16x4_to_f32x4(k_ptr + (lane + 32u) * 4u));
+                float score = simd_sum(dot_val) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : exp2f(m_max - m_new);
+                float w = exp2f(score - m_new);
+                l_sum = fmaf(l_sum, alpha, w);
+                m_max = m_new;
+
+                float4 v0 = bf16x4_to_f32x4(v_ptr + lane * 4u);
+                float4 v1 = bf16x4_to_f32x4(v_ptr + (lane + 32u) * 4u);
+                a0.x = fmaf(a0.x, alpha, w * v0.x); a0.y = fmaf(a0.y, alpha, w * v0.y);
+                a0.z = fmaf(a0.z, alpha, w * v0.z); a0.w = fmaf(a0.w, alpha, w * v0.w);
+                a1.x = fmaf(a1.x, alpha, w * v1.x); a1.y = fmaf(a1.y, alpha, w * v1.y);
+                a1.z = fmaf(a1.z, alpha, w * v1.z); a1.w = fmaf(a1.w, alpha, w * v1.w);
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+            acc_out[lane + 32u] = a1;
+        } else if (v4_per_lane == 4u) {
+            float4 q0 = bf16x4_to_f32x4(q_ptr + lane * 4u);
+            float4 q1 = bf16x4_to_f32x4(q_ptr + (lane + 32u) * 4u);
+            float4 q2 = bf16x4_to_f32x4(q_ptr + (lane + 64u) * 4u);
+            float4 q3 = bf16x4_to_f32x4(q_ptr + (lane + 96u) * 4u);
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * 512ull;
+                const bf16_t* k_ptr = k_cache + kv_off;
+                const bf16_t* v_ptr = v_cache + kv_off;
+                float dot_val = (tensa_dot4(q0, bf16x4_to_f32x4(k_ptr + lane * 4u))
+                               + tensa_dot4(q1, bf16x4_to_f32x4(k_ptr + (lane + 32u) * 4u)))
+                              + (tensa_dot4(q2, bf16x4_to_f32x4(k_ptr + (lane + 64u) * 4u))
+                               + tensa_dot4(q3, bf16x4_to_f32x4(k_ptr + (lane + 96u) * 4u)));
+                float score = simd_sum(dot_val) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : exp2f(m_max - m_new);
+                float w = exp2f(score - m_new);
+                l_sum = fmaf(l_sum, alpha, w);
+                m_max = m_new;
+
+                float4 v0 = bf16x4_to_f32x4(v_ptr + lane * 4u);
+                float4 v1 = bf16x4_to_f32x4(v_ptr + (lane + 32u) * 4u);
+                float4 v2 = bf16x4_to_f32x4(v_ptr + (lane + 64u) * 4u);
+                float4 v3 = bf16x4_to_f32x4(v_ptr + (lane + 96u) * 4u);
+                a0.x = fmaf(a0.x, alpha, w * v0.x); a0.y = fmaf(a0.y, alpha, w * v0.y);
+                a0.z = fmaf(a0.z, alpha, w * v0.z); a0.w = fmaf(a0.w, alpha, w * v0.w);
+                a1.x = fmaf(a1.x, alpha, w * v1.x); a1.y = fmaf(a1.y, alpha, w * v1.y);
+                a1.z = fmaf(a1.z, alpha, w * v1.z); a1.w = fmaf(a1.w, alpha, w * v1.w);
+                a2.x = fmaf(a2.x, alpha, w * v2.x); a2.y = fmaf(a2.y, alpha, w * v2.y);
+                a2.z = fmaf(a2.z, alpha, w * v2.z); a2.w = fmaf(a2.w, alpha, w * v2.w);
+                a3.x = fmaf(a3.x, alpha, w * v3.x); a3.y = fmaf(a3.y, alpha, w * v3.y);
+                a3.z = fmaf(a3.z, alpha, w * v3.z); a3.w = fmaf(a3.w, alpha, w * v3.w);
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+            acc_out[lane + 32u] = a1;
+            acc_out[lane + 64u] = a2;
+            acc_out[lane + 96u] = a3;
+        } else {
+            float4 q0 = bf16x4_to_f32x4(q_ptr + lane * 4u);
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * static_cast<ulong>(p.head_dim);
+                const bf16_t* k_ptr = k_cache + kv_off;
+                const bf16_t* v_ptr = v_cache + kv_off;
+                float score = simd_sum(tensa_dot4(q0, bf16x4_to_f32x4(k_ptr + lane * 4u))) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : exp2f(m_max - m_new);
+                float w = exp2f(score - m_new);
+                l_sum = fmaf(l_sum, alpha, w);
+                m_max = m_new;
+
+                float4 v0 = bf16x4_to_f32x4(v_ptr + lane * 4u);
+                a0.x = fmaf(a0.x, alpha, w * v0.x); a0.y = fmaf(a0.y, alpha, w * v0.y);
+                a0.z = fmaf(a0.z, alpha, w * v0.z); a0.w = fmaf(a0.w, alpha, w * v0.w);
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+        }
+
+        if (lane == 0u) {
+            p_out[0] = m_max;
+            p_out[1] = l_sum;
+            p_out[2] = 0.0f;
+            p_out[3] = 0.0f;
+        }
+    }
+}
+
+TENSA_KERNEL causal_ring_sdpa_split_reduce_bf16(
+    TENSA_GRID_PARAM,
+    const float* __restrict__ partials,
+    bf16_t* __restrict__ out,
+    CausalRingSdpaSplitParams p
+) {
+    uint lane = threadIdx.x;
+    uint h = threadgroup_position_in_grid().y;
+    if (h >= p.n_heads) return;
+
+    ulong stride = static_cast<ulong>(p.head_dim + 4u);
+    const float* h_base = partials + static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) * stride;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float4 acc[4];
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        acc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        const float* p_in = h_base + static_cast<ulong>(sp) * stride;
+        float ls = p_in[1];
+        if (ls <= 0.0f) continue;
+        float ms = p_in[0];
+        float m_new = (l_sum == 0.0f) ? ms : fmaxf(m_max, ms);
+        float a_prev = (l_sum == 0.0f) ? 0.0f : exp2f(m_max - m_new);
+        float a_cur = exp2f(ms - m_new);
+        l_sum = fmaf(l_sum, a_prev, ls * a_cur);
+        m_max = m_new;
+        const float4* src_v = reinterpret_cast<const float4*>(p_in + 4u);
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 sv = src_v[lane + j * 32u];
+            acc[j].x = fmaf(acc[j].x, a_prev, sv.x * a_cur);
+            acc[j].y = fmaf(acc[j].y, a_prev, sv.y * a_cur);
+            acc[j].z = fmaf(acc[j].z, a_prev, sv.z * a_cur);
+            acc[j].w = fmaf(acc[j].w, a_prev, sv.w * a_cur);
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    bf16_t* o_ptr = out + static_cast<ulong>(h) * static_cast<ulong>(p.head_dim);
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        uint off = (lane + j * 32u) * 4u;
+        o_ptr[off] = f32_to_bf16(acc[j].x * inv_l);
+        o_ptr[off + 1u] = f32_to_bf16(acc[j].y * inv_l);
+        o_ptr[off + 2u] = f32_to_bf16(acc[j].z * inv_l);
+        o_ptr[off + 3u] = f32_to_bf16(acc[j].w * inv_l);
+    }
+}
+
+__device__ __forceinline__ uint bf16_bits_to_order_key(ushort raw) {
+    return ((raw & 0x8000u) != 0u) ? (static_cast<uint>((~raw) & 0xFFFFu)) : (static_cast<uint>(raw | 0x8000u));
+}
+
+__device__ __forceinline__ ushort order_key_to_bf16_bits(uint key) {
+    return ((key & 0x8000u) != 0u) ? static_cast<ushort>(key & 0x7FFFu) : static_cast<ushort>((~key) & 0xFFFFu);
+}
+
+__device__ __forceinline__ float order_key_to_bf16_f32(uint key) {
+    return __uint_as_float(static_cast<uint>(order_key_to_bf16_bits(key)) << 16);
+}
+
+__device__ __forceinline__ float apply_softcap_f32(float v, float cap) {
+    if (cap > 0.0f) {
+        float x = fminf(fmaxf(v / cap, -15.0f), 15.0f);
+        return cap * tanhf(x);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint compute_hist_cutoff_key(uint max_key, float softcap, float inv_temp) {
+    if (max_key == 0u) return 0u;
+    float max_v = order_key_to_bf16_f32(max_key);
+    if (!isfinite(max_v)) return max_key;
+    float max_sc = apply_softcap_f32(max_v, softcap);
+    float cut_sc = max_sc - 24.0f / fmaxf(inv_temp, 1e-6f);
+    float cut_raw;
+    if (softcap > 0.0f) {
+        if (cut_sc <= -softcap * 0.9999f) return 0u;
+        cut_raw = softcap * atanhf(fminf(fmaxf(cut_sc / softcap, -0.9999f), 0.9999f));
+    } else {
+        cut_raw = cut_sc;
+    }
+    if (!isfinite(cut_raw)) return 0u;
+    ushort cut_bits = static_cast<ushort>(__float_as_uint(cut_raw) >> 16);
+    uint k = bf16_bits_to_order_key(cut_bits);
+    return (k > 2u) ? (k - 2u) : 0u;
+}
+
+TENSA_KERNEL gemma_hist_clear(
+    TENSA_GRID_PARAM,
+    uint* __restrict__ hist
+) {
+    uint gid = thread_position_in_grid().x;
+    if (gid <= 65536u) {
+        hist[gid] = 0u;
+    }
+}
+
+TENSA_KERNEL gemma_hist_max(
+    TENSA_GRID_PARAM,
+    const ushort* __restrict__ logits,
+    uint* __restrict__ hist,
+    GemmaSampleParams p
+) {
+    uint tgid = threadgroup_position_in_grid().x;
+    uint tid = threadIdx.x;
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    uint local_max = 0u;
+    uint stride = 64u * 256u;
+    for (uint i = tgid * 256u + tid; i < p.vocab; i += stride) {
+        ushort r = __ldg(logits + i);
+        if (!(((r & 0x7F80u) == 0x7F80u) && ((r & 0x007Fu) != 0u))) {
+            uint k = bf16_bits_to_order_key(r);
+            if (k > local_max) local_max = k;
+        }
+    }
+    __shared__ uint sg_max[8];
+    for (int off = 16; off > 0; off >>= 1) {
+        uint o = __shfl_down_sync(0xffffffffu, local_max, off);
+        if (o > local_max) local_max = o;
+    }
+    if (lane == 0u) sg_max[sg] = local_max;
+    __syncthreads();
+    if (sg == 0u) {
+        uint v = (lane < 8u) ? sg_max[lane] : 0u;
+        for (int off = 4; off > 0; off >>= 1) {
+            uint o = __shfl_down_sync(0xffffffffu, v, off);
+            if (o > v) v = o;
+        }
+        if (lane == 0u && v > 0u) {
+            atomicMax(hist + 65536, v);
+        }
+    }
+}
+
+TENSA_KERNEL gemma_hist_count(
+    TENSA_GRID_PARAM,
+    const ushort* __restrict__ logits,
+    uint* __restrict__ hist,
+    GemmaSampleParams p
+) {
+    uint base = thread_position_in_grid().x * 4u;
+    if (base >= p.vocab) return;
+    uint max_key = hist[65536];
+    uint cutoff = compute_hist_cutoff_key(max_key, p.softcap, p.inv_temp);
+    uint end = (base + 4u < p.vocab) ? (base + 4u) : p.vocab;
+    for (uint idx = base; idx < end; ++idx) {
+        ushort raw = __ldg(logits + idx);
+        if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
+        uint k = bf16_bits_to_order_key(raw);
+        if (k >= cutoff) atomicAdd(hist + k, 1u);
+    }
+}
+
+TENSA_KERNEL gemma_hist_sample(
+    TENSA_GRID_PARAM,
+    const ushort* __restrict__ logits,
+    const uint* __restrict__ hist,
+    uint* __restrict__ out_token,
+    GemmaSampleParams p
+) {
+    __shared__ uint block_sum[256];
+    __shared__ uint chosen_bin;
+    __shared__ uint rank_in_bin;
+    __shared__ uint chunk_counts[256];
+    uint tid = threadIdx.x;
+
+    uint bsum = 0u;
+    uint base_bin = tid * 256u;
+    for (uint i = 0u; i < 256u; ++i) {
+        bsum += hist[base_bin + i];
+    }
+    block_sum[tid] = bsum;
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint k_limit = (p.top_k == 0u || p.top_k > p.vocab) ? p.vocab : p.top_k;
+        uint max_bin = 0u;
+        bool has_any = false;
+        uint k_bin = 0u;
+        uint k_bin_take = 0u;
+        uint acc_k = 0u;
+
+        for (int blk = 255; blk >= 0; --blk) {
+            uint bs = block_sum[blk];
+            if (bs == 0u) continue;
+            uint hi = static_cast<uint>(blk) * 256u + 255u;
+            uint lo = static_cast<uint>(blk) * 256u;
+            for (int b = static_cast<int>(hi); b >= static_cast<int>(lo); --b) {
+                uint c = hist[static_cast<uint>(b)];
+                if (c == 0u) continue;
+                if (!has_any) {
+                    max_bin = static_cast<uint>(b);
+                    has_any = true;
+                }
+                uint remain = k_limit - acc_k;
+                if (c >= remain) {
+                    k_bin = static_cast<uint>(b);
+                    k_bin_take = remain;
+                    acc_k = k_limit;
+                    blk = -1;
+                    break;
+                }
+                acc_k += c;
+                k_bin = static_cast<uint>(b);
+                k_bin_take = c;
+            }
+        }
+
+        if (!has_any) {
+            chosen_bin = 0u;
+            rank_in_bin = 0u;
+        } else {
+            float max_sc = apply_softcap_f32(order_key_to_bf16_f32(max_bin), p.softcap);
+            if (!isfinite(max_sc)) {
+                uint take = (max_bin == k_bin) ? k_bin_take : hist[max_bin];
+                uint r = static_cast<uint>(floorf(fminf(fmaxf(p.draw, 0.0f), 0.9999999f) * float(max(take, 1u))));
+                chosen_bin = max_bin;
+                rank_in_bin = (take > 0u) ? min(r, take - 1u) : 0u;
+            } else {
+            float total_w = 0.0f;
+            for (int blk = static_cast<int>(max_bin >> 8); blk >= static_cast<int>(k_bin >> 8); --blk) {
+                if (block_sum[blk] == 0u) continue;
+                uint hi = min(max_bin, static_cast<uint>(blk) * 256u + 255u);
+                uint lo = max(k_bin, static_cast<uint>(blk) * 256u);
+                for (int b = static_cast<int>(hi); b >= static_cast<int>(lo); --b) {
+                    uint c = hist[static_cast<uint>(b)];
+                    if (c == 0u) continue;
+                    uint take = (static_cast<uint>(b) == k_bin) ? k_bin_take : c;
+                    float sc = apply_softcap_f32(order_key_to_bf16_f32(static_cast<uint>(b)), p.softcap);
+                    float w = expf((sc - max_sc) * p.inv_temp);
+                    total_w += w * float(take);
+                }
+            }
+
+            float p_cut = fminf(fmaxf(p.top_p, 0.0f), 1.0f);
+            float nucleus_target = (p_cut > 0.0f && p_cut < 1.0f) ? (total_w * p_cut) : total_w;
+            float eff_w = 0.0f;
+            uint p_bin = k_bin;
+            uint p_bin_take = k_bin_take;
+            for (int blk = static_cast<int>(max_bin >> 8); blk >= static_cast<int>(k_bin >> 8); --blk) {
+                if (block_sum[blk] == 0u) continue;
+                uint hi = min(max_bin, static_cast<uint>(blk) * 256u + 255u);
+                uint lo = max(k_bin, static_cast<uint>(blk) * 256u);
+                for (int b = static_cast<int>(hi); b >= static_cast<int>(lo); --b) {
+                    uint c = hist[static_cast<uint>(b)];
+                    if (c == 0u) continue;
+                    uint take = (static_cast<uint>(b) == k_bin) ? k_bin_take : c;
+                    float sc = apply_softcap_f32(order_key_to_bf16_f32(static_cast<uint>(b)), p.softcap);
+                    float w = expf((sc - max_sc) * p.inv_temp);
+                    float bw = w * float(take);
+                    if (eff_w + bw >= nucleus_target) {
+                        float need = fmaxf(nucleus_target - eff_w, 0.0f);
+                        uint need_cnt = (w > 0.0f) ? static_cast<uint>(ceilf(need / w)) : 1u;
+                        need_cnt = min(max(need_cnt, 1u), take);
+                        eff_w += w * float(need_cnt);
+                        p_bin = static_cast<uint>(b);
+                        p_bin_take = need_cnt;
+                        blk = -1;
+                        break;
+                    }
+                    eff_w += bw;
+                    p_bin = static_cast<uint>(b);
+                    p_bin_take = take;
+                }
+            }
+
+            float target = fminf(fmaxf(p.draw, 0.0f), 0.9999999f) * eff_w;
+            float run_w = 0.0f;
+            chosen_bin = max_bin;
+            rank_in_bin = 0u;
+            for (int blk = static_cast<int>(max_bin >> 8); blk >= static_cast<int>(p_bin >> 8); --blk) {
+                if (block_sum[blk] == 0u) continue;
+                uint hi = min(max_bin, static_cast<uint>(blk) * 256u + 255u);
+                uint lo = max(p_bin, static_cast<uint>(blk) * 256u);
+                for (int b = static_cast<int>(hi); b >= static_cast<int>(lo); --b) {
+                    uint c = hist[static_cast<uint>(b)];
+                    if (c == 0u) continue;
+                    uint take = (static_cast<uint>(b) == p_bin) ? p_bin_take : c;
+                    float sc = apply_softcap_f32(order_key_to_bf16_f32(static_cast<uint>(b)), p.softcap);
+                    float w = expf((sc - max_sc) * p.inv_temp);
+                    float bw = w * float(take);
+                    if (run_w + bw > target || static_cast<uint>(b) == p_bin) {
+                        uint r = (w > 0.0f) ? static_cast<uint>(floorf(fmaxf(target - run_w, 0.0f) / w)) : 0u;
+                        chosen_bin = static_cast<uint>(b);
+                        rank_in_bin = min(r, take - 1u);
+                        blk = -1;
+                        break;
+                    }
+                    run_w += bw;
+                }
+            }
+            }
+        }
+    }
+    __syncthreads();
+
+    uint target_bin = chosen_bin;
+    uint target_rank = rank_in_bin;
+    uint chunk = (p.vocab + 255u) / 256u;
+    uint start = tid * chunk;
+    uint end = min(start + chunk, p.vocab);
+
+    uint local_cnt = 0u;
+    for (uint idx = start; idx < end; ++idx) {
+        ushort raw = __ldg(logits + idx);
+        if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
+        if (bf16_bits_to_order_key(raw) == target_bin) {
+            local_cnt += 1u;
+        }
+    }
+    chunk_counts[tid] = local_cnt;
+    __syncthreads();
+
+    uint before = 0u;
+    for (uint i = 0u; i < tid; ++i) {
+        before += chunk_counts[i];
+    }
+    if (target_rank >= before && target_rank < before + local_cnt) {
+        uint seen = before;
+        for (uint idx = start; idx < end; ++idx) {
+            ushort raw = __ldg(logits + idx);
+            if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
+            if (bf16_bits_to_order_key(raw) == target_bin) {
+                if (seen == target_rank) {
+                    out_token[0] = idx;
+                    return;
+                }
+                seen += 1u;
+            }
+        }
+    } else if (tid == 0u && before + local_cnt == 0u) {
+        uint total = 0u;
+        for (uint i = 0u; i < 256u; ++i) total += chunk_counts[i];
+        if (total == 0u) out_token[0] = 0u;
+    }
+}
