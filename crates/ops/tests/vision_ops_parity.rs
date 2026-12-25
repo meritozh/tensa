@@ -1,16 +1,32 @@
 //! Numerical parity tests for [`tensa_ops::SharedVisionOps`].
 #![forbid(unsafe_code)]
 
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-mod metal_vision_parity {
+#[cfg(any(all(target_os = "macos", not(feature = "cuda")), feature = "cuda"))]
+mod gpu_vision_parity {
     use std::sync::Arc;
 
     use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, Result};
-    use tensa_metal::MetalContext;
+    #[cfg(feature = "cuda")]
+    use tensa_cuda::CudaContext as TestBackend;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    use tensa_metal::MetalContext as TestBackend;
     use tensa_ops::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
 
-    fn load_ops() -> Result<(Arc<MetalContext>, SharedVisionOps<MetalContext>)> {
-        let dev = Arc::new(MetalContext::new()?);
+    #[cfg(feature = "cuda")]
+    const GEMM_TOL: f32 = 2e-2;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    const GEMM_TOL: f32 = 1e-4;
+
+    #[cfg(feature = "cuda")]
+    const SDPA_TOL: f32 = 5e-3;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    const SDPA_TOL: f32 = 1e-5;
+
+    fn load_ops() -> Result<(Arc<TestBackend>, SharedVisionOps<TestBackend>)> {
+        #[cfg(feature = "cuda")]
+        let dev = Arc::new(TestBackend::with_ordinal(0)?);
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let dev = Arc::new(TestBackend::new()?);
         let ops = dev.load_vision_ops()?;
         Ok((dev, ops))
     }
@@ -28,12 +44,12 @@ mod metal_vision_parity {
             .collect()
     }
 
-    fn upload_f32(dev: &MetalContext, data: &[f32]) -> Result<<MetalContext as Backend>::Buffer> {
+    fn upload_f32(dev: &TestBackend, data: &[f32]) -> Result<<TestBackend as Backend>::Buffer> {
         let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         dev.device_buffer_from_slice(&bytes)
     }
 
-    fn download_f32(buf: &<MetalContext as Backend>::Buffer, len: usize) -> Result<Vec<f32>> {
+    fn download_f32(buf: &<TestBackend as Backend>::Buffer, len: usize) -> Result<Vec<f32>> {
         let raw = buf.as_bytes()?;
         Ok(raw[..len * 4]
             .as_chunks::<4>()
@@ -147,7 +163,10 @@ mod metal_vision_parity {
                 }
             }
             let err = max_abs_err(&got, &expected);
-            assert!(err < 1e-4, "conv2d (kh={kh}, sh={sh}) max_abs_err={err}");
+            assert!(
+                err < GEMM_TOL,
+                "conv2d (kh={kh}, sh={sh}) max_abs_err={err}"
+            );
         }
         Ok(())
     }
@@ -233,7 +252,7 @@ mod metal_vision_parity {
             }
         }
         let err = max_abs_err(&got, &expected);
-        assert!(err < 1e-4, "deform_conv2d max_abs_err={err}");
+        assert!(err < GEMM_TOL, "deform_conv2d max_abs_err={err}");
         Ok(())
     }
 
@@ -391,7 +410,7 @@ mod metal_vision_parity {
             }
         }
         let err_sdpa = max_abs_err(&got_o, &exp_o);
-        assert!(err_sdpa < 1e-5, "mha_sdpa max_abs_err={err_sdpa}");
+        assert!(err_sdpa < SDPA_TOL, "mha_sdpa max_abs_err={err_sdpa}");
 
         // Large-tile FlashAttention-2 path (`head_dim=128`, non-multiple-of-16/32 tails)
         let (b2, h2, lq2, lk2, d2) = (2, 1, 73, 89, 128);
@@ -447,7 +466,121 @@ mod metal_vision_parity {
             }
         }
         let err_fa2 = max_abs_err(&got_o2, &exp_o2);
-        assert!(err_fa2 < 1e-5, "mha_sdpa_fa2 max_abs_err={err_fa2}");
+        assert!(err_fa2 < SDPA_TOL, "mha_sdpa_fa2 max_abs_err={err_fa2}");
+
+        // Wider-head FlashAttention-2 path (`head_dim=256`, non-multiple-of-8/16 tails)
+        let (b3, h3, lq3, lk3, d3) = (1, 1, 29, 37, 256);
+        let q3 = pseudo_f32(b3 * lq3 * h3 * d3, 811, 0.25);
+        let k3 = pseudo_f32(b3 * lk3 * h3 * d3, 812, 0.25);
+        let v3 = pseudo_f32(b3 * lk3 * h3 * d3, 813, 0.25);
+        let q3_buf = upload_f32(&dev, &q3)?;
+        let k3_buf = upload_f32(&dev, &k3)?;
+        let v3_buf = upload_f32(&dev, &v3)?;
+        let o3_buf = dev.alloc_buffer(q3.len() * 4, Placement::Host)?;
+        let scale3 = 1.0_f32 / (d3 as f32).sqrt();
+        let mut batch = dev.begin_batch()?;
+        ops.mha_sdpa_f32(
+            &mut batch,
+            q3_buf.view(),
+            k3_buf.view(),
+            v3_buf.view(),
+            o3_buf.view(),
+            b3,
+            h3,
+            lq3,
+            lk3,
+            d3,
+            scale3,
+        )?;
+        batch.commit_and_wait()?;
+        let got_o3 = download_f32(&o3_buf, q3.len())?;
+        let mut exp_o3 = vec![0.0_f32; q3.len()];
+        for qi in 0..lq3 {
+            let q_off = qi * d3;
+            let mut scores = Vec::with_capacity(lk3);
+            let mut max_s = f64::NEG_INFINITY;
+            for ki in 0..lk3 {
+                let k_off = ki * d3;
+                let mut dot = 0.0_f64;
+                for di in 0..d3 {
+                    dot += f64::from(q3[q_off + di]) * f64::from(k3[k_off + di]);
+                }
+                let s = dot * f64::from(scale3);
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let denom: f64 = scores.iter().map(|&s| (s - max_s).exp()).sum();
+            for di in 0..d3 {
+                let mut acc = 0.0_f64;
+                for (ki, &s) in scores.iter().enumerate() {
+                    let v_off = ki * d3;
+                    acc += ((s - max_s).exp() / denom) * f64::from(v3[v_off + di]);
+                }
+                exp_o3[q_off + di] = acc as f32;
+            }
+        }
+        let err_fa2_d256 = max_abs_err(&got_o3, &exp_o3);
+        assert!(
+            err_fa2_d256 < SDPA_TOL,
+            "mha_sdpa_fa2_d256 max_abs_err={err_fa2_d256}"
+        );
+
+        // 512-dim head exercising multi-chunk (`tgid.x in {0, 1}`) NAX / Tensor Core FA2
+        let (b4, h4, lq4, lk4, d4) = (1, 1, 19, 37, 512);
+        let q4 = pseudo_f32(b4 * lq4 * h4 * d4, 911, 0.2);
+        let k4 = pseudo_f32(b4 * lk4 * h4 * d4, 912, 0.2);
+        let v4 = pseudo_f32(b4 * lk4 * h4 * d4, 913, 0.2);
+        let q4_buf = upload_f32(&dev, &q4)?;
+        let k4_buf = upload_f32(&dev, &k4)?;
+        let v4_buf = upload_f32(&dev, &v4)?;
+        let o4_buf = dev.alloc_buffer(q4.len() * 4, Placement::Host)?;
+        let scale4 = 1.0_f32 / (d4 as f32).sqrt();
+        let mut batch = dev.begin_batch()?;
+        ops.mha_sdpa_f32(
+            &mut batch,
+            q4_buf.view(),
+            k4_buf.view(),
+            v4_buf.view(),
+            o4_buf.view(),
+            b4,
+            h4,
+            lq4,
+            lk4,
+            d4,
+            scale4,
+        )?;
+        batch.commit_and_wait()?;
+        let got_o4 = download_f32(&o4_buf, q4.len())?;
+        let mut exp_o4 = vec![0.0_f32; q4.len()];
+        for qi in 0..lq4 {
+            let q_off = qi * d4;
+            let mut scores = Vec::with_capacity(lk4);
+            let mut max_s = f64::NEG_INFINITY;
+            for ki in 0..lk4 {
+                let k_off = ki * d4;
+                let mut dot = 0.0_f64;
+                for di in 0..d4 {
+                    dot += f64::from(q4[q_off + di]) * f64::from(k4[k_off + di]);
+                }
+                let s = dot * f64::from(scale4);
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let denom: f64 = scores.iter().map(|&s| (s - max_s).exp()).sum();
+            for di in 0..d4 {
+                let mut acc = 0.0_f64;
+                for (ki, &s) in scores.iter().enumerate() {
+                    let v_off = ki * d4;
+                    acc += ((s - max_s).exp() / denom) * f64::from(v4[v_off + di]);
+                }
+                exp_o4[q_off + di] = acc as f32;
+            }
+        }
+        let err_fa2_d512 = max_abs_err(&got_o4, &exp_o4);
+        assert!(
+            err_fa2_d512 < SDPA_TOL,
+            "mha_sdpa_fa2_d512 max_abs_err={err_fa2_d512}"
+        );
         Ok(())
     }
 

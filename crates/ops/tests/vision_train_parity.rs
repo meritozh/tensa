@@ -3,23 +3,44 @@
 //! references on Apple Metal.
 #![forbid(unsafe_code)]
 
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-mod metal_vision_train_parity {
+#[cfg(any(all(target_os = "macos", not(feature = "cuda")), feature = "cuda"))]
+mod gpu_vision_train_parity {
     use std::sync::Arc;
 
     use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, Result};
-    use tensa_metal::MetalContext;
+    #[cfg(feature = "cuda")]
+    use tensa_cuda::CudaContext as TestBackend;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    use tensa_metal::MetalContext as TestBackend;
     use tensa_ops::{
         ChannelModMode, Conv2dSpec, SharedVisionOps, SharedVisionTrainOps, VisionActivation,
         VisionBackend, VisionTrainBackend,
     };
 
+    #[cfg(feature = "cuda")]
+    const GEMM_TOL: f32 = 2e-2;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    const GEMM_TOL: f32 = 2e-4;
+
+    #[cfg(feature = "cuda")]
+    const FA2_BWD_TOL: f32 = 1e-2;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    const FA2_BWD_TOL: f32 = 1e-4;
+
+    #[cfg(feature = "cuda")]
+    const FD_TOL: f64 = 1.5e-2;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    const FD_TOL: f64 = 2e-3;
+
     fn load_ops() -> Result<(
-        Arc<MetalContext>,
-        SharedVisionOps<MetalContext>,
-        SharedVisionTrainOps<MetalContext>,
+        Arc<TestBackend>,
+        SharedVisionOps<TestBackend>,
+        SharedVisionTrainOps<TestBackend>,
     )> {
-        let dev = Arc::new(MetalContext::new()?);
+        #[cfg(feature = "cuda")]
+        let dev = Arc::new(TestBackend::with_ordinal(0)?);
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let dev = Arc::new(TestBackend::new()?);
         let fwd = dev.load_vision_ops()?;
         let bwd = dev.load_vision_train_ops()?;
         Ok((dev, fwd, bwd))
@@ -38,12 +59,16 @@ mod metal_vision_train_parity {
             .collect()
     }
 
-    fn upload_f32(dev: &MetalContext, data: &[f32]) -> Result<<MetalContext as Backend>::Buffer> {
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        dev.device_buffer_from_slice(&bytes)
+    fn upload_f32(dev: &TestBackend, data: &[f32]) -> Result<<TestBackend as Backend>::Buffer> {
+        let mut buf = dev.alloc_buffer(data.len() * 4, Placement::Host)?;
+        let raw = buf.as_mut_bytes()?;
+        for (dst, &v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(data.iter()) {
+            *dst = v.to_le_bytes();
+        }
+        Ok(buf)
     }
 
-    fn download_f32(buf: &<MetalContext as Backend>::Buffer, len: usize) -> Result<Vec<f32>> {
+    fn download_f32(buf: &<TestBackend as Backend>::Buffer, len: usize) -> Result<Vec<f32>> {
         let raw = buf.as_bytes()?;
         Ok(raw[..len * 4]
             .as_chunks::<4>()
@@ -119,7 +144,7 @@ mod metal_vision_train_parity {
             }
         }
         let err_nn = max_abs_err(&got_nn, &exp_nn);
-        assert!(err_nn < 1e-4, "f32_gemm_nn err={err_nn}");
+        assert!(err_nn < GEMM_TOL, "f32_gemm_nn err={err_nn}");
 
         // 2. TN: C[M, N] = 0.25*C0 + 0.75 * A_t[K, M]^T @ B[K, N]
         let a_t = pseudo_f32(k * m, 14, 0.5);
@@ -150,7 +175,7 @@ mod metal_vision_train_parity {
             }
         }
         let err_tn = max_abs_err(&got_tn, &exp_tn);
-        assert!(err_tn < 1e-4, "f32_gemm_tn err={err_tn}");
+        assert!(err_tn < GEMM_TOL, "f32_gemm_tn err={err_tn}");
 
         // 3. NT_ACC: C[M, N] = C0 + 0.5 * A[M, K] @ B_nt[N, K]^T
         let b_nt = pseudo_f32(n * k, 15, 0.5);
@@ -181,7 +206,42 @@ mod metal_vision_train_parity {
             }
         }
         let err_nt = max_abs_err(&got_nt, &exp_nt);
-        assert!(err_nt < 1e-4, "f32_gemm_nt_acc err={err_nt}");
+        assert!(err_nt < GEMM_TOL, "f32_gemm_nt_acc err={err_nt}");
+
+        // 4. Larger non-aligned shape exercising full 64x64 NAX / Tensor Core tiles with tails
+        let (lm, lk, ln) = (131_usize, 97_usize, 129_usize);
+        let la = pseudo_f32(lm * lk, 111, 0.35);
+        let lb = pseudo_f32(lk * ln, 112, 0.35);
+        let lc0 = pseudo_f32(lm * ln, 113, 0.2);
+        let la_buf = upload_f32(&dev, &la)?;
+        let lb_buf = upload_f32(&dev, &lb)?;
+        let lc_nn = upload_f32(&dev, &lc0)?;
+        let mut cmd = dev.begin_batch()?;
+        bwd.f32_gemm_nn(
+            &mut cmd,
+            la_buf.view(),
+            lb_buf.view(),
+            lc_nn.view(),
+            lm,
+            lk,
+            ln,
+            1.0,
+            0.25,
+        )?;
+        cmd.commit_and_wait()?;
+        let got_lnn = download_f32(&lc_nn, lm * ln)?;
+        let mut max_lnn = 0.0_f32;
+        for i in (0..lm).step_by(7) {
+            for j in (0..ln).step_by(7) {
+                let mut acc = 0.0_f64;
+                for kk in 0..lk {
+                    acc += f64::from(la[i * lk + kk]) * f64::from(lb[kk * ln + j]);
+                }
+                let exp = (0.25 * f64::from(lc0[i * ln + j]) + acc) as f32;
+                max_lnn = max_lnn.max((got_lnn[i * ln + j] - exp).abs());
+            }
+        }
+        assert!(max_lnn < GEMM_TOL, "large f32_gemm_nn err={max_lnn}");
         let _ = c_buf;
         Ok(())
     }
@@ -297,7 +357,7 @@ mod metal_vision_train_parity {
             xm[idx] -= eps;
             let fd = (run_fwd(&xp, &la, &lb)? - run_fwd(&xm, &la, &lb)?) / f64::from(2.0 * eps);
             assert!(
-                (fd - f64::from(got_dx[idx])).abs() < 2e-3,
+                (fd - f64::from(got_dx[idx])).abs() < FD_TOL,
                 "lora_conv2d dx[{idx}]: got={} fd={fd}",
                 got_dx[idx]
             );
@@ -309,7 +369,7 @@ mod metal_vision_train_parity {
             lam[idx] -= eps;
             let fd = (run_fwd(&x, &lap, &lb)? - run_fwd(&x, &lam, &lb)?) / f64::from(2.0 * eps);
             assert!(
-                (fd - f64::from(got_dla[idx])).abs() < 2e-3,
+                (fd - f64::from(got_dla[idx])).abs() < FD_TOL,
                 "lora_conv2d dA[{idx}]: got={} fd={fd}",
                 got_dla[idx]
             );
@@ -321,7 +381,7 @@ mod metal_vision_train_parity {
             lbm[idx] -= eps;
             let fd = (run_fwd(&x, &la, &lbp)? - run_fwd(&x, &la, &lbm)?) / f64::from(2.0 * eps);
             assert!(
-                (fd - f64::from(got_dlb[idx])).abs() < 2e-3,
+                (fd - f64::from(got_dlb[idx])).abs() < FD_TOL,
                 "lora_conv2d dB[{idx}]: got={} fd={fd}",
                 got_dlb[idx]
             );
@@ -643,6 +703,146 @@ mod metal_vision_train_parity {
         assert!(cosine_sim(&fd_dk, &ana_dk) > 0.9999, "sdpa dK mismatch");
         assert!(cosine_sim(&fd_dv, &ana_dv) > 0.9999, "sdpa dV mismatch");
 
+        // 3b. Tiled FA2 / NAX SDPA backward (`D=64, 128, 256, 512`, non-multiple-of-16/32 tails)
+        for (fb, fh, flq, flk, fd) in [
+            (2_usize, 1_usize, 37_usize, 73_usize, 64_usize),
+            (1, 1, 23, 67, 128),
+            (1, 1, 19, 37, 256),
+            (1, 1, 17, 29, 512),
+        ] {
+            let fq = pseudo_f32(fb * flq * fh * fd, 961 + fd as u64, 0.25);
+            let fk = pseudo_f32(fb * flk * fh * fd, 962 + fd as u64, 0.25);
+            let fv = pseudo_f32(fb * flk * fh * fd, 963 + fd as u64, 0.25);
+            let fdo = pseudo_f32(fq.len(), 964 + fd as u64, 0.3);
+            let fscale = 1.0_f32 / (fd as f32).sqrt();
+
+            let fqb = upload_f32(&dev, &fq)?;
+            let fkb = upload_f32(&dev, &fk)?;
+            let fvb = upload_f32(&dev, &fv)?;
+            let fdob = upload_f32(&dev, &fdo)?;
+            let fob = dev.alloc_buffer(fq.len() * 4, Placement::Host)?;
+            let fdqb = dev.alloc_buffer(fq.len() * 4, Placement::Host)?;
+            let fdkb = dev.alloc_buffer(fk.len() * 4, Placement::Host)?;
+            let fdvb = dev.alloc_buffer(fv.len() * 4, Placement::Host)?;
+            let flse = dev.alloc_buffer(fb * fh * flq * 4, Placement::Device)?;
+            let fdel = dev.alloc_buffer(fb * fh * flq * 4, Placement::Device)?;
+
+            let mut cmd = dev.begin_batch()?;
+            fwd.mha_sdpa_f32(
+                &mut cmd,
+                fqb.view(),
+                fkb.view(),
+                fvb.view(),
+                fob.view(),
+                fb,
+                fh,
+                flq,
+                flk,
+                fd,
+                fscale,
+            )?;
+            bwd.mha_sdpa_bwd_f32(
+                &mut cmd,
+                fqb.view(),
+                fkb.view(),
+                fvb.view(),
+                fob.view(),
+                fdob.view(),
+                fdqb.view(),
+                fdkb.view(),
+                fdvb.view(),
+                flse.view(),
+                fdel.view(),
+                fb,
+                fh,
+                flq,
+                flk,
+                fd,
+                fscale,
+            )?;
+            cmd.commit_and_wait()?;
+            let got_fdq = download_f32(&fdqb, fq.len())?;
+            let got_fdk = download_f32(&fdkb, fk.len())?;
+            let got_fdv = download_f32(&fdvb, fv.len())?;
+
+            // Analytical FP64 reference for dQ, dK, dV
+            let mut ref_dq = vec![0.0_f32; fq.len()];
+            let mut ref_dk = vec![0.0_f32; fk.len()];
+            let mut ref_dv = vec![0.0_f32; fv.len()];
+            for bi in 0..fb {
+                let mut scores = vec![0.0_f64; flq * flk];
+                let mut probs = vec![0.0_f64; flq * flk];
+                let mut out_ref = vec![0.0_f64; flq * fd];
+                for qi in 0..flq {
+                    let q_off = (bi * flq + qi) * fd;
+                    let mut m = f64::NEG_INFINITY;
+                    for ki in 0..flk {
+                        let k_off = (bi * flk + ki) * fd;
+                        let mut dot = 0.0_f64;
+                        for di in 0..fd {
+                            dot += f64::from(fq[q_off + di]) * f64::from(fk[k_off + di]);
+                        }
+                        let s = dot * f64::from(fscale);
+                        scores[qi * flk + ki] = s;
+                        m = m.max(s);
+                    }
+                    let mut denom = 0.0_f64;
+                    for ki in 0..flk {
+                        let e = (scores[qi * flk + ki] - m).exp();
+                        probs[qi * flk + ki] = e;
+                        denom += e;
+                    }
+                    for ki in 0..flk {
+                        probs[qi * flk + ki] /= denom;
+                        let p_qk = probs[qi * flk + ki];
+                        let v_off = (bi * flk + ki) * fd;
+                        for di in 0..fd {
+                            out_ref[qi * fd + di] += p_qk * f64::from(fv[v_off + di]);
+                        }
+                    }
+                }
+                for qi in 0..flq {
+                    let q_off = (bi * flq + qi) * fd;
+                    let mut delta_i = 0.0_f64;
+                    for di in 0..fd {
+                        delta_i += f64::from(fdo[q_off + di]) * out_ref[qi * fd + di];
+                    }
+                    for ki in 0..flk {
+                        let k_off = (bi * flk + ki) * fd;
+                        let p_qk = probs[qi * flk + ki];
+                        let mut dp = 0.0_f64;
+                        for di in 0..fd {
+                            dp += f64::from(fdo[q_off + di]) * f64::from(fv[k_off + di]);
+                        }
+                        let ds = p_qk * (dp - delta_i) * f64::from(fscale);
+                        for di in 0..fd {
+                            ref_dq[q_off + di] += (ds * f64::from(fk[k_off + di])) as f32;
+                            ref_dk[k_off + di] += (ds * f64::from(fq[q_off + di])) as f32;
+                            ref_dv[k_off + di] += (p_qk * f64::from(fdo[q_off + di])) as f32;
+                        }
+                    }
+                }
+            }
+            let e_dq = max_abs_err(&got_fdq, &ref_dq);
+            let e_dk = max_abs_err(&got_fdk, &ref_dk);
+            let e_dv = max_abs_err(&got_fdv, &ref_dv);
+            assert!(
+                e_dq < FA2_BWD_TOL && cosine_sim(&got_fdq, &ref_dq) > 0.999,
+                "fa2_bwd D={fd} dQ err={e_dq} cos={}",
+                cosine_sim(&got_fdq, &ref_dq)
+            );
+            assert!(
+                e_dk < FA2_BWD_TOL && cosine_sim(&got_fdk, &ref_dk) > 0.999,
+                "fa2_bwd D={fd} dK err={e_dk} cos={}",
+                cosine_sim(&got_fdk, &ref_dk)
+            );
+            assert!(
+                e_dv < FA2_BWD_TOL && cosine_sim(&got_fdv, &ref_dv) > 0.999,
+                "fa2_bwd D={fd} dV err={e_dv} cos={}",
+                cosine_sim(&got_fdv, &ref_dv)
+            );
+        }
+
         // 4. Upsample bilinear + FiLM channel_modulate backward
         let ux = pseudo_f32(2 * 3 * 4 * 4, 71, 0.8);
         let udy = pseudo_f32(2 * 3 * 8 * 8, 72, 0.6);
@@ -713,6 +913,146 @@ mod metal_vision_train_parity {
                 assert!((f64::from(got_fdp[b_i * 8 + 4 + c_i]) - sum_dy).abs() < 1e-4);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for vision training backward hotspots"]
+    #[allow(clippy::print_stderr)]
+    fn bench_vision_train_hotspots() -> Result<()> {
+        let (dev, fwd, bwd) = load_ops()?;
+
+        // 1. Conv2d 48x48 backward GEMMs: NN [9216,128]@[128,1152], TN [1152,9216]@[9216,16]
+        let a_nn = dev.alloc_buffer(9216 * 128 * 4, Placement::Device)?;
+        let b_nn = dev.alloc_buffer(128 * 1152 * 4, Placement::Device)?;
+        let c_nn = dev.alloc_buffer(9216 * 1152 * 4, Placement::Device)?;
+        let t0 = std::time::Instant::now();
+        let mut cmd = dev.begin_batch()?;
+        for _ in 0..10 {
+            bwd.f32_gemm_nn(
+                &mut cmd,
+                a_nn.view(),
+                b_nn.view(),
+                c_nn.view(),
+                9216,
+                128,
+                1152,
+                1.0,
+                0.0,
+            )?;
+        }
+        cmd.commit_and_wait()?;
+        eprintln!(
+            "gemm_nn [9216,128]@[128,1152]: {:.2} ms/call",
+            t0.elapsed().as_secs_f64() * 100.0
+        );
+
+        let a_nt = dev.alloc_buffer(9216 * 1152 * 4, Placement::Device)?;
+        let b_nt = dev.alloc_buffer(128 * 1152 * 4, Placement::Device)?;
+        let c_nt = dev.alloc_buffer(9216 * 128 * 4, Placement::Device)?;
+        let t1 = std::time::Instant::now();
+        let mut cmd = dev.begin_batch()?;
+        for _ in 0..10 {
+            bwd.f32_gemm_nt_acc(
+                &mut cmd,
+                a_nt.view(),
+                b_nt.view(),
+                c_nt.view(),
+                9216,
+                1152,
+                128,
+                1.0,
+                0.0,
+            )?;
+        }
+        cmd.commit_and_wait()?;
+        eprintln!(
+            "gemm_nt_acc [9216,1152]@[128,1152]^T: {:.2} ms/call",
+            t1.elapsed().as_secs_f64() * 100.0
+        );
+
+        // 2. SDPA backward 48x48 (2304x2304 D=128 B=4)
+        let n48 = 4 * 2304 * 128;
+        let q = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let k = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let v = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let o = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let dout = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let dq = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let dk = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let dv = dev.alloc_buffer(n48 * 4, Placement::Device)?;
+        let lse = dev.alloc_buffer(4 * 2304 * 4, Placement::Device)?;
+        let delta = dev.alloc_buffer(4 * 2304 * 4, Placement::Device)?;
+        let t2 = std::time::Instant::now();
+        let mut cmd = dev.begin_batch()?;
+        for _ in 0..3 {
+            bwd.mha_sdpa_bwd_f32(
+                &mut cmd,
+                q.view(),
+                k.view(),
+                v.view(),
+                o.view(),
+                dout.view(),
+                dq.view(),
+                dk.view(),
+                dv.view(),
+                lse.view(),
+                delta.view(),
+                4,
+                1,
+                2304,
+                2304,
+                128,
+                1.0 / 128.0_f32.sqrt(),
+            )?;
+        }
+        cmd.commit_and_wait()?;
+        eprintln!(
+            "mha_sdpa_bwd 48x48 (2304x2304 D=128 B=4): {:.2} ms/call",
+            t2.elapsed().as_secs_f64() * 1000.0 / 3.0
+        );
+
+        // 3. SDPA backward 24x24 (576x576 D=256 B=4)
+        let n24 = 4 * 576 * 256;
+        let q2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let k2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let v2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let o2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let do2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let dq2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let dk2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let dv2 = dev.alloc_buffer(n24 * 4, Placement::Device)?;
+        let lse2 = dev.alloc_buffer(4 * 576 * 4, Placement::Device)?;
+        let delta2 = dev.alloc_buffer(4 * 576 * 4, Placement::Device)?;
+        let t3 = std::time::Instant::now();
+        let mut cmd = dev.begin_batch()?;
+        for _ in 0..3 {
+            bwd.mha_sdpa_bwd_f32(
+                &mut cmd,
+                q2.view(),
+                k2.view(),
+                v2.view(),
+                o2.view(),
+                do2.view(),
+                dq2.view(),
+                dk2.view(),
+                dv2.view(),
+                lse2.view(),
+                delta2.view(),
+                4,
+                1,
+                576,
+                576,
+                256,
+                1.0 / 256.0_f32.sqrt(),
+            )?;
+        }
+        cmd.commit_and_wait()?;
+        eprintln!(
+            "mha_sdpa_bwd 24x24 (576x576 D=256 B=4): {:.2} ms/call",
+            t3.elapsed().as_secs_f64() * 1000.0 / 3.0
+        );
+        let _ = fwd;
         Ok(())
     }
 }

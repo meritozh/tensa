@@ -5221,7 +5221,7 @@ version = "0.8.0"
 
 [[package]]
 name = "tensa-ops"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "half",
  "serde",

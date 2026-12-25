@@ -1110,42 +1110,6 @@ TENSA_KERNEL bf16_gemv_nn_smallk_vec4(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 
-#if __CUDA_ARCH__ < 800
-// Block-level exact power-of-2 exponent scaler for SM75 FP16 Tensor Core backward GEMMs:
-// shifts small BF16 gradients (e.g. 1e-5 in GRPO layer-0 backward, which would otherwise fall
-// into FP16 subnormals < 6.1e-5) into FP16 normal range (~[2^0, 2^10]) with zero mantissa
-// rounding error, giving Turing FP16 Tensor Cores full BF16 dynamic range + 10-bit precision.
-__device__ __forceinline__ void tensa_sm75_pow2_scale(
-    float tile_max,
-    float& scale,
-    float& inv_scale
-) {
-    if (tile_max <= 0.0f || !isfinite(tile_max)) {
-        scale = 1.0f;
-        inv_scale = 1.0f;
-        return;
-    }
-    int exp_v = static_cast<int>((__float_as_uint(tile_max) >> 23) & 0xffu) - 127;
-    int shift = 6 - exp_v;
-    shift = max(-60, min(60, shift));
-    scale = __uint_as_float(static_cast<uint>(shift + 127) << 23);
-    inv_scale = __uint_as_float(static_cast<uint>((-shift) + 127) << 23);
-}
-
-// 4-warp (128-thread) CTA max reduction using a 4-float shared scratch array.
-__device__ __forceinline__ float tensa_sm75_block_max4(
-    float local_max,
-    uint warp_id,
-    uint lane,
-    float* s_wmax
-) {
-    float wm = simd_max(local_max);
-    if (lane == 0u) s_wmax[warp_id] = wm;
-    __syncthreads();
-    return fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
-}
-#endif
-
 // Generic SM75+ Tensor Core MMA core for `sA[BM][BK_PAD]` and `sB_T[BN][BK_PAD]` (both row-major
 // in K, storing BF16 on SM80+ or clamped FP16 on SM75, padded to eliminate SMEM bank conflicts).
 // 4 warps = 2x2 warp layout, each warp computing `(M_TILES * 16) x 32` across `BK = 32`.

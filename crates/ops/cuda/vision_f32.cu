@@ -804,3 +804,366 @@ TENSA_KERNEL mha_sdpa_fa2_f32(
         }
     }
 }
+
+/// Exact FP32 tiled FlashAttention-2 for wider heads (`128 < head_dim <= 256`, `(head_dim & 7) == 0`).
+/// Symmetric ABI with `shaders/vision_f32.metal::mha_sdpa_fa2_d256_f32`:
+/// Grid: `(ceil(q_len / 8), batch * num_heads, 1)` blocks, Block: `(32, 1, 1)`.
+TENSA_KERNEL mha_sdpa_fa2_d256_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    MhaSdpaParams p
+) {
+    constexpr uint BQ = 8u;
+    constexpr uint BK = 16u;
+    constexpr uint D_PAD = 260u;
+
+    const uint q_base = blockIdx.x * BQ;
+    const uint bh = blockIdx.y;
+    if (q_base >= p.q_len || bh >= p.batch * p.num_heads) return;
+
+    const uint lane = threadIdx.x;
+    const uint b = bh / p.num_heads;
+    const uint h = bh % p.num_heads;
+    const uint inner_dim = p.num_heads * p.head_dim;
+
+    const float* q_b = q + static_cast<ulong>(b) * p.q_len * inner_dim + h * p.head_dim;
+    const float* k_b = k + static_cast<ulong>(b) * p.k_len * inner_dim + h * p.head_dim;
+    const float* v_b = v + static_cast<ulong>(b) * p.k_len * inner_dim + h * p.head_dim;
+    float* o_b = out + static_cast<ulong>(b) * p.q_len * inner_dim + h * p.head_dim;
+
+    __shared__ float sKV[BK * D_PAD];
+
+    const uint n_chunks = (p.head_dim + 31u) >> 5;
+    float q_reg[8][8];
+    float o_acc[8][8];
+    float m_max[8];
+    float l_sum[8];
+
+    for (uint lr = 0u; lr < BQ; ++lr) {
+        const uint gq = q_base + lr;
+        m_max[lr] = -INFINITY;
+        l_sum[lr] = 0.0f;
+        for (uint c = 0u; c < 8u; ++c) {
+            const uint d = c * 32u + lane;
+            q_reg[lr][c] = (gq < p.q_len && d < p.head_dim)
+                ? __ldg(q_b + static_cast<ulong>(gq) * inner_dim + d)
+                : 0.0f;
+            o_acc[lr][c] = 0.0f;
+        }
+    }
+
+    for (uint k0 = 0u; k0 < p.k_len; k0 += BK) {
+        const uint k_lim = min(BK, p.k_len - k0);
+        for (uint idx = lane; idx < BK * p.head_dim; idx += 32u) {
+            const uint r = idx / p.head_dim;
+            const uint d = idx % p.head_dim;
+            const uint gk = k0 + r;
+            sKV[r * D_PAD + d] = (r < k_lim)
+                ? __ldg(k_b + static_cast<ulong>(gk) * inner_dim + d)
+                : 0.0f;
+        }
+        __syncwarp();
+
+        float s_row[BQ];
+        float p_w[BQ][BK];
+        for (uint lr = 0u; lr < BQ; ++lr) {
+            float tile_max = -INFINITY;
+            for (uint ki = 0u; ki < k_lim; ++ki) {
+                float dot = 0.0f;
+                for (uint c = 0u; c < n_chunks; ++c) {
+                    const uint d = c * 32u + lane;
+                    if (d < p.head_dim) dot = fmaf(q_reg[lr][c], sKV[ki * D_PAD + d], dot);
+                }
+                const float sc = simd_sum(dot) * p.scale;
+                p_w[lr][ki] = sc;
+                tile_max = fmaxf(tile_max, sc);
+            }
+            const float pmax = m_max[lr];
+            const float nmax = fmaxf(pmax, tile_max);
+            const float alpha = (pmax == -INFINITY || nmax == -INFINITY) ? 0.0f : expf(pmax - nmax);
+            float rsum = 0.0f;
+            for (uint ki = 0u; ki < k_lim; ++ki) {
+                const float pv = (nmax != -INFINITY) ? expf(p_w[lr][ki] - nmax) : 0.0f;
+                p_w[lr][ki] = pv;
+                rsum += pv;
+            }
+            m_max[lr] = nmax;
+            l_sum[lr] = fmaf(l_sum[lr], alpha, rsum);
+            s_row[lr] = alpha;
+        }
+        __syncwarp();
+
+        for (uint idx = lane; idx < BK * p.head_dim; idx += 32u) {
+            const uint r = idx / p.head_dim;
+            const uint d = idx % p.head_dim;
+            const uint gk = k0 + r;
+            sKV[r * D_PAD + d] = (r < k_lim)
+                ? __ldg(v_b + static_cast<ulong>(gk) * inner_dim + d)
+                : 0.0f;
+        }
+        __syncwarp();
+
+        for (uint lr = 0u; lr < BQ; ++lr) {
+            const float alpha = s_row[lr];
+            if (alpha < 1.0f) {
+                for (uint c = 0u; c < n_chunks; ++c) o_acc[lr][c] *= alpha;
+            }
+            for (uint ki = 0u; ki < k_lim; ++ki) {
+                const float pv = p_w[lr][ki];
+                for (uint c = 0u; c < n_chunks; ++c) {
+                    const uint d = c * 32u + lane;
+                    if (d < p.head_dim) o_acc[lr][c] = fmaf(pv, sKV[ki * D_PAD + d], o_acc[lr][c]);
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    for (uint lr = 0u; lr < BQ; ++lr) {
+        const uint gq = q_base + lr;
+        if (gq < p.q_len) {
+            const float inv = (l_sum[lr] > 0.0f) ? (1.0f / l_sum[lr]) : 0.0f;
+            for (uint c = 0u; c < n_chunks; ++c) {
+                const uint d = c * 32u + lane;
+                if (d < p.head_dim) o_b[static_cast<ulong>(gq) * inner_dim + d] = o_acc[lr][c] * inv;
+            }
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+/// SM75+ Tensor Core FlashAttention-2 FP32 forward (`head_dim % 64 == 0`).
+/// Symmetric Grid/Block ABI with `shaders/vision_f32.metal::mha_sdpa_fa2_nax_f32`:
+/// Grid: `(ceil(head_dim / 256), ceil(q_len / 32), batch * num_heads)`, Block: `(128, 1, 1)`.
+TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_nax_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    MhaSdpaParams p
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BK = 32u;
+    constexpr uint D_STEP = 64u;
+    constexpr uint D_PAD = 68u;
+    constexpr uint K_PAD = 36u;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint d_start = tgid.x * 256u;
+    const uint q_start = tgid.y * BQ;
+    const uint bh = tgid.z;
+    if (d_start >= p.head_dim || q_start >= p.q_len || bh >= p.batch * p.num_heads) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+
+    const uint b = bh / p.num_heads;
+    const uint h = bh % p.num_heads;
+    const uint hd = p.head_dim;
+    const uint d_chunk = min(256u, hd - d_start);
+    const ulong inner_dim = static_cast<ulong>(p.num_heads) * hd;
+    const ulong q_batch = static_cast<ulong>(b) * p.q_len * inner_dim + static_cast<ulong>(h) * hd;
+    const ulong kv_batch = static_cast<ulong>(b) * p.k_len * inner_dim + static_cast<ulong>(h) * hd;
+
+    __shared__ ushort sA[BQ * D_PAD];     // 4,352 B
+    __shared__ ushort sB[BK * D_PAD];     // 4,352 B
+    __shared__ ushort sV_T[128 * K_PAD];  // 9,216 B
+    __shared__ ushort sP[BQ * K_PAD];     // 2,304 B
+    __shared__ float sS[BQ * K_PAD];      // 4,608 B
+    __shared__ float sRowMax[BQ];
+    __shared__ float sRowSum[BQ];
+    __shared__ float sAlpha[BQ];
+
+    if (tid < BQ) {
+        sRowMax[tid] = -INFINITY;
+        sRowSum[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    float o_acc[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt)
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            o_acc[nt][r] = 0.0f;
+
+    const uint wm_s = (warp_id >> 1) * 16u;
+    const uint wn_s = (warp_id & 1u) * 16u;
+    const uint wn_d = (warp_id & 1u) * 128u;
+
+    for (uint k0 = 0u; k0 < p.k_len; k0 += BK) {
+        float s_acc[2][4];
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                s_acc[ni][r] = 0.0f;
+
+        for (uint dd = 0u; dd < hd; dd += D_STEP) {
+            for (uint idx = tid; idx < BQ * D_STEP; idx += 128u) {
+                uint r = idx >> 6;
+                uint c = idx & 63u;
+                uint qi = q_start + r;
+                sA[r * D_PAD + c] = (qi < p.q_len && dd + c < hd)
+                    ? tensa_f32_to_tc_smem(__ldg(q + q_batch + static_cast<ulong>(qi) * inner_dim + dd + c))
+                    : 0u;
+            }
+            for (uint idx = tid; idx < BK * D_STEP; idx += 128u) {
+                uint r = idx >> 6;
+                uint c = idx & 63u;
+                uint kj = k0 + r;
+                sB[r * D_PAD + c] = (kj < p.k_len && dd + c < hd)
+                    ? tensa_f32_to_tc_smem(__ldg(k + kv_batch + static_cast<ulong>(kj) * inner_dim + dd + c))
+                    : 0u;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (uint kk = 0u; kk < D_STEP; kk += 16u) {
+                uint c0 = kk + tid4 * 2u;
+                uint c1 = c0 + 8u;
+                const ushort* ap0 = sA + (wm_s + gid) * D_PAD;
+                const ushort* ap1 = sA + (wm_s + gid + 8u) * D_PAD;
+                uint af[4] = {
+                    tensa_pack_bf16x2(ap0[c0], ap0[c0 + 1u]),
+                    tensa_pack_bf16x2(ap1[c0], ap1[c0 + 1u]),
+                    tensa_pack_bf16x2(ap0[c1], ap0[c1 + 1u]),
+                    tensa_pack_bf16x2(ap1[c1], ap1[c1 + 1u]),
+                };
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const ushort* bp = sB + (wn_s + static_cast<uint>(ni) * 8u + gid) * D_PAD;
+                    uint bf[2] = {
+                        tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
+                        tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
+                    };
+                    tensa_mma_m16n8k16_tc(s_acc[ni], af, bf, s_acc[ni]);
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            uint r0 = wm_s + gid;
+            uint r1 = r0 + 8u;
+            uint c0 = wn_s + static_cast<uint>(ni) * 8u + tid4 * 2u;
+            sS[r0 * K_PAD + c0] = s_acc[ni][0] * p.scale;
+            sS[r0 * K_PAD + c0 + 1u] = s_acc[ni][1] * p.scale;
+            sS[r1 * K_PAD + c0] = s_acc[ni][2] * p.scale;
+            sS[r1 * K_PAD + c0 + 1u] = s_acc[ni][3] * p.scale;
+        }
+        __syncthreads();
+
+        const uint k_lim = min(BK, p.k_len - k0);
+        if (tid < BQ) {
+            uint qi = q_start + tid;
+            if (qi < p.q_len) {
+                float m_cur = sRowMax[tid];
+                float l_cur = sRowSum[tid];
+                float m_blk = m_cur;
+                for (uint c = 0u; c < k_lim; ++c) m_blk = fmaxf(m_blk, sS[tid * K_PAD + c]);
+                float alpha = (m_cur > -INFINITY && m_blk > -INFINITY) ? expf(m_cur - m_blk) : 0.0f;
+                l_cur *= alpha;
+                for (uint c = 0u; c < BK; ++c) {
+                    float pv = (c < k_lim && m_blk > -INFINITY) ? expf(sS[tid * K_PAD + c] - m_blk) : 0.0f;
+                    sP[tid * K_PAD + c] = tensa_f32_to_tc_smem(pv);
+                    l_cur += pv;
+                }
+                sRowMax[tid] = m_blk;
+                sRowSum[tid] = l_cur;
+                sAlpha[tid] = alpha;
+            } else {
+                for (uint c = 0u; c < BK; ++c) sP[tid * K_PAD + c] = 0u;
+                sAlpha[tid] = 1.0f;
+            }
+        }
+        __syncthreads();
+
+        if (k0 > 0u) {
+            const float a0 = sAlpha[wm_s + gid];
+            const float a1 = sAlpha[wm_s + gid + 8u];
+            if (a0 < 1.0f || a1 < 1.0f) {
+#pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    o_acc[nt][0] *= a0;
+                    o_acc[nt][1] *= a0;
+                    o_acc[nt][2] *= a1;
+                    o_acc[nt][3] *= a1;
+                }
+            }
+        }
+
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            uint d_half_off = half_idx * 128u;
+            if (d_half_off >= d_chunk) break;
+            for (uint idx = tid; idx < BK * 128u; idx += 128u) {
+                uint lk = idx >> 7;
+                uint ld = idx & 127u;
+                uint kj = k0 + lk;
+                uint gd = d_start + d_half_off + ld;
+                sV_T[ld * K_PAD + lk] = (kj < p.k_len && gd < hd)
+                    ? tensa_f32_to_tc_smem(__ldg(v + kv_batch + static_cast<ulong>(kj) * inner_dim + gd))
+                    : 0u;
+            }
+            __syncthreads();
+
+            if (wn_d == d_half_off) {
+#pragma unroll
+                for (uint kk = 0u; kk < BK; kk += 16u) {
+                    uint c0 = kk + tid4 * 2u;
+                    uint c1 = c0 + 8u;
+                    const ushort* ap0 = sP + (wm_s + gid) * K_PAD;
+                    const ushort* ap1 = sP + (wm_s + gid + 8u) * K_PAD;
+                    uint af[4] = {
+                        tensa_pack_bf16x2(ap0[c0], ap0[c0 + 1u]),
+                        tensa_pack_bf16x2(ap1[c0], ap1[c0 + 1u]),
+                        tensa_pack_bf16x2(ap0[c1], ap0[c1 + 1u]),
+                        tensa_pack_bf16x2(ap1[c1], ap1[c1 + 1u]),
+                    };
+#pragma unroll
+                    for (int nt = 0; nt < 16; ++nt) {
+                        const ushort* bp = sV_T + (static_cast<uint>(nt) * 8u + gid) * K_PAD;
+                        uint bf[2] = {
+                            tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
+                            tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
+                        };
+                        tensa_mma_m16n8k16_tc(o_acc[nt], af, bf, o_acc[nt]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint r0 = wm_s + gid;
+    const uint r1 = r0 + 8u;
+    const uint gr0 = q_start + r0;
+    const uint gr1 = q_start + r1;
+    const float inv0 = (sRowSum[r0] > 0.0f) ? (1.0f / sRowSum[r0]) : 0.0f;
+    const float inv1 = (sRowSum[r1] > 0.0f) ? (1.0f / sRowSum[r1]) : 0.0f;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const uint gd0 = d_start + wn_d + static_cast<uint>(nt) * 8u + tid4 * 2u;
+        const uint gd1 = gd0 + 1u;
+        if (gr0 < p.q_len) {
+            float* dst = out + q_batch + static_cast<ulong>(gr0) * inner_dim;
+            if (gd0 < hd) dst[gd0] = o_acc[nt][0] * inv0;
+            if (gd1 < hd) dst[gd1] = o_acc[nt][1] * inv0;
+        }
+        if (gr1 < p.q_len) {
+            float* dst = out + q_batch + static_cast<ulong>(gr1) * inner_dim;
+            if (gd0 < hd) dst[gd0] = o_acc[nt][2] * inv1;
+            if (gd1 < hd) dst[gd1] = o_acc[nt][3] * inv1;
+        }
+    }
+}
+#endif

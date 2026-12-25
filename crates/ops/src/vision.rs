@@ -277,6 +277,8 @@ pub struct SharedVisionOps<B: Backend> {
     add_scaled_f32: B::Kernel,
     mha_sdpa_f32: B::Kernel,
     mha_sdpa_fa2_f32: B::Kernel,
+    mha_sdpa_fa2_d256_f32: B::Kernel,
+    mha_sdpa_fa2_nax_f32: Option<B::Kernel>,
     dummy_buf: B::Buffer,
 }
 
@@ -295,10 +297,10 @@ impl<B: Backend> SharedVisionOps<B> {
     ///
     /// Returns [`BackendError`] if any required kernel is missing or dummy buffer allocation fails.
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
-        let caps = dev.caps();
-        let f32_gemm_nax = caps
-            .has_matrix_units
-            .then(|| lib.kernel("f32_gemm_nax").ok())
+        let has_nax = crate::train::SharedTrainOps::supports_matrix_units(dev);
+        let f32_gemm_nax = has_nax.then(|| lib.kernel("f32_gemm_nax").ok()).flatten();
+        let mha_sdpa_fa2_nax_f32 = has_nax
+            .then(|| lib.kernel("mha_sdpa_fa2_nax_f32").ok())
             .flatten();
         Ok(Self {
             f32_gemv: lib.kernel("f32_gemv")?,
@@ -323,6 +325,8 @@ impl<B: Backend> SharedVisionOps<B> {
             add_scaled_f32: lib.kernel("add_scaled_f32")?,
             mha_sdpa_f32: lib.kernel("mha_sdpa_f32")?,
             mha_sdpa_fa2_f32: lib.kernel("mha_sdpa_fa2_f32")?,
+            mha_sdpa_fa2_d256_f32: lib.kernel("mha_sdpa_fa2_d256_f32")?,
+            mha_sdpa_fa2_nax_f32,
             dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
         })
     }
@@ -1099,6 +1103,26 @@ impl<B: Backend> SharedVisionOps<B> {
             head_dim: head_dim as u32,
             scale,
         };
+        if let Some(nax_k) = &self.mha_sdpa_fa2_nax_f32
+            && head_dim >= 64
+            && head_dim.is_multiple_of(64)
+            && (q_len >= 16 || k_len >= 64)
+        {
+            enc.set_kernel(nax_k)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    head_dim.div_ceil(256),
+                    q_len.div_ceil(32),
+                    batch * num_heads,
+                ),
+                (128, 1, 1),
+            );
+        }
         if head_dim <= 128 && (head_dim & 7) == 0 && k_len >= 64 {
             enc.set_kernel(&self.mha_sdpa_fa2_f32)?;
             enc.set_buffer(0, q)?;
@@ -1108,6 +1132,16 @@ impl<B: Backend> SharedVisionOps<B> {
             enc.set_bytes(4, &params)?;
             return enc
                 .dispatch_threadgroups((q_len.div_ceil(16), batch * num_heads, 1), (64, 1, 1));
+        }
+        if head_dim <= 256 && (head_dim & 7) == 0 && k_len >= 64 {
+            enc.set_kernel(&self.mha_sdpa_fa2_d256_f32)?;
+            enc.set_buffer(0, q)?;
+            enc.set_buffer(1, k)?;
+            enc.set_buffer(2, v)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &params)?;
+            return enc
+                .dispatch_threadgroups((q_len.div_ceil(8), batch * num_heads, 1), (32, 1, 1));
         }
         enc.set_kernel(&self.mha_sdpa_f32)?;
         enc.set_buffer(0, q)?;
