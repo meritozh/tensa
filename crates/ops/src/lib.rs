@@ -20,6 +20,8 @@ pub mod cuda;
 pub mod metal;
 pub mod quant_ops;
 pub mod train;
+pub mod vision;
+pub mod vision_train;
 
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 #[cfg(feature = "cuda")]
@@ -38,6 +40,8 @@ pub use train::{
     ReadoutLossMode, RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode,
     SharedTrainOps,
 };
+pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
+pub use vision_train::{SharedVisionTrainOps, VisionTrainBackend};
 
 /// Backend extension loading the shared `tensa-ops` training & forward library generically across
 /// Apple Metal and NVIDIA CUDA without per-backend `#[cfg]` branching in downstream trainers.
