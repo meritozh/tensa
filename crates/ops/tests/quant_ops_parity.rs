@@ -1,17 +1,26 @@
 //! Numerical parity tests for [`tensa_ops::SharedQuantOps`] (`clade:DES-479` Phase 1).
 #![forbid(unsafe_code)]
 
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-mod metal_parity {
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+mod gpu_parity {
     use std::sync::Arc;
 
     use half::bf16;
-    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, Result};
-    use tensa_metal::MetalContext;
+    use tensa_core::{
+        Backend, CommandList, DeviceBuffer, DeviceView, Placement, QuantWeight, Result,
+    };
     use tensa_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedOpsLibrary, SharedQuantOps};
 
-    fn load_ops() -> Result<(Arc<MetalContext>, SharedQuantOps<MetalContext>)> {
-        let dev = Arc::new(MetalContext::new()?);
+    #[cfg(feature = "cuda")]
+    type TestBackend = tensa_cuda::CudaContext;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    type TestBackend = tensa_metal::MetalContext;
+
+    fn load_ops() -> Result<(Arc<TestBackend>, SharedQuantOps<TestBackend>)> {
+        #[cfg(feature = "cuda")]
+        let dev = Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?);
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let dev = Arc::new(tensa_metal::MetalContext::new()?);
         let lib = SharedOpsLibrary::load(Arc::clone(&dev))?;
         let ops = SharedQuantOps::from_library(dev.as_ref(), lib.library())?;
         Ok((dev, ops))
@@ -51,6 +60,240 @@ mod metal_parity {
         let inner = (0.044_715_f32 * g * g * g + g) * 0.797_884_6_f32;
         let clamped = inner.clamp(-15.0, 15.0);
         0.5 * g * (1.0 + clamped.tanh())
+    }
+
+    // Pack one bit at a time, independently of the vectorized GPU extraction.
+    fn packed_fixture(
+        dev: &TestBackend,
+        bits: usize,
+        gs: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(QuantWeight<TestBackend>, Vec<f32>)> {
+        let mut raw = vec![0u8; n * k * bits / 8];
+        let mut dense = Vec::new();
+        let mut scales = Vec::new();
+        let mut biases = Vec::new();
+        for i in 0..n * k {
+            let g = i / gs;
+            let scale = ((g % 3) + 1) as f32 / 128.0;
+            let bias = -((g % 7 + 1) as f32) / 16.0;
+            if i % gs == 0 {
+                scales.push(bf16::from_f32(scale));
+                biases.push(bf16::from_f32(bias));
+            }
+            let code = (i * 23 + i / 11 + (i / 7) * 13) % (1 << bits);
+            for j in 0..bits {
+                let b = i * bits + j;
+                raw[b / 8] |= (((code >> j) & 1) as u8) << (b % 8);
+            }
+            dense.push(code as f32 * scale + bias);
+        }
+        Ok((
+            QuantWeight {
+                w_q: dev.device_buffer_from_slice(&raw)?,
+                scales: dev.device_buffer_from_slice(&bf16_to_bytes(&scales))?,
+                biases: dev.device_buffer_from_slice(&bf16_to_bytes(&biases))?,
+                out_dim: n as u32,
+                in_dim: k as u32,
+                bits: bits as u32,
+                group_size: gs as u32,
+            },
+            dense,
+        ))
+    }
+
+    #[test]
+    fn packed_q5_q6_forward_matches_cpu() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        // Dyadic inputs keep the CPU dot product exact through the final BF16 round.
+        let (k, n) = (384, 70);
+        let inputs: Vec<_> = (0..35 * k)
+            .map(|i| bf16::from_f32(((i * 13 + i / 9) % 17) as f32 / 16.0 - 0.5))
+            .collect();
+        let x = dev.device_buffer_from_slice(&bf16_to_bytes(&inputs))?;
+        let ids = dev.device_buffer_from_slice(&[69_i32, 1, -1, 70])?;
+        for bits in [5, 6] {
+            for gs in [32, 64, 128] {
+                let (qw, dense) = packed_fixture(&dev, bits, gs, n, k)?;
+                let w = qw.as_view();
+                let mut reference = Vec::new();
+                for row in inputs.chunks_exact(k) {
+                    for weight in dense.chunks_exact(k) {
+                        reference.push(bf16::from_f32(
+                            row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                        ));
+                    }
+                }
+                for m in [1, 3, 35] {
+                    let y = dev.alloc_buffer(m * n * 2, Placement::Host)?;
+                    let mut batch = dev.begin_batch()?;
+                    ops.linear_affine_quantized(&mut batch, x.view(), w, y.view(), m as u32)?;
+                    batch.commit_and_wait()?;
+                    for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
+                        assert_eq!(*v, reference[i], "bits={bits}, gs={gs}, m={m}, i={i}");
+                    }
+                }
+
+                let alloc = |len| dev.alloc_buffer(len, Placement::Host);
+                let embed = alloc(4 * k * 2)?;
+                let gate = alloc(n)?;
+                let ple = alloc(n * 2)?;
+                let vals = alloc(LM_HEAD_ARGMAX_MAX_TGS * 4)?;
+                let idxs = alloc(LM_HEAD_ARGMAX_MAX_TGS * 4)?;
+                let top = alloc(4)?;
+                let mut batch = dev.begin_batch()?;
+                ops.embed_lookup_affine_quantized(&mut batch, ids.view(), w, embed.view(), 4, 0.5)?;
+                ops.qmv_geglu_quantized(&mut batch, x.view(), w, gate.view())?;
+                ops.qmv_geglu_mul_quantized(&mut batch, x.view(), w, x.view(), ple.view())?;
+                ops.lm_head_argmax_quantized(
+                    &mut batch,
+                    x.view(),
+                    w,
+                    vals.view(),
+                    idxs.view(),
+                    top.view(),
+                )?;
+                batch.commit_and_wait()?;
+                for (row, id) in bytes_to_bf16(embed.as_bytes()?)
+                    .chunks_exact(k)
+                    .zip([69, 1, 0, 0])
+                {
+                    for i in 0..k {
+                        assert_eq!(row[i], bf16::from_f32(dense[id * k + i] * 0.5));
+                    }
+                }
+                for (out, mul) in [(&gate, &reference[n / 2..n]), (&ple, &inputs[..n])] {
+                    for (i, v) in bytes_to_bf16(out.as_bytes()?).iter().enumerate() {
+                        let expected = gelu_tanh(reference[i].to_f32()) * mul[i].to_f32();
+                        assert!((v.to_f32() - expected).abs() <= 0.01 * expected.abs().max(1.0));
+                    }
+                }
+                let expected = (0..n)
+                    .reduce(|a, b| if reference[b] > reference[a] { b } else { a })
+                    .unwrap_or(0);
+                assert_eq!(top.as_bytes()?, (expected as u32).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_handle_unaligned_input_for_packed_q5_q6() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        let (k, n) = (384, 70);
+        let mut padded = vec![bf16::ZERO];
+        padded.extend(
+            (0..35 * k).map(|i| bf16::from_f32(((i * 13 + i / 9) % 17) as f32 / 16.0 - 0.5)),
+        );
+        let x_buf = dev.device_buffer_from_slice(&bf16_to_bytes(&padded))?;
+        let inputs = &padded[1..];
+        for bits in [5, 6] {
+            let (qw, dense) = packed_fixture(&dev, bits, 64, n, k)?;
+            let w = qw.as_view();
+            let mut reference = Vec::new();
+            for row in inputs.chunks_exact(k) {
+                for weight in dense.chunks_exact(k) {
+                    reference.push(bf16::from_f32(
+                        row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                    ));
+                }
+            }
+            for m in [1, 3, 35] {
+                let x_unaligned = x_buf.view().subslice(2, m * k * 2)?;
+                let y = dev.alloc_buffer(m * n * 2, Placement::Host)?;
+                let mut batch = dev.begin_batch()?;
+                ops.linear_affine_quantized(&mut batch, x_unaligned, w, y.view(), m as u32)?;
+                batch.commit_and_wait()?;
+                for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
+                    assert_eq!(*v, reference[i], "unaligned bits={bits}, m={m}, i={i}");
+                }
+            }
+            let x1 = x_buf.view().subslice(2, k * 2)?;
+            let gate = dev.alloc_buffer(n, Placement::Host)?;
+            let ple = dev.alloc_buffer(n * 2, Placement::Host)?;
+            let vals = dev.alloc_buffer(LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Host)?;
+            let idxs = dev.alloc_buffer(LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Host)?;
+            let top = dev.alloc_buffer(4, Placement::Host)?;
+            let mut batch = dev.begin_batch()?;
+            ops.qmv_geglu_quantized(&mut batch, x1, w, gate.view())?;
+            ops.qmv_geglu_mul_quantized(&mut batch, x1, w, x1, ple.view())?;
+            ops.lm_head_argmax_quantized(&mut batch, x1, w, vals.view(), idxs.view(), top.view())?;
+            batch.commit_and_wait()?;
+            for (out, mul) in [(&gate, &reference[n / 2..n]), (&ple, &inputs[..n])] {
+                for (i, v) in bytes_to_bf16(out.as_bytes()?).iter().enumerate() {
+                    let expected = gelu_tanh(reference[i].to_f32()) * mul[i].to_f32();
+                    assert!((v.to_f32() - expected).abs() <= 0.01 * expected.abs().max(1.0));
+                }
+            }
+            let expected = (0..n)
+                .reduce(|a, b| if reference[b] > reference[a] { b } else { a })
+                .unwrap_or(0);
+            assert_eq!(top.as_bytes()?, (expected as u32).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_cpu_for_strided_mixed_width_linear() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        let k = 256;
+        let parts_spec = [(4_usize, 13_usize), (5, 17), (6, 19), (8, 21)];
+        let total_n: usize = parts_spec.iter().map(|&(_, n)| n).sum();
+        let inputs: Vec<_> = (0..35 * k)
+            .map(|i| bf16::from_f32(((i * 7 + i / 5) % 15) as f32 / 16.0 - 0.5))
+            .collect();
+        let x = dev.device_buffer_from_slice(&bf16_to_bytes(&inputs))?;
+        let mut weights = Vec::new();
+        let mut dense_rows = Vec::new();
+        for &(bits, part_n) in &parts_spec {
+            let (qw, dense) = packed_fixture(&dev, bits, 64, part_n, k)?;
+            weights.push(qw);
+            dense_rows.extend_from_slice(&dense);
+        }
+        let mut ref_f32 = Vec::new();
+        let mut ref_bf16_w = Vec::new();
+        for row in inputs.chunks_exact(k) {
+            for weight in dense_rows.chunks_exact(k) {
+                ref_f32.push(bf16::from_f32(
+                    row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                ));
+                ref_bf16_w.push(bf16::from_f32(
+                    row.iter()
+                        .zip(weight)
+                        .map(|(a, b)| a.to_f32() * bf16::from_f32(*b).to_f32())
+                        .sum(),
+                ));
+            }
+        }
+        for m in [1_usize, 3, 35] {
+            let y = dev.alloc_buffer(m * total_n * 2, Placement::Host)?;
+            let mut batch = dev.begin_batch()?;
+            let mut col_offset = 0_u32;
+            for qw in &weights {
+                ops.linear_affine_quantized_strided(
+                    &mut batch,
+                    x.view(),
+                    qw.as_view(),
+                    y.view(),
+                    m as u32,
+                    total_n as u32,
+                    col_offset,
+                )?;
+                col_offset += qw.out_dim;
+            }
+            batch.commit_and_wait()?;
+            // CUDA `qmm_affine_*` dequantizes weights into BF16 SMEM before MMA; Metal keeps FP32.
+            let expected = if cfg!(feature = "cuda") && m > 1 {
+                &ref_bf16_w
+            } else {
+                &ref_f32
+            };
+            for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
+                assert_eq!(*v, expected[i], "strided mixed m={m}, i={i}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
