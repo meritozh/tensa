@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ace-music-decoder"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-metal-runtime",
  "ace-music-rs-core",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "ace-music-dit"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-metal-runtime",
  "ace-music-rs-core",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "ace-music-lm"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-metal-runtime",
  "ace-music-rs-core",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "ace-music-metal-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-rs-core",
  "half",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "ace-music-pipeline"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-decoder",
  "ace-music-dit",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "ace-music-rs-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "config",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "flux-schnell-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "image",
@@ -5084,7 +5084,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "ltx-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5092,7 +5092,7 @@ dependencies = [
 
 [[package]]
 name = "ltx-dit"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "ltx-core",
@@ -5106,7 +5106,7 @@ dependencies = [
 
 [[package]]
 name = "ltx-gemma"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "ltx-core",
@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "ltx-metal-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "ltx-core",
@@ -5138,7 +5138,7 @@ dependencies = [
 
 [[package]]
 name = "ltx-pipeline"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dirs",
  "futures-util",
@@ -5158,7 +5158,7 @@ dependencies = [
 
 [[package]]
 name = "ltx-vae"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "ltx-core",
@@ -8393,7 +8393,7 @@ dependencies = [
 
 [[package]]
 name = "tensa"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "tempfile",
  "tensa-autograd",
@@ -8413,7 +8413,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-audio-train"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "hound",
  "rand 0.9.5",
@@ -8433,7 +8433,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "tensa-conformance",
@@ -8447,7 +8447,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-rs-core",
  "anyhow",
@@ -8498,7 +8498,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-conformance"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -8508,7 +8508,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "safetensors",
@@ -8520,7 +8520,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cpu"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "faer",
@@ -8533,7 +8533,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cuda"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -8544,7 +8544,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-data"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8562,7 +8562,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-graph"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8579,7 +8579,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-import"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8596,7 +8596,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-lm-train"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "config",
@@ -8627,7 +8627,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8642,11 +8642,11 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.10.0"
+version = "0.11.0"
 
 [[package]]
 name = "tensa-nn"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "tensa-autograd",
@@ -8659,7 +8659,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "rayon",
@@ -8674,7 +8674,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "rayon",
@@ -8690,7 +8690,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -8706,7 +8706,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ace-music-metal-runtime",
  "ace-music-pipeline",
@@ -8773,7 +8773,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-tensor"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "half",
@@ -8793,7 +8793,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-vision-train"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -9481,7 +9481,7 @@ checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
 
 [[package]]
 name = "unlimited-svg"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "half",
@@ -9502,7 +9502,7 @@ dependencies = [
 
 [[package]]
 name = "unlimited-svg-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "image",
  "roxmltree",
@@ -9647,7 +9647,7 @@ dependencies = [
 
 [[package]]
 name = "voxcpm-au-timepitch"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
@@ -9713,7 +9713,7 @@ dependencies = [
 
 [[package]]
 name = "wan-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "safetensors",
@@ -9730,7 +9730,7 @@ dependencies = [
 
 [[package]]
 name = "wan-dit"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "tensa-core",
@@ -9740,7 +9740,7 @@ dependencies = [
 
 [[package]]
 name = "wan-pipeline"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "safetensors",
@@ -9755,7 +9755,7 @@ dependencies = [
 
 [[package]]
 name = "wan-umt5"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "safetensors",
@@ -9767,7 +9767,7 @@ dependencies = [
 
 [[package]]
 name = "wan-vae"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "tensa-core",
