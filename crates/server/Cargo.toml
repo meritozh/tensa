@@ -219,3 +219,11 @@ required-features = ["train"]
 [[example]]
 name = "multi_agent_bench"
 required-features = ["qwen4"]
+
+[[example]]
+name = "host_minimal_gemma4"
+required-features = ["gemma4"]
+
+[[example]]
+name = "host_multi_model_auth"
+required-features = ["qwen4", "gemma4"]

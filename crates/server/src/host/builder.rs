@@ -8,7 +8,7 @@ use tensa_runtime::ModelManager;
 use super::{
     AcquireOptions, ArtifactStore, Backend, CapabilityPlugin, HostError, JobManager, ModelSpec,
     PluginContext, RouteGroup, RuntimeConfig, ShutdownSignal, TensaHost, config::RegistrationMode,
-    lifecycle::HostParts,
+    lifecycle::HostParts, metrics::Registry,
 };
 use crate::{
     AppliedPlugins, TensaServerState, build_unified_router_with_extensions,
@@ -337,6 +337,7 @@ impl HostBuilder {
         let mut applied = AppliedPlugins::default();
         let use_catalog = !self.compatibility && !self.specs.is_empty();
         let mut catalog = ChatCatalog::default();
+        let mut metrics = Registry::default();
         let mut mounted = HashSet::new();
         for spec in self.specs {
             let group = spec.0.route_group();
@@ -351,17 +352,18 @@ impl HostBuilder {
             let reg = spec
                 .0
                 .apply(&backend, &mut ctx, registration, &self.conversations)?;
-            if !self.compatibility
-                && let Some(id) = spec.id()
-            {
-                catalog.record(
-                    id,
-                    group,
-                    spec.aliases(),
-                    ctx.server_state,
-                    self.primary_qwen.as_deref(),
-                    self.primary_causal_lm.as_deref(),
-                )?;
+            if let Some(id) = spec.id() {
+                metrics.record(id, group, ctx.server_state);
+                if !self.compatibility {
+                    catalog.record(
+                        id,
+                        group,
+                        spec.aliases(),
+                        ctx.server_state,
+                        self.primary_qwen.as_deref(),
+                        self.primary_causal_lm.as_deref(),
+                    )?;
+                }
             }
             applied.include(reg);
         }
@@ -433,6 +435,7 @@ impl HostBuilder {
                 active_work,
                 signal: self.signal,
                 capabilities: applied.advertised_capabilities,
+                metrics,
                 #[cfg(feature = "train")]
                 train,
                 #[cfg(feature = "train")]
