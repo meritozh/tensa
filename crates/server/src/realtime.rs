@@ -258,10 +258,10 @@ impl TalkerStream for VoxCpmTalker {
 /// Shared state mounted on `/v1/realtime`, `/v1/atd/session`, and `/v1/realtime/chat`.
 #[derive(Debug, Clone)]
 pub struct RealtimeRouterState {
-    models: ModelManager,
-    atd_model_id: String,
-    thinker_model_id: String,
-    tts_model_id: String,
+    pub(crate) models: ModelManager,
+    pub(crate) atd_model_id: String,
+    pub(crate) thinker_model_id: String,
+    pub(crate) tts_model_id: String,
 }
 
 /// Builds the `/v1` sub-router exposing `WS /v1/realtime`, `WS /v1/atd/session`, and
@@ -1143,7 +1143,6 @@ impl CapabilityPlugin for FishRealtimePlugin {
     }
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
-        const GIB: u64 = 1024 * 1024 * 1024;
         let atd_dir = self
             .atd_model_dir
             .clone()
@@ -1161,48 +1160,28 @@ impl CapabilityPlugin for FishRealtimePlugin {
             });
 
         let mut reg = PluginRegistration::default();
-        let mut any_registered = false;
-
-        if let Some(dir) = atd_dir
-            && dir.join("config.json").is_file()
-        {
-            ctx.models.register_model(
-                ModelDescriptor {
-                    id: self.atd_model_id.clone(),
-                    family: "fish-atd".to_owned(),
-                    capabilities: vec![ModelCapability::TurnDetection],
-                    estimated_bytes: 10 * GIB,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(ctx.default_keep_alive_s),
-                },
-                Arc::new(FishAtdLoader::new(Arc::clone(&self.backend), dir)),
-            );
-            reg.registered_models.push(self.atd_model_id.clone());
-            reg.advertised_capabilities
-                .push("turn-detection".to_owned());
-            any_registered = true;
+        let backend = crate::host::Backend::from(self.backend.clone());
+        let atd = atd_dir
+            .filter(|dir| dir.join("config.json").is_file())
+            .map(|dir| {
+                crate::host::ModelSpec::from(crate::host::FishAtd::new(&self.atd_model_id, dir))
+            });
+        let thinker = thinker_dir
+            .filter(|dir| dir.join("config.json").is_file())
+            .map(|dir| {
+                crate::host::ModelSpec::from(crate::host::FishThinker::new(
+                    &self.thinker_model_id,
+                    dir,
+                ))
+            });
+        for spec in [atd, thinker].into_iter().flatten() {
+            if let Some(component) = spec.register_for_serve(&backend, ctx)? {
+                reg.registered_models.extend(component.registered_models);
+                reg.advertised_capabilities
+                    .extend(component.advertised_capabilities);
+            }
         }
-
-        if let Some(dir) = thinker_dir
-            && dir.join("config.json").is_file()
-        {
-            ctx.models.register_model(
-                ModelDescriptor {
-                    id: self.thinker_model_id.clone(),
-                    family: "fish-thinker".to_owned(),
-                    capabilities: vec![ModelCapability::Chat, ModelCapability::Realtime],
-                    estimated_bytes: 21 * GIB,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(ctx.default_keep_alive_s),
-                },
-                Arc::new(FishThinkerLoader::new(Arc::clone(&self.backend), dir)),
-            );
-            reg.registered_models.push(self.thinker_model_id.clone());
-            reg.advertised_capabilities.push("realtime".to_owned());
-            any_registered = true;
-        }
-
-        if !any_registered {
+        if reg.registered_models.is_empty() {
             return Ok(None);
         }
 

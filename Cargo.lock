@@ -8500,7 +8500,6 @@ version = "0.11.1"
 dependencies = [
  "ace-music-rs-core",
  "anyhow",
- "arc-swap",
  "axum",
  "base64 0.22.1",
  "blake3",
@@ -8510,13 +8509,10 @@ dependencies = [
  "embedding-gemma2",
  "flux-schnell-core",
  "futures-util",
- "gemma4-rs",
  "index-tts-rs-core",
  "indicatif",
  "ltx-pipeline",
  "mime_guess",
- "qwen4-rs-core",
- "qwen4-rs-tokenizer",
  "reqwest 0.13.5",
  "rusqlite",
  "rust-embed",
@@ -8541,8 +8537,6 @@ dependencies = [
  "url",
  "uuid",
  "voxcpm-rs-core",
- "wan-core",
- "wan-pipeline",
 ]
 
 [[package]]
