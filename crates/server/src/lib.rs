@@ -13,7 +13,10 @@
 pub mod asr;
 #[cfg(feature = "train")]
 pub mod causal_lm;
+mod chat_catalog;
 pub mod chat_dispatch;
+#[cfg(any(feature = "qwen4", feature = "gemma4"))]
+mod chat_metrics;
 #[cfg(feature = "decide")]
 pub mod decide;
 #[cfg(feature = "embed")]
@@ -262,8 +265,8 @@ pub fn build_unified_router_with_extensions(
     studio_fallback: Option<Router>,
 ) -> Router {
     let mut v1 = Router::new()
-        .route("/models", get(routes::list_models))
-        .route("/models/{id}", get(routes::get_model))
+        .route("/models", get(routes::catalog_models))
+        .route("/models/{id}", get(routes::catalog_model))
         .route("/runtime/status", get(routes::runtime_status))
         .route("/runtime/events", get(routes::runtime_events))
         .route("/runtime/models", get(routes::runtime_models))
@@ -349,13 +352,13 @@ pub fn build_unified_router_with_extensions(
     let metrics_state = state.clone();
 
     let mut router = Router::new()
-        .route("/health", get(routes::health))
+        .route("/health", get(routes::catalog_health))
         .with_state(state)
         .nest("/v1", v1);
 
     if mount_metrics {
         let metrics_router = Router::new()
-            .route("/metrics", get(chat_dispatch::unified_metrics))
+            .route("/metrics", get(chat_dispatch::catalog_metrics))
             .with_state(metrics_state);
         router = router.merge(metrics_router);
     }

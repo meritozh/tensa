@@ -504,6 +504,7 @@ fn embed_v1_router(state: EmbedRouterState) -> Router {
 }
 
 async fn post_embeddings(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<EmbedRouterState>,
     headers: HeaderMap,
     Json(req): Json<EmbeddingsRequest>,
@@ -513,9 +514,7 @@ async fn post_embeddings(
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
 
-    let requested_id = match req
-        .model
-        .as_deref()
+    let requested_id = match crate::chat_catalog::requested_id(&catalog, req.model.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -540,8 +539,12 @@ async fn post_embeddings(
         );
     };
 
-    let keep_alive = parse_keep_alive_header(&headers)
-        .or_else(|| Some(std::time::Duration::from_secs(state.default_keep_alive_s)));
+    // Hosted checkpoints carry their own TTL in the runtime descriptor.
+    let keep_alive = parse_keep_alive_header(&headers).or_else(|| {
+        catalog
+            .is_none()
+            .then(|| std::time::Duration::from_secs(state.default_keep_alive_s))
+    });
     let lease = match state
         .models
         .acquire(
@@ -771,14 +774,16 @@ impl EmbeddingGemma2Plugin {
             registered_models: registered,
             advertised_capabilities,
             preload_models: Vec::new(),
-            v1_router: Some(embed_v1_router(EmbedRouterState {
-                models: ctx.models.clone(),
-                default_model_id,
-                default_keep_alive_s: ctx.default_keep_alive_s,
-                worker_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                    MAX_CONCURRENT_EMBED_REQUESTS,
-                )),
-            })),
+            v1_router: (mode != RegistrationMode::Additional).then(|| {
+                embed_v1_router(EmbedRouterState {
+                    models: ctx.models.clone(),
+                    default_model_id,
+                    default_keep_alive_s: ctx.default_keep_alive_s,
+                    worker_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                        MAX_CONCURRENT_EMBED_REQUESTS,
+                    )),
+                })
+            }),
             root_router: None,
             max_body_bytes: None,
         })

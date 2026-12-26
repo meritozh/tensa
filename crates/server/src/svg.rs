@@ -501,6 +501,7 @@ fn resolve_svg_model_id(
 /// `POST /v1/svg/vectorize` — submit an async image-to-SVG vectorization job (supports both
 /// `multipart/form-data` and `application/json`).
 async fn handle_vectorize_svg(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     request: Request,
@@ -510,7 +511,10 @@ async fn handle_vectorize_svg(
         Err(resp) => return resp,
     };
 
-    let model_id = match resolve_svg_model_id(&state, parsed.model.as_deref()) {
+    let model_id = match resolve_svg_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, parsed.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -695,6 +699,7 @@ impl Drop for CancelOnDrop {
 /// progressive vector rendering in Tensa Studio, with immediate GPU decode cancellation on client
 /// disconnect or server shutdown.
 async fn handle_trace_svg_stream(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     request: Request,
@@ -703,7 +708,10 @@ async fn handle_trace_svg_stream(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let model_id = match resolve_svg_model_id(&state, parsed.model.as_deref()) {
+    let model_id = match resolve_svg_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, parsed.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };

@@ -413,11 +413,15 @@ async fn handle_list_music_presets() -> impl IntoResponse {
 /// via `POST /v1/jobs/{id}/cancel`, and download the mastered 24-bit 48 kHz WAV via
 /// `GET /v1/artifacts/{artifactId}`.
 async fn handle_create_music_job(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<MusicGenerationApiRequest>,
 ) -> Response {
-    let model_id = match resolve_music_model_id(&state, req.model.as_deref()) {
+    let model_id = match resolve_music_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };

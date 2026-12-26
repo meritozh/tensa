@@ -330,6 +330,7 @@ pub fn decide_v1_router(state: DecideRouterState) -> Router {
 }
 
 async fn post_register_adapter(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<DecideRouterState>,
     Json(req): Json<RegisterAdapterRequest>,
 ) -> Response {
@@ -349,7 +350,7 @@ async fn post_register_adapter(
         );
     };
 
-    let base_id = match req.base_model_id.as_deref() {
+    let base_id = match crate::chat_catalog::requested_id(&catalog, req.base_model_id.as_deref()) {
         Some(raw) => match validate_adapter_id(raw) {
             Ok(id) => id,
             Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
@@ -367,7 +368,11 @@ async fn post_register_adapter(
     };
 
     let existing = state.models.list_models();
-    if existing.iter().any(|m| m.descriptor.id == adapter_id) {
+    if existing.iter().any(|m| m.descriptor.id == adapter_id)
+        || catalog.as_ref().is_some_and(|c| {
+            c.aliases.contains_key(&adapter_id) || c.entries.contains_key(&adapter_id)
+        })
+    {
         return api_error(
             StatusCode::CONFLICT,
             "model_already_exists",
@@ -434,14 +439,13 @@ const NO_DECIDER_MODEL_HINT: &str = "no Strands Decider v2 model is cached local
                                      `strands-decider-12b`) and restart `tensa serve`";
 
 async fn post_decide(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<DecideRouterState>,
     headers: HeaderMap,
     Json(req): Json<DecideRequest>,
 ) -> Response {
     let keep_alive = parse_keep_alive_header(&headers);
-    let requested_id = match req
-        .model
-        .as_deref()
+    let requested_id = match crate::chat_catalog::requested_id(&catalog, req.model.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "strands-decider-latest")
     {
@@ -736,12 +740,14 @@ impl StrandsDeciderPlugin {
             registered_models: registered,
             advertised_capabilities,
             preload_models: Vec::new(),
-            v1_router: Some(decide_v1_router(DecideRouterState {
-                models: ctx.models.clone(),
-                default_model_id,
-                default_keep_alive_s: ctx.default_keep_alive_s,
-                loader_factory: Some(loader_factory),
-            })),
+            v1_router: (mode != RegistrationMode::Additional).then(|| {
+                decide_v1_router(DecideRouterState {
+                    models: ctx.models.clone(),
+                    default_model_id,
+                    default_keep_alive_s: ctx.default_keep_alive_s,
+                    loader_factory: Some(loader_factory),
+                })
+            }),
             root_router: None,
             max_body_bytes: None,
         })

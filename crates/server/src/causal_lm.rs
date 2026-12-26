@@ -1034,8 +1034,7 @@ async fn route_query(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn chat_completions(
+async fn chat_completions(
     State(state): State<TensaServerState>,
     Json(req): Json<LmChatRequest>,
 ) -> Response {
@@ -1043,6 +1042,11 @@ pub(crate) async fn chat_completions(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    chat_for_service(svc, req).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) -> Response {
     if req.messages.is_empty() || req.messages.len() > MAX_MESSAGES {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1087,7 +1091,17 @@ pub(crate) async fn chat_completions(
     let adapter = if let Some(a) = req.adapter {
         Some(a)
     } else if let Some(ref m) = req.model {
-        m.split_once(':').map(|(_, a)| a.to_owned())
+        if m == svc.model_id() {
+            None
+        } else if let Some(suffix) = m
+            .strip_prefix(svc.model_id())
+            .and_then(|s| s.strip_prefix(':'))
+        {
+            Some(suffix.to_owned())
+        } else {
+            // Retain the legacy single-service endpoint's permissive base name.
+            m.split_once(':').map(|(_, a)| a.to_owned())
+        }
     } else {
         None
     };
