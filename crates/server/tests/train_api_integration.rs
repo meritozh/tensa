@@ -1434,5 +1434,47 @@ async fn host_routes_two_causal_services_and_keeps_one_admin_primary() -> anyhow
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
     host.shutdown().await?;
+    // Even while `app` (a cloned router) remains alive, subsequent requests are rejected
+    // and both standalone Causal LM workers have exited cleanly.
+    let (post_status, _) = send_json(&app, Method::GET, "/v1/lm/models", None).await;
+    assert_eq!(post_status, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn causal_lm_service_shutdown_stops_worker_with_retained_clones() -> anyhow::Result<()> {
+    use tensa_lm_train::BaseQuantMode;
+    use tensa_server::causal_lm::{CausalLmService, CausalLmServiceConfig};
+
+    let Some(gpu) = open_gpu_backend_or_skip() else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let model_dir = tmp.path().join("lm");
+    tokio::fs::create_dir_all(&model_dir).await?;
+    write_synthetic_qwen3_checkpoint(&model_dir, 42);
+
+    let service = CausalLmService::spawn(
+        gpu,
+        CausalLmServiceConfig {
+            model_id: "lm-shutdown-test".to_owned(),
+            model_dir,
+            quant: BaseQuantMode::Bf16,
+            adapters: Vec::new(),
+            cartridges: Vec::new(),
+            routers: Vec::new(),
+            allowed_artifact_root: None,
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let retained_clone = service.clone();
+    assert!(!service.is_stopped());
+
+    // Explicit shutdown exits the worker even though `retained_clone` still holds `tx`.
+    service.shutdown().await;
+    assert!(service.is_stopped());
+    assert!(retained_clone.is_stopped());
+    // Idempotent second call completes immediately.
+    retained_clone.shutdown().await;
     Ok(())
 }
