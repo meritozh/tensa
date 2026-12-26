@@ -193,6 +193,7 @@ fn resolve_image_model_id(
 
 /// `POST /v1/images/generations` — OpenAI-compatible Text-to-Image + runtime LoRA endpoint.
 async fn handle_create_image(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<ImageGenerationApiRequest>,
@@ -220,7 +221,10 @@ async fn handle_create_image(
         return api_error(StatusCode::BAD_REQUEST, "invalid_config", err.to_string());
     }
 
-    let model_id = match resolve_image_model_id(&state, req.model.as_deref()) {
+    let model_id = match resolve_image_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };

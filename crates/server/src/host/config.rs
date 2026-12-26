@@ -70,8 +70,28 @@ pub enum KeepAlive {
     Never,
 }
 
+/// Shared routes contributed by built-ins. Other media handlers are mounted
+/// independently of checkpoint registration by the platform router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RouteGroup {
+    Qwen4,
+    Gemma4,
+    CausalLm,
+    EmbeddingGemma2,
+    StrandsDecider,
+    #[cfg(feature = "realtime")]
+    Realtime,
+    #[cfg(feature = "train")]
+    Training,
+}
+
+impl RouteGroup {
+    pub(super) const CHAT: [Self; 3] = [Self::Qwen4, Self::Gemma4, Self::CausalLm];
+    pub(super) const EXTENSIONS: [Self; 2] = [Self::EmbeddingGemma2, Self::StrandsDecider];
+}
+
 pub(super) trait Adapter: Debug + Send + Sync {
-    fn singleton(&self) -> Option<&'static str> {
+    fn route_group(&self) -> Option<crate::host::RouteGroup> {
         None
     }
     fn id(&self) -> Option<&str> {
@@ -96,6 +116,8 @@ pub(super) trait Adapter: Debug + Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegistrationMode {
     Explicit,
+    // An additional checkpoint sharing an already mounted capability router.
+    Additional,
     Serve,
 }
 

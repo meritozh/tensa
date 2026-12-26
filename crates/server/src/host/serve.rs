@@ -62,14 +62,14 @@ mod legacy {
     }
 
     impl Adapter for DaemonPlugin {
-        fn singleton(&self) -> Option<&'static str> {
+        fn route_group(&self) -> Option<crate::host::RouteGroup> {
             Some(match self {
                 #[cfg(feature = "realtime")]
-                Self::Realtime(..) => "Realtime",
+                Self::Realtime(..) => crate::host::RouteGroup::Realtime,
                 #[cfg(feature = "decide")]
-                Self::Decide(..) => "StrandsDecider",
+                Self::Decide(..) => crate::host::RouteGroup::StrandsDecider,
                 #[cfg(feature = "embed")]
-                Self::Embed(..) => "EmbeddingGemma2",
+                Self::Embed(..) => crate::host::RouteGroup::EmbeddingGemma2,
             })
         }
 

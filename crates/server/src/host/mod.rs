@@ -4,7 +4,8 @@
 //! [`HostControl`]. No listener, discovery, signal handler or global subscriber is
 //! installed by default. Call [`TensaHost::shutdown`] for deterministic cleanup.
 //! The low-level [`ModelSpec::register`] interface remains available for applications
-//! that already own the runtime. One chat state per family is supported.
+//! that already own the runtime. Use the builder for multiple checkpoints per family.
+//! The first embedding and decider registrations provide defaults for their shared routes.
 //!
 //! ```
 //! # #[cfg(feature = "gemma4")]
@@ -24,6 +25,7 @@ mod lifecycle;
 pub mod serve;
 
 pub use builder::{Conversations, HostBuilder, Preload};
+pub(crate) use config::RouteGroup;
 pub use config::{Backend, KeepAlive, ModelSpec};
 pub use error::HostError;
 #[cfg(feature = "realtime")]

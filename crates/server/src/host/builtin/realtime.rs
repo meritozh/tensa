@@ -85,8 +85,8 @@ impl From<Realtime> for ModelSpec {
 }
 
 impl Adapter for Realtime {
-    fn singleton(&self) -> Option<&'static str> {
-        Some("Realtime")
+    fn route_group(&self) -> Option<crate::host::RouteGroup> {
+        Some(crate::host::RouteGroup::Realtime)
     }
     fn validate(&self) -> Result<(), HostError> {
         if [&self.atd, &self.thinker, &self.tts]

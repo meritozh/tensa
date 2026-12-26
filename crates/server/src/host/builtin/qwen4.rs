@@ -89,7 +89,7 @@ checkpoint! {
         dflash2_format: Option<String> = None,
         ple_disk: Option<bool> = None,
         max_concurrency: Option<usize> = None,
-    } with store singleton "Qwen4"
+    } with store route_group Qwen4
 }
 
 impl Qwen4 {
@@ -276,10 +276,14 @@ impl Qwen4 {
                 })
                 .cloned()
                 .ok_or_else(|| HostError::InvalidConfiguration("empty Qwen alias table".into()))?;
-            for name in std::iter::once(&self.source.id).chain(&self.source.aliases) {
-                cfg.aliases
-                    .entry(name.clone())
-                    .or_insert_with(|| default.clone());
+            cfg.aliases
+                .entry(self.source.id.clone())
+                .or_insert_with(|| default.clone());
+            for name in &self.source.aliases {
+                // Explicitly moving a compatibility name to another checkpoint
+                // must retain its reasoning policy (including Claude Haiku).
+                let policy = cfg.resolve_alias(name).unwrap_or(&default).clone();
+                cfg.aliases.insert(name.clone(), policy);
             }
             cfg.validate()
                 .map_err(|err| HostError::InvalidConfiguration(err.to_string()))?;
@@ -318,21 +322,26 @@ impl Qwen4 {
         let reg =
             self.source
                 .register(ctx, mode, "qwen4", ModelCapability::Chat, 20 << 30, loader)?;
-        let store = match conversations {
-            Conversations::Disabled => None,
-            Conversations::Default => {
-                let result = ConversationStore::open(ctx.data_dir.join("conversations.sqlite3"));
-                if mode == RegistrationMode::Serve {
-                    result.inspect_err(|err| tracing::warn!(error = %err, "failed to open conversations store")).ok()
-                } else {
-                    Some(result.map_err(store_error)?)
+        let store = if let Some(primary) = &ctx.server_state.chat {
+            primary.store.clone()
+        } else {
+            match conversations {
+                Conversations::Disabled => None,
+                Conversations::Default => {
+                    let result =
+                        ConversationStore::open(ctx.data_dir.join("conversations.sqlite3"));
+                    if mode == RegistrationMode::Serve {
+                        result.inspect_err(|err| tracing::warn!(error = %err, "failed to open conversations store")).ok()
+                    } else {
+                        Some(result.map_err(store_error)?)
+                    }
                 }
-            }
-            Conversations::InMemory => {
-                Some(ConversationStore::open_in_memory().map_err(store_error)?)
-            }
-            Conversations::Sqlite(path) => {
-                Some(ConversationStore::open(path).map_err(store_error)?)
+                Conversations::InMemory => {
+                    Some(ConversationStore::open_in_memory().map_err(store_error)?)
+                }
+                Conversations::Sqlite(path) => {
+                    Some(ConversationStore::open(path).map_err(store_error)?)
+                }
             }
         };
         ctx.server_state.chat = Some(AppState {

@@ -88,7 +88,7 @@ impl RegistrationMode {
 // Generate the identical public checkpoint builders and type erasure once.
 // Family-specific validation and loader construction stay in ordinary Rust methods.
 macro_rules! checkpoint {
-    ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty = $default:expr),* $(,)? } $(with $store:ident)? $(singleton $kind:literal)?) => {
+    ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty = $default:expr),* $(,)? } $(with $store:ident)? $(route_group $kind:ident)?) => {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         #[must_use]
@@ -126,7 +126,7 @@ macro_rules! checkpoint {
             fn from(spec: $name) -> Self { Self(Arc::new(spec)) }
         }
         impl Adapter for $name {
-            $(fn singleton(&self) -> Option<&'static str> { Some($kind) })?
+            $(fn route_group(&self) -> Option<crate::host::RouteGroup> { Some(crate::host::RouteGroup::$kind) })?
             fn id(&self) -> Option<&str> { Some(&self.source.id) }
             fn aliases(&self) -> &[String] { &self.source.aliases }
             fn path(&self) -> Option<&Path> { Some(&self.source.dir) }

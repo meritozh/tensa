@@ -12,7 +12,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 checkpoint! {
     /// Gemma 4 chat with optional vision.
-    Gemma4 { quant: GemmaQuant = GemmaQuant::Bf16, vision: bool = true } singleton "Gemma4"
+    Gemma4 { quant: GemmaQuant = GemmaQuant::Bf16, vision: bool = true } route_group Gemma4
 }
 
 impl Gemma4 {

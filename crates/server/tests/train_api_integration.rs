@@ -1374,3 +1374,65 @@ async fn test_should_run_one_click_background_train_job_from_inline_csv_and_moun
     .await;
     assert_eq!(st_mount, StatusCode::CREATED, "mount failed: {mount_body}");
 }
+
+#[tokio::test]
+async fn host_routes_two_causal_services_and_keeps_one_admin_primary() -> anyhow::Result<()> {
+    use tensa_server::host::{CausalLm, TensaHost};
+
+    let Some(gpu) = open_gpu_backend_or_skip() else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    tokio::fs::create_dir_all(&a).await?;
+    tokio::fs::create_dir_all(&b).await?;
+    write_synthetic_qwen3_checkpoint(&a, 11);
+    write_synthetic_qwen3_checkpoint(&b, 23);
+    let host = TensaHost::builder()
+        .backend(gpu.into())
+        .data_dir(tmp.path())
+        .register(CausalLm::new("lm-a", a).alias("first"))
+        .register(CausalLm::new("lm-b", b).alias("second"))
+        .primary_causal_lm("lm-b")
+        .default_chat_model("lm-a")
+        .build()
+        .await?;
+    let app = host.router();
+    let (status, info) = send_json(&app, Method::GET, "/v1/lm/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["modelId"], "lm-b");
+    let (_, listing) = send_json(&app, Method::GET, "/v1/models", None).await;
+    assert_eq!(listing["data"].as_array().map(Vec::len), Some(4));
+    for (name, target) in [
+        ("lm-a", "lm-a"),
+        ("first", "lm-a"),
+        ("lm-b", "lm-b"),
+        ("second", "lm-b"),
+        ("", "lm-a"),
+    ] {
+        let body =
+            json!({"model":name,"messages":[{"role":"user","content":"t4 t8"}],"max_tokens":2});
+        let (status, chat) =
+            send_json(&app, Method::POST, "/v1/chat/completions", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{chat}");
+        assert_eq!(chat["model"], target);
+    }
+    for route in [
+        "completions",
+        "messages",
+        "messages/count_tokens",
+        "responses",
+    ] {
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/{route}"),
+            Some(json!({"model":"second"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    host.shutdown().await?;
+    Ok(())
+}

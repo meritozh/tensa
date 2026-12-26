@@ -444,6 +444,7 @@ fn is_wan_video_model(state: &TensaServerState, model_id: &str) -> bool {
 
 /// `POST /v1/videos/generations` — submit an async LTX-2.5 or Wan 2.2 video generation job.
 async fn handle_create_video_job(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<VideoGenerationApiRequest>,
@@ -464,7 +465,10 @@ async fn handle_create_video_job(
         );
     }
 
-    let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {
+    let model_id = match resolve_video_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };

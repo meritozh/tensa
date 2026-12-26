@@ -76,8 +76,8 @@ impl From<CausalLm> for ModelSpec {
     }
 }
 impl Adapter for CausalLm {
-    fn singleton(&self) -> Option<&'static str> {
-        Some("CausalLm")
+    fn route_group(&self) -> Option<crate::host::RouteGroup> {
+        Some(crate::host::RouteGroup::CausalLm)
     }
     fn id(&self) -> Option<&str> {
         Some(&self.source.id)
@@ -170,8 +170,8 @@ impl From<Training> for ModelSpec {
     }
 }
 impl Adapter for Training {
-    fn singleton(&self) -> Option<&'static str> {
-        Some("Training")
+    fn route_group(&self) -> Option<crate::host::RouteGroup> {
+        Some(crate::host::RouteGroup::Training)
     }
     fn validate(&self) -> Result<(), HostError> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&self.config.max_sessions) {

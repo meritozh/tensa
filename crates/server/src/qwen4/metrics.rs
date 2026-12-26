@@ -1,9 +1,6 @@
 //! Lock-free Prometheus metrics registry for `qwen4-rs-server`.
 
-use std::{
-    fmt::Write,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use qwen4_rs_engine::StreamGenerationStats;
 
@@ -145,15 +142,15 @@ impl ServerMetrics {
     /// Renders all metrics in standard Prometheus text exposition format (`0.0.4`).
     #[must_use]
     pub fn render_prometheus(&self) -> String {
-        let reqs = self.requests_total.load(Ordering::Relaxed);
-        let failed = self.requests_failed.load(Ordering::Relaxed);
-        let cancelled = self.requests_cancelled.load(Ordering::Relaxed);
-        let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
-        let cached_toks = self.cached_prefix_tokens_total.load(Ordering::Relaxed);
-        let prefix_hits = self.prefix_cache_hits_total.load(Ordering::Relaxed);
-        let gen_toks = self.generated_tokens_total.load(Ordering::Relaxed);
-        let ttft_secs = self.ttft_micros_total.load(Ordering::Relaxed) as f64 / 1e6;
-        let decode_secs = self.decode_micros_total.load(Ordering::Relaxed) as f64 / 1e6;
+        crate::chat_metrics::single("qwen4", self.samples())
+    }
+
+    pub(crate) fn samples(&self) -> crate::chat_metrics::Samples {
+        use crate::chat_metrics::Sample::*;
+        let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        let gen_toks = load(&self.generated_tokens_total);
+        let decode = load(&self.decode_micros_total);
+        let decode_secs = decode as f64 / 1e6;
         let mtp_drafts = self.mtp_drafts_total.load(Ordering::Relaxed);
         let mtp_acc = self.mtp_accepted_total.load(Ordering::Relaxed);
         let mtp_ratio = if mtp_drafts > 0 {
@@ -167,108 +164,86 @@ impl ServerMetrics {
             0.0
         };
 
-        let mut out = String::with_capacity(1024);
-        let _ = writeln!(out, "# TYPE qwen4_requests_total counter");
-        let _ = writeln!(out, "qwen4_requests_total {reqs}");
-        let _ = writeln!(out, "# TYPE qwen4_requests_failed_total counter");
-        let _ = writeln!(out, "qwen4_requests_failed_total {failed}");
-        let _ = writeln!(out, "# TYPE qwen4_requests_cancelled_total counter");
-        let _ = writeln!(out, "qwen4_requests_cancelled_total {cancelled}");
-        let _ = writeln!(out, "# TYPE qwen4_in_flight_requests gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_in_flight_requests {}",
-            self.in_flight_requests.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_prompt_tokens_total counter");
-        let _ = writeln!(out, "qwen4_prompt_tokens_total {prompt_toks}");
-        let _ = writeln!(out, "# TYPE qwen4_cached_prefix_tokens_total counter");
-        let _ = writeln!(out, "qwen4_cached_prefix_tokens_total {cached_toks}");
-        let _ = writeln!(out, "# TYPE qwen4_prefix_cache_hits_total counter");
-        let _ = writeln!(out, "qwen4_prefix_cache_hits_total {prefix_hits}");
-        let _ = writeln!(out, "# TYPE qwen4_tokens_generated_total counter");
-        let _ = writeln!(out, "qwen4_tokens_generated_total {gen_toks}");
-        let _ = writeln!(out, "# TYPE qwen4_ttft_seconds_total counter");
-        let _ = writeln!(out, "qwen4_ttft_seconds_total {ttft_secs:.6}");
-        let _ = writeln!(out, "# TYPE qwen4_decode_seconds_total counter");
-        let _ = writeln!(out, "qwen4_decode_seconds_total {decode_secs:.6}");
-        let _ = writeln!(out, "# TYPE qwen4_decode_tok_per_sec gauge");
-        let _ = writeln!(out, "qwen4_decode_tok_per_sec {avg_decode_tps:.2}");
-        let _ = writeln!(out, "# TYPE qwen4_mtp_acceptance_ratio gauge");
-        let _ = writeln!(out, "qwen4_mtp_acceptance_ratio {mtp_ratio:.4}");
-        let _ = writeln!(out, "# TYPE qwen4_state_forks_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_state_forks_total {}",
-            self.state_forks_total.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_active_states gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_active_states {}",
-            self.active_states.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_active_gpu_bytes gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_active_gpu_bytes {}",
-            self.last_active_gpu_bytes.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_peak_gpu_bytes gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_peak_gpu_bytes {}",
-            self.last_peak_gpu_bytes.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_keepwarm_ticks_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_keepwarm_ticks_total {}",
-            self.keepwarm_ticks_total.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_wait_for_leader_dedups_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_wait_for_leader_dedups_total {}",
-            self.wait_for_leader_dedups_total.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_short_prompt_prioritized_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_short_prompt_prioritized_total {}",
-            self.short_prompt_prioritized_total.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_contexts_pinned_tokens gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_contexts_pinned_tokens {}",
-            self.contexts_pinned_tokens.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_nvme_async_inflight_hits_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_nvme_async_inflight_hits_total {}",
-            qwen4_rs_engine::nvme_async_inflight_hits()
-        );
-        let _ = writeln!(out, "# TYPE qwen4_prefix_l3_spills_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_prefix_l3_spills_total {}",
-            self.prefix_l3_spills_total.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_prefix_l3_hits_total counter");
-        let _ = writeln!(
-            out,
-            "qwen4_prefix_l3_hits_total {}",
-            self.prefix_l3_hits_total.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE qwen4_prefix_l3_bytes gauge");
-        let _ = writeln!(
-            out,
-            "qwen4_prefix_l3_bytes {}",
-            self.prefix_l3_bytes.load(Ordering::Relaxed)
-        );
-        out
+        vec![
+            ("requests_total", Counter(load(&self.requests_total))),
+            (
+                "requests_failed_total",
+                Counter(load(&self.requests_failed)),
+            ),
+            (
+                "requests_cancelled_total",
+                Counter(load(&self.requests_cancelled)),
+            ),
+            (
+                "in_flight_requests",
+                Gauge(self.in_flight_requests.load(Ordering::Relaxed) as u64),
+            ),
+            (
+                "prompt_tokens_total",
+                Counter(load(&self.prompt_tokens_total)),
+            ),
+            (
+                "cached_prefix_tokens_total",
+                Counter(load(&self.cached_prefix_tokens_total)),
+            ),
+            (
+                "prefix_cache_hits_total",
+                Counter(load(&self.prefix_cache_hits_total)),
+            ),
+            ("tokens_generated_total", Counter(gen_toks)),
+            ("ttft_seconds_total", Micros(load(&self.ttft_micros_total))),
+            ("decode_seconds_total", Micros(decode)),
+            (
+                "decode_tok_per_sec",
+                Observation(format!("{avg_decode_tps:.2}")),
+            ),
+            (
+                "mtp_acceptance_ratio",
+                Observation(format!("{mtp_ratio:.4}")),
+            ),
+            ("state_forks_total", Counter(load(&self.state_forks_total))),
+            (
+                "active_states",
+                Gauge(self.active_states.load(Ordering::Relaxed) as u64),
+            ),
+            (
+                "active_gpu_bytes",
+                Observation(load(&self.last_active_gpu_bytes).to_string()),
+            ),
+            (
+                "peak_gpu_bytes",
+                Observation(load(&self.last_peak_gpu_bytes).to_string()),
+            ),
+            (
+                "keepwarm_ticks_total",
+                Counter(load(&self.keepwarm_ticks_total)),
+            ),
+            (
+                "wait_for_leader_dedups_total",
+                Counter(load(&self.wait_for_leader_dedups_total)),
+            ),
+            (
+                "short_prompt_prioritized_total",
+                Counter(load(&self.short_prompt_prioritized_total)),
+            ),
+            (
+                "contexts_pinned_tokens",
+                Gauge(self.contexts_pinned_tokens.load(Ordering::Relaxed) as u64),
+            ),
+            (
+                "nvme_async_inflight_hits_total",
+                ProcessCounter(qwen4_rs_engine::nvme_async_inflight_hits()),
+            ),
+            (
+                "prefix_l3_spills_total",
+                Counter(load(&self.prefix_l3_spills_total)),
+            ),
+            (
+                "prefix_l3_hits_total",
+                Counter(load(&self.prefix_l3_hits_total)),
+            ),
+            ("prefix_l3_bytes", Gauge(load(&self.prefix_l3_bytes))),
+        ]
     }
 }
 

@@ -11,7 +11,7 @@ pub mod protocol;
 
 use std::{
     any::Any,
-    fmt::{self, Write as _},
+    fmt,
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -273,49 +273,59 @@ impl Gemma4Metrics {
     /// Renders all Gemma 4 metrics in Prometheus exposition text format (`0.0.4`).
     #[must_use]
     pub fn render_prometheus(&self) -> String {
-        let reqs = self.requests_total.load(Ordering::Relaxed);
-        let failed = self.requests_failed.load(Ordering::Relaxed);
-        let cancelled = self.requests_cancelled.load(Ordering::Relaxed);
-        let in_flight = self.in_flight_requests.load(Ordering::Relaxed);
-        let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
-        let cached_toks = self.cached_prefix_tokens_total.load(Ordering::Relaxed);
-        let prefix_hits = self.prefix_cache_hits_total.load(Ordering::Relaxed);
-        let gen_toks = self.generated_tokens_total.load(Ordering::Relaxed);
-        let ttft_secs = self.ttft_micros_total.load(Ordering::Relaxed) as f64 / 1e6;
-        let decode_secs = self.decode_micros_total.load(Ordering::Relaxed) as f64 / 1e6;
+        crate::chat_metrics::single("gemma4", self.samples())
+    }
+
+    pub(crate) fn samples(&self) -> crate::chat_metrics::Samples {
+        use crate::chat_metrics::Sample::*;
+        let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        let gen_toks = load(&self.generated_tokens_total);
+        let decode = load(&self.decode_micros_total);
+        let decode_secs = decode as f64 / 1e6;
         let avg_decode_tps = if decode_secs > 0.0 {
             gen_toks as f64 / decode_secs
         } else {
             0.0
         };
-        let gpu_bytes = self.last_active_gpu_bytes.load(Ordering::Relaxed);
 
-        let mut out = String::with_capacity(768);
-        let _ = writeln!(out, "# TYPE gemma4_requests_total counter");
-        let _ = writeln!(out, "gemma4_requests_total {reqs}");
-        let _ = writeln!(out, "# TYPE gemma4_requests_failed_total counter");
-        let _ = writeln!(out, "gemma4_requests_failed_total {failed}");
-        let _ = writeln!(out, "# TYPE gemma4_requests_cancelled_total counter");
-        let _ = writeln!(out, "gemma4_requests_cancelled_total {cancelled}");
-        let _ = writeln!(out, "# TYPE gemma4_in_flight_requests gauge");
-        let _ = writeln!(out, "gemma4_in_flight_requests {in_flight}");
-        let _ = writeln!(out, "# TYPE gemma4_prompt_tokens_total counter");
-        let _ = writeln!(out, "gemma4_prompt_tokens_total {prompt_toks}");
-        let _ = writeln!(out, "# TYPE gemma4_cached_prefix_tokens_total counter");
-        let _ = writeln!(out, "gemma4_cached_prefix_tokens_total {cached_toks}");
-        let _ = writeln!(out, "# TYPE gemma4_prefix_cache_hits_total counter");
-        let _ = writeln!(out, "gemma4_prefix_cache_hits_total {prefix_hits}");
-        let _ = writeln!(out, "# TYPE gemma4_tokens_generated_total counter");
-        let _ = writeln!(out, "gemma4_tokens_generated_total {gen_toks}");
-        let _ = writeln!(out, "# TYPE gemma4_ttft_seconds_total counter");
-        let _ = writeln!(out, "gemma4_ttft_seconds_total {ttft_secs:.6}");
-        let _ = writeln!(out, "# TYPE gemma4_decode_seconds_total counter");
-        let _ = writeln!(out, "gemma4_decode_seconds_total {decode_secs:.6}");
-        let _ = writeln!(out, "# TYPE gemma4_decode_tok_per_sec gauge");
-        let _ = writeln!(out, "gemma4_decode_tok_per_sec {avg_decode_tps:.2}");
-        let _ = writeln!(out, "# TYPE gemma4_active_gpu_bytes gauge");
-        let _ = writeln!(out, "gemma4_active_gpu_bytes {gpu_bytes}");
-        out
+        vec![
+            ("requests_total", Counter(load(&self.requests_total))),
+            (
+                "requests_failed_total",
+                Counter(load(&self.requests_failed)),
+            ),
+            (
+                "requests_cancelled_total",
+                Counter(load(&self.requests_cancelled)),
+            ),
+            (
+                "in_flight_requests",
+                Gauge(self.in_flight_requests.load(Ordering::Relaxed) as u64),
+            ),
+            (
+                "prompt_tokens_total",
+                Counter(load(&self.prompt_tokens_total)),
+            ),
+            (
+                "cached_prefix_tokens_total",
+                Counter(load(&self.cached_prefix_tokens_total)),
+            ),
+            (
+                "prefix_cache_hits_total",
+                Counter(load(&self.prefix_cache_hits_total)),
+            ),
+            ("tokens_generated_total", Counter(gen_toks)),
+            ("ttft_seconds_total", Micros(load(&self.ttft_micros_total))),
+            ("decode_seconds_total", Micros(decode)),
+            (
+                "decode_tok_per_sec",
+                Observation(format!("{avg_decode_tps:.2}")),
+            ),
+            (
+                "active_gpu_bytes",
+                Observation(load(&self.last_active_gpu_bytes).to_string()),
+            ),
+        ]
     }
 }
 

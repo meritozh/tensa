@@ -1,18 +1,18 @@
 //! Explicit initialization and validation of a host.
 
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{Extension, Router};
 use tensa_runtime::ModelManager;
 
 use super::{
     AcquireOptions, ArtifactStore, Backend, CapabilityPlugin, HostError, JobManager, ModelSpec,
-    PluginContext, RuntimeConfig, ShutdownSignal, TensaHost, config::RegistrationMode,
+    PluginContext, RouteGroup, RuntimeConfig, ShutdownSignal, TensaHost, config::RegistrationMode,
     lifecycle::HostParts,
 };
 use crate::{
     AppliedPlugins, TensaServerState, build_unified_router_with_extensions,
-    chat_dispatch::DefaultChatModel,
+    chat_catalog::ChatCatalog, chat_dispatch::DefaultChatModel,
 };
 
 /// Managed checkpoints to load before the host becomes available.
@@ -59,6 +59,8 @@ pub struct HostBuilder {
     specs: Vec<ModelSpec>,
     plugins: Vec<Box<dyn CapabilityPlugin>>,
     default_chat_model: Option<String>,
+    primary_qwen: Option<String>,
+    primary_causal_lm: Option<String>,
     preload: Preload,
     fallback: Option<Router>,
     compatibility: bool,
@@ -137,9 +139,25 @@ impl HostBuilder {
         self
     }
 
-    /// Sets the canonical chat checkpoint to use for requests that omit the model.
+    /// Sets the canonical chat checkpoint for requests without a model. Required
+    /// for multiple chat checkpoints outside daemon compatibility mode. A Causal LM
+    /// default only applies to chat completions. Other endpoints require an explicit
+    /// model when more than one eligible checkpoint remains.
     pub fn default_chat_model(mut self, id: impl Into<String>) -> Self {
         self.default_chat_model = Some(id.into());
+        self
+    }
+
+    /// Selects the Qwen checkpoint for proprietary routes and implicit virtual aliases.
+    /// Defaults to the first registered Qwen checkpoint.
+    pub fn primary_qwen(mut self, id: impl Into<String>) -> Self {
+        self.primary_qwen = Some(id.into());
+        self
+    }
+
+    /// Selects the service for /v1/lm administration. Defaults to the first Causal LM.
+    pub fn primary_causal_lm(mut self, id: impl Into<String>) -> Self {
+        self.primary_causal_lm = Some(id.into());
         self
     }
 
@@ -182,13 +200,14 @@ impl HostBuilder {
                 return Err(HostError::DuplicateModelId(id.into()));
             }
         }
-        let mut singletons = HashSet::new();
+        let mut route_groups = std::collections::HashMap::new();
         for spec in &self.specs {
-            if let Some(kind) = spec.0.singleton()
-                && !singletons.insert(kind)
+            if let Some(kind) = spec.0.route_group()
+                && let Some(previous) = route_groups.insert(kind, spec.id())
+                && (self.compatibility || previous.is_none() || spec.id().is_none())
             {
                 return Err(HostError::InvalidConfiguration(format!(
-                    "only one {kind} registration is supported"
+                    "only one {kind:?} registration is supported"
                 )));
             }
             for alias in spec.aliases() {
@@ -197,15 +216,31 @@ impl HostBuilder {
                 }
             }
         }
-        if let Some(id) = &self.default_chat_model
-            && !self.specs.iter().any(|spec| {
-                spec.id() == Some(id.as_str())
-                    && matches!(spec.0.singleton(), Some("Gemma4" | "Qwen4" | "CausalLm"))
-            })
-        {
-            return Err(HostError::UnknownModel(id.clone()));
+        let chat = |spec: &&ModelSpec| {
+            spec.0
+                .route_group()
+                .is_some_and(|group| RouteGroup::CHAT.contains(&group))
+        };
+        for (id, group) in [
+            (&self.default_chat_model, None),
+            (&self.primary_qwen, Some(RouteGroup::Qwen4)),
+            (&self.primary_causal_lm, Some(RouteGroup::CausalLm)),
+        ] {
+            if let Some(id) = id
+                && !self.specs.iter().filter(chat).any(|spec| {
+                    spec.id() == Some(id.as_str())
+                        && (group.is_none() || spec.0.route_group() == group)
+                })
+            {
+                return Err(HostError::UnknownModel(id.clone()));
+            }
         }
         if !self.compatibility {
+            if self.default_chat_model.is_none() && self.specs.iter().filter(chat).count() > 1 {
+                return Err(HostError::InvalidConfiguration(
+                    "multiple chat checkpoints require default_chat_model".into(),
+                ));
+            }
             for spec in &self.specs {
                 spec.validate()?;
             }
@@ -300,11 +335,35 @@ impl HostBuilder {
             RegistrationMode::Explicit
         };
         let mut applied = AppliedPlugins::default();
+        let use_catalog = !self.compatibility && !self.specs.is_empty();
+        let mut catalog = ChatCatalog::default();
+        let mut mounted = HashSet::new();
         for spec in self.specs {
-            applied.include(
-                spec.0
-                    .apply(&backend, &mut ctx, mode, &self.conversations)?,
-            );
+            let group = spec.0.route_group();
+            let registration = if let Some(group) = group
+                && RouteGroup::EXTENSIONS.contains(&group)
+                && !mounted.insert(group)
+            {
+                RegistrationMode::Additional
+            } else {
+                mode
+            };
+            let reg = spec
+                .0
+                .apply(&backend, &mut ctx, registration, &self.conversations)?;
+            if !self.compatibility
+                && let Some(id) = spec.id()
+            {
+                catalog.record(
+                    id,
+                    group,
+                    spec.aliases(),
+                    ctx.server_state,
+                    self.primary_qwen.as_deref(),
+                    self.primary_causal_lm.as_deref(),
+                )?;
+            }
+            applied.include(reg);
         }
         for plugin in self.plugins {
             if let Some(reg) = plugin
@@ -329,13 +388,27 @@ impl HostBuilder {
         {
             return Err(HostError::DuplicateModelId(lm.model_id().into()));
         }
+        if use_catalog {
+            catalog.finish(&mut state)?;
+        }
         #[cfg(feature = "train")]
         let train = state.train.clone();
         #[cfg(feature = "train")]
-        let causal_lms: Vec<_> = state.causal_lm.clone().into_iter().collect();
+        let mut causal_lms = catalog.causal_lm_services();
+        #[cfg(feature = "train")]
+        if let Some(lm) = &state.causal_lm
+            && !causal_lms
+                .iter()
+                .any(|existing| existing.model_id() == lm.model_id())
+        {
+            causal_lms.push(lm.clone());
+        }
         let mut router =
             build_unified_router_with_extensions(state, applied.extensions, self.fallback);
-        if let Some(id) = self.default_chat_model {
+        if use_catalog {
+            catalog.default = self.default_chat_model;
+            router = router.layer(Extension(Arc::new(catalog)));
+        } else if let Some(id) = self.default_chat_model {
             router = router.layer(Extension(DefaultChatModel(id)));
         }
         let targets = match self.preload {
