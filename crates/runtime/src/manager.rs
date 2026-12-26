@@ -2,7 +2,7 @@
 //! memory-budget LRU eviction, idle TTL watchdog, and backend memory reclamation (`clade:RFC-109`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt,
     sync::{
         Arc, Mutex,
@@ -364,6 +364,35 @@ impl ModelManager {
 
     /// Registers a loadable model descriptor and its loader plugin in the catalog.
     pub fn register_model(&self, descriptor: ModelDescriptor, loader: Arc<dyn ModelLoader>) {
+        let slot = self.new_slot(descriptor, loader);
+        lock_or_recover(&self.inner.slots).insert(slot.descriptor.id.clone(), slot);
+    }
+
+    /// Registers a model only if its ID is vacant. The check and insertion are atomic.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::InvalidArgument`] for an existing ID, leaving its
+    /// loader, leases, and lifecycle state intact.
+    pub fn try_register_model(
+        &self,
+        descriptor: ModelDescriptor,
+        loader: Arc<dyn ModelLoader>,
+    ) -> Result<()> {
+        let slot = self.new_slot(descriptor, loader);
+        let mut slots = lock_or_recover(&self.inner.slots);
+        match slots.entry(slot.descriptor.id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(slot);
+                Ok(())
+            }
+            Entry::Occupied(entry) => Err(RuntimeError::InvalidArgument(format!(
+                "duplicate model ID '{}'",
+                entry.key()
+            ))),
+        }
+    }
+
+    fn new_slot(&self, descriptor: ModelDescriptor, loader: Arc<dyn ModelLoader>) -> ModelSlot {
         let keep_alive = descriptor
             .default_keep_alive_s
             .map(|s| {
@@ -374,8 +403,7 @@ impl ModelManager {
                 }
             })
             .or(Some(self.inner.default_keep_alive));
-        let id = descriptor.id.clone();
-        let slot = ModelSlot {
+        ModelSlot {
             descriptor,
             loader,
             state: ModelState::Unloaded,
@@ -391,9 +419,7 @@ impl ModelManager {
             loading_started_at_unix_ms: None,
             state_notify: Arc::new(Notify::new()),
             last_error: None,
-        };
-        let mut guard = lock_or_recover(&self.inner.slots);
-        guard.insert(id, slot);
+        }
     }
 
     /// Subscribes to live [`RuntimeEvent`] updates.
@@ -1125,6 +1151,31 @@ mod tests {
             source_path: None,
             default_keep_alive_s: None,
         }
+    }
+
+    #[test]
+    fn test_should_reject_duplicate_ids_without_replacing_the_original_slot() -> Result<()> {
+        let driver = Arc::new(MockDriver::new());
+        let manager = ModelManager::new(driver.clone(), RuntimeConfig::default());
+        let loader = Arc::new(FakeLoader {
+            allocated: Arc::clone(&driver.allocated),
+            load_calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        manager.try_register_model(desc("original", 123), loader.clone())?;
+        assert!(matches!(
+            manager.try_register_model(desc("original", 456), loader.clone()),
+            Err(RuntimeError::InvalidArgument(reason)) if reason.contains("original")
+        ));
+        assert!(
+            matches!(manager.list_models().as_slice(), [model] if model.descriptor.estimated_bytes == 123)
+        );
+
+        manager.register_model(desc("original", 456), loader);
+        assert!(
+            matches!(manager.list_models().as_slice(), [model] if model.descriptor.estimated_bytes == 456)
+        );
+        Ok(())
     }
 
     #[tokio::test]
