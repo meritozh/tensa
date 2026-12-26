@@ -516,10 +516,14 @@ async fn test_should_read_live_counters_only_for_the_selected_checkpoint() -> Re
         }
     }
 
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fixtures(root).await?;
     let host = TensaHost::builder()
+        .backend(backend)
         .data_dir(root)
         .register(Gemma4::new("first", root))
         .register(Gemma4::new("second", root))
