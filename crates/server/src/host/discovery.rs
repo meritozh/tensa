@@ -11,6 +11,20 @@ use serde::Deserialize;
 
 use super::{HostError, ModelSpec};
 
+/// Files required by `ace_music_rs_core::ModelManifest::load` and pipeline tokenizer loading.
+pub(super) const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "decoder/config.json",
+    "decoder/weights.safetensors",
+    "dit/config.json",
+    "dit/tokenizer/tokenizer.json",
+    "dit/weights.safetensors",
+    "lm/loop/config.json",
+    "lm/loop/weights.safetensors",
+    "lm/model.safetensors",
+    "lm/tokenizer.json",
+];
+
 /// A caller-selected source of local checkpoint specifications.
 pub trait ModelDiscovery: Send + Sync {
     /// Inspects local storage synchronously, without loading weights.
@@ -327,15 +341,7 @@ impl Family {
             | Self::CausalLm => {
                 has("config.json") && has("tokenizer.json") && complete_weights(dir)
             }
-            Self::AceMusic => [
-                "config.json",
-                "decoder/weights.safetensors",
-                "dit/weights.safetensors",
-                "lm/model.safetensors",
-                "lm/loop/weights.safetensors",
-            ]
-            .into_iter()
-            .all(has),
+            Self::AceMusic => ACE_MUSIC_REQUIRED_FILES.iter().copied().all(has),
             Self::FluxSchnell => has("flux1-schnell.safetensors") && has("ae.safetensors"),
             Self::UnlimitedSvg => {
                 has("config.json")

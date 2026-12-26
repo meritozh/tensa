@@ -159,3 +159,71 @@ async fn test_should_skip_cyclic_wan_layouts() -> Result<()> {
     assert!(cache.discover()?.is_empty());
     Ok(())
 }
+
+#[cfg(feature = "music")]
+#[tokio::test]
+async fn test_should_require_full_ace_music_inventory_during_discovery() -> Result<()> {
+    async fn write_ace_music(dir: &Path) -> Result<()> {
+        for rel in [
+            "config.json",
+            "decoder/config.json",
+            "decoder/weights.safetensors",
+            "dit/config.json",
+            "dit/tokenizer/tokenizer.json",
+            "dit/weights.safetensors",
+            "lm/loop/config.json",
+            "lm/loop/weights.safetensors",
+            "lm/model.safetensors",
+            "lm/tokenizer.json",
+        ] {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            fs::write(path, b"fixture").await?;
+        }
+        Ok(())
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = "ACE-Music--ACE-Music-V1-Flash";
+    let fallback = root.join(format!("models--{repo}/snapshots/aaa"));
+    let main = root.join(format!("models--{repo}/snapshots/zzz"));
+    write_ace_music(&fallback).await?;
+    write_ace_music(&main).await?;
+    let refs = root.join(format!("models--{repo}/refs"));
+    fs::create_dir_all(&refs).await?;
+    fs::write(refs.join("main"), "zzz\n").await?;
+
+    let cache = HfCache::new(root).families([Family::AceMusic]);
+    // Complete main revision is selected.
+    let found = cache.discover()?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path(), Some(main.as_path()));
+
+    // Missing any required config or tokenizer skips the partial main snapshot and falls back.
+    for required in [
+        "lm/loop/config.json",
+        "dit/config.json",
+        "decoder/config.json",
+        "lm/tokenizer.json",
+        "dit/tokenizer/tokenizer.json",
+    ] {
+        let missing = main.join(required);
+        fs::remove_file(&missing).await?;
+        let found = cache.discover()?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].path(),
+            Some(fallback.as_path()),
+            "partial snapshot missing {required} should not shadow fallback"
+        );
+        // Explicit AceMusic::validate rejects the same incomplete directory.
+        let spec: tensa_server::host::ModelSpec =
+            tensa_server::host::AceMusic::new("music", &main).into();
+        assert!(spec.validate().is_err());
+        fs::write(&missing, b"fixture").await?;
+    }
+    Ok(())
+}

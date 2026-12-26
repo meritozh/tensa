@@ -43,12 +43,8 @@ impl AceMusic {
     }
     fn check(&self) -> Result<(), HostError> {
         self.depth()?;
-        self.source.validate(&[
-            "config.json",
-            "decoder/weights.safetensors",
-            "dit/weights.safetensors",
-            "lm/model.safetensors",
-        ])
+        self.source
+            .validate(crate::host::discovery::ACE_MUSIC_REQUIRED_FILES)
     }
     fn install(
         &self,
