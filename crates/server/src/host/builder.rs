@@ -8,6 +8,7 @@ use tensa_runtime::ModelManager;
 use super::{
     AcquireOptions, ArtifactStore, Backend, CapabilityPlugin, HostError, JobManager, ModelSpec,
     PluginContext, RuntimeConfig, ShutdownSignal, TensaHost, config::RegistrationMode,
+    lifecycle::HostParts,
 };
 use crate::{
     AppliedPlugins, TensaServerState, build_unified_router_with_extensions,
@@ -218,6 +219,47 @@ impl HostBuilder {
     /// # Errors
     /// Returns the first configuration, backend, store, registration or loading failure.
     pub async fn build(self) -> Result<TensaHost, HostError> {
+        if self.signal.is_triggered() {
+            return Err(HostError::ShuttingDown);
+        }
+        let built = tokio::task::spawn_blocking(move || self.build_sync()).await??;
+        let BuiltHost {
+            mut parts,
+            targets,
+            options,
+        } = built;
+
+        let cleanup_standalone = async |parts: &mut HostParts| {
+            #[cfg(feature = "train")]
+            {
+                parts.train.shutdown_all().await;
+                for lm in &parts.causal_lms {
+                    lm.shutdown().await;
+                }
+            }
+            let _ = parts;
+        };
+
+        for id in targets {
+            if parts.signal.is_triggered() {
+                break;
+            }
+            tracing::info!(model = %id, "pre-loading model on startup");
+            if let Err(err) = parts.models.preload(&id, options.clone()).await {
+                parts.models.unload_all_idle().await;
+                cleanup_standalone(&mut parts).await;
+                return Err(err.into());
+            }
+        }
+        if parts.signal.is_triggered() {
+            parts.models.unload_all_idle().await;
+            cleanup_standalone(&mut parts).await;
+            return Err(HostError::ShuttingDown);
+        }
+        Ok(TensaHost::new(parts))
+    }
+
+    fn build_sync(self) -> Result<BuiltHost, HostError> {
         self.validate()?;
         let backend = match self.backend {
             Some(backend) => backend,
@@ -230,15 +272,20 @@ impl HostBuilder {
             .unwrap_or_else(|| PathBuf::from("./tensa-data"));
         let artifacts = match self.artifacts {
             Some(store) => store,
-            None => ArtifactStore::open(&dir)?,
+            None => ArtifactStore::open(&dir).map_err(|source| HostError::ArtifactStore {
+                path: dir.clone(),
+                source,
+            })?,
         };
+        let jobs = self.jobs.unwrap_or_default();
         let mut state = TensaServerState::new(
             models.clone(),
-            self.jobs.unwrap_or_default(),
+            jobs.clone(),
             artifacts,
             env!("CARGO_PKG_VERSION"),
         );
         state.shutdown = self.signal.clone();
+        let active_work = state.active_work.clone();
         let mut ctx = PluginContext {
             models: &models,
             server_state: &mut state,
@@ -282,6 +329,10 @@ impl HostBuilder {
         {
             return Err(HostError::DuplicateModelId(lm.model_id().into()));
         }
+        #[cfg(feature = "train")]
+        let train = state.train.clone();
+        #[cfg(feature = "train")]
+        let causal_lms: Vec<_> = state.causal_lm.clone().into_iter().collect();
         let mut router =
             build_unified_router_with_extensions(state, applied.extensions, self.fallback);
         if let Some(id) = self.default_chat_model {
@@ -301,25 +352,27 @@ impl HostBuilder {
             keep_alive: self.compatibility.then_some(ttl),
             pin: false,
         };
-        for id in targets {
-            if self.signal.is_triggered() {
-                break;
-            }
-            tracing::info!(model = %id, "pre-loading model on startup");
-            if let Err(err) = models.preload(&id, options.clone()).await {
-                models.unload_all_idle().await;
-                return Err(err.into());
-            }
-        }
-        if self.signal.is_triggered() {
-            models.unload_all_idle().await;
-            return Err(HostError::ShuttingDown);
-        }
-        Ok(TensaHost::new(
-            router,
-            models,
-            self.signal,
-            applied.advertised_capabilities,
-        ))
+        Ok(BuiltHost {
+            parts: HostParts {
+                router,
+                models,
+                jobs,
+                active_work,
+                signal: self.signal,
+                capabilities: applied.advertised_capabilities,
+                #[cfg(feature = "train")]
+                train,
+                #[cfg(feature = "train")]
+                causal_lms,
+            },
+            targets,
+            options,
+        })
     }
+}
+
+struct BuiltHost {
+    parts: HostParts,
+    targets: Vec<String>,
+    options: AcquireOptions,
 }

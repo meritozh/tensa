@@ -453,3 +453,101 @@ async fn invalid_configuration_fails_before_opening_stores() -> Result<()> {
     assert!(!data.exists());
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn build_offloads_blocking_registration_off_async_executor() -> Result<()> {
+    #[derive(Debug)]
+    struct SlowPlugin;
+    impl CapabilityPlugin for SlowPlugin {
+        fn name(&self) -> &'static str {
+            "slow-init"
+        }
+        fn register(
+            &self,
+            _: &mut PluginContext<'_>,
+        ) -> Result<Option<PluginRegistration>, String> {
+            std::thread::sleep(Duration::from_millis(120));
+            Ok(None)
+        }
+    }
+
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let ticks_bg = Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            ticks_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path())
+        .plugin(Box::new(SlowPlugin))
+        .build()
+        .await?;
+    // On a current-thread runtime, the concurrent timer task could only advance while
+    // `build()` executed `SlowPlugin::register` off the async executor thread.
+    assert!(
+        ticks.load(Ordering::SeqCst) > 0,
+        "blocking plugin registration stalled the current-thread Tokio runtime"
+    );
+    ticker.await?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_externally_mounted_sse_body_to_drain() -> Result<()> {
+    use axum::response::sse::{Event, Sse};
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let fixture = Fixture::default();
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path())
+        .plugin(Box::new(fixture.clone()))
+        .preload(Preload::All)
+        .fallback(Router::new().route(
+            "/events",
+            get(|| async {
+                Sse::new(futures_util::stream::pending::<
+                    Result<Event, std::convert::Infallible>,
+                >())
+            }),
+        ))
+        .build()
+        .await?;
+    assert_eq!(fixture.0.load(Ordering::SeqCst), 2);
+
+    let router = host.router();
+    let response = router
+        .oneshot(Request::get("/events").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Spawn shutdown while the SSE body has not yet been drained/dropped.
+    let shutdown_task = tokio::spawn(host.shutdown());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown completed while externally mounted SSE body was still alive"
+    );
+
+    // Draining the body observes the shutdown signal, releases the request guard,
+    // and lets host shutdown finish and unload the preloaded model.
+    assert!(
+        timeout(Duration::from_secs(1), to_bytes(response.into_body(), 1024))
+            .await??
+            .is_empty()
+    );
+    timeout(Duration::from_secs(3), shutdown_task).await???;
+    assert_eq!(fixture.0.load(Ordering::SeqCst), 0);
+    Ok(())
+}

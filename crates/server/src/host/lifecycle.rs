@@ -10,8 +10,8 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use futures_util::StreamExt;
-use tensa_runtime::{ModelManager, WatchdogHandle};
+use futures_util::{StreamExt, stream};
+use tensa_runtime::{JobManager, ModelManager, WatchdogHandle};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, watch},
@@ -97,7 +97,7 @@ pub(crate) struct UpgradeGuard {
 }
 
 async fn guard_request(State(control): State<HostControl>, req: Request, next: Next) -> Response {
-    let Ok(_guard) = control.begin() else {
+    let Ok(guard) = control.begin() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     #[cfg(feature = "realtime")]
@@ -108,26 +108,48 @@ async fn guard_request(State(control): State<HostControl>, req: Request, next: N
         {
             req.extensions_mut().insert(UpgradeGuard {
                 signal: control.signal.clone(),
-                _active: _guard.clone(),
+                _active: guard.clone(),
             });
         }
         req
     };
     let response = next.run(req).await;
     // Some protocols (including third-party SSE routes) don't consume
-    // the platform shutdown signal themselves.
+    // the platform shutdown signal themselves. Keep `guard` alive inside the
+    // streaming body so host shutdown waits for externally mounted SSE bodies
+    // to finish or drop before stopping the watchdog and unloading models.
     if response
         .headers()
         .get(header::CONTENT_TYPE)
         .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"))
     {
         return response.map(|body| {
-            Body::from_stream(body.into_data_stream().take_until(async move {
-                control.signal.wait().await;
-            }))
+            let signal = control.signal.clone();
+            let inner = Box::pin(body.into_data_stream().take_until(async move {
+                signal.wait().await;
+            }));
+            Body::from_stream(stream::unfold(
+                (inner, guard),
+                |(mut inner, guard)| async move {
+                    inner.next().await.map(|item| (item, (inner, guard)))
+                },
+            ))
         });
     }
     response
+}
+
+pub(super) struct HostParts {
+    pub router: Router,
+    pub models: ModelManager,
+    pub jobs: JobManager,
+    pub active_work: watch::Sender<()>,
+    pub signal: ShutdownSignal,
+    pub capabilities: Vec<String>,
+    #[cfg(feature = "train")]
+    pub train: crate::train::TrainSessionManager,
+    #[cfg(feature = "train")]
+    pub causal_lms: Vec<crate::causal_lm::CausalLmService>,
 }
 
 /// Owns the shared runtime, router and idle watchdog. Drop requests cancellation
@@ -136,8 +158,13 @@ async fn guard_request(State(control): State<HostControl>, req: Request, next: N
 pub struct TensaHost {
     router: Router,
     control: HostControl,
+    jobs: JobManager,
     capabilities: Vec<String>,
     watchdog: Option<WatchdogHandle>,
+    #[cfg(feature = "train")]
+    train: crate::train::TrainSessionManager,
+    #[cfg(feature = "train")]
+    causal_lms: Vec<crate::causal_lm::CausalLmService>,
 }
 
 impl TensaHost {
@@ -146,18 +173,13 @@ impl TensaHost {
         HostBuilder::default()
     }
 
-    pub(super) fn new(
-        router: Router,
-        models: ModelManager,
-        signal: ShutdownSignal,
-        capabilities: Vec<String>,
-    ) -> Self {
+    pub(super) fn new(parts: HostParts) -> Self {
         let control = HostControl {
-            models,
-            signal,
-            active: watch::channel(()).0,
+            models: parts.models,
+            signal: parts.signal,
+            active: parts.active_work,
         };
-        let router = router.layer(middleware::from_fn_with_state(
+        let router = parts.router.layer(middleware::from_fn_with_state(
             control.clone(),
             guard_request,
         ));
@@ -165,8 +187,13 @@ impl TensaHost {
         Self {
             router,
             control,
-            capabilities,
+            jobs: parts.jobs,
+            capabilities: parts.capabilities,
             watchdog,
+            #[cfg(feature = "train")]
+            train: parts.train,
+            #[cfg(feature = "train")]
+            causal_lms: parts.causal_lms,
         }
     }
 
@@ -236,17 +263,34 @@ impl TensaHost {
         }
     }
 
-    /// Signals shutdown, drains embedded listeners and operations (three seconds),
-    /// stops the watchdog (two seconds) and unloads idle models (three seconds).
+    /// Signals shutdown, cancels background jobs, drains embedded listeners, SSE streams
+    /// and tracked background workers (three seconds), stops standalone services (three
+    /// seconds), stops the watchdog (two seconds) and unloads idle models (three seconds).
     /// External listener owners must drain their own connections and response bodies.
     ///
     /// # Errors
     /// Returns the first timeout or task failure after attempting every cleanup phase.
     pub async fn shutdown(mut self) -> Result<(), HostError> {
         self.control.request_shutdown();
+        let _ = self.jobs.cancel_all_active();
         let drain = timeout(GRACEFUL_DRAIN_TIMEOUT, self.control.active.closed())
             .await
             .map_err(|_| HostError::ShutdownTimeout("active connections and requests"));
+        #[cfg(feature = "train")]
+        let standalone = {
+            let train = self.train.clone();
+            let causal_lms = std::mem::take(&mut self.causal_lms);
+            timeout(Duration::from_secs(3), async move {
+                train.shutdown_all().await;
+                for lm in causal_lms {
+                    lm.shutdown().await;
+                }
+            })
+            .await
+            .map_err(|_| HostError::ShutdownTimeout("standalone services"))
+        };
+        #[cfg(not(feature = "train"))]
+        let standalone: Result<(), HostError> = Ok(());
         let stop = if let Some(watchdog) = self.watchdog.take() {
             timeout(Duration::from_secs(2), watchdog.try_stop())
                 .await
@@ -267,13 +311,14 @@ impl TensaHost {
         .await
         .map_err(|_| HostError::ShutdownTimeout("idle models"))
         .and_then(|result| result.map_err(HostError::from));
-        drain.and(stop).and(unload)
+        drain.and(standalone).and(stop).and(unload)
     }
 }
 
 impl Drop for TensaHost {
     fn drop(&mut self) {
         self.control.request_shutdown();
+        let _ = self.jobs.cancel_all_active();
     }
 }
 
@@ -336,6 +381,128 @@ mod tests {
         let mut response = String::new();
         timeout(GRACEFUL_DRAIN_TIMEOUT, client.read_to_string(&mut response)).await??;
         assert!(response.starts_with("HTTP/1.1 101"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_and_drains_tracked_background_job_before_unload() -> anyhow::Result<()>
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use tensa_runtime::{
+            LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, RuntimeError,
+        };
+
+        #[derive(Debug)]
+        struct DummyLoaded(Arc<AtomicBool>);
+        impl Drop for DummyLoaded {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl LoadedModel for DummyLoaded {
+            fn memory_bytes(&self) -> u64 {
+                0
+            }
+            fn capabilities(&self) -> &[ModelCapability] {
+                &[ModelCapability::Music]
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        #[derive(Debug)]
+        struct DummyLoader(Arc<AtomicBool>);
+        impl ModelLoader for DummyLoader {
+            fn load(&self, _: &ModelDescriptor) -> Result<Box<dyn LoadedModel>, RuntimeError> {
+                Ok(Box::new(DummyLoaded(Arc::clone(&self.0))))
+            }
+        }
+
+        #[derive(Debug)]
+        struct BgJobPlugin {
+            unloaded: Arc<AtomicBool>,
+            lease_acquired: Arc<Notify>,
+            job_finished: Arc<AtomicBool>,
+        }
+        impl crate::CapabilityPlugin for BgJobPlugin {
+            fn name(&self) -> &'static str {
+                "bg-job-fixture"
+            }
+            fn register(
+                &self,
+                ctx: &mut crate::PluginContext<'_>,
+            ) -> Result<Option<crate::PluginRegistration>, String> {
+                let desc = ModelDescriptor {
+                    id: "bg-model".into(),
+                    family: "fixture".into(),
+                    capabilities: vec![ModelCapability::Music],
+                    estimated_bytes: 0,
+                    source_path: None,
+                    default_keep_alive_s: Some(300),
+                };
+                ctx.models
+                    .try_register_model(desc, Arc::new(DummyLoader(Arc::clone(&self.unloaded))))
+                    .map_err(|e| e.to_string())?;
+                let models = ctx.models.clone();
+                let jobs = ctx.server_state.jobs.clone();
+                let work_guard = ctx.server_state.active_work.subscribe();
+                let lease_acquired = Arc::clone(&self.lease_acquired);
+                let job_finished = Arc::clone(&self.job_finished);
+                let (_rec, cancel_token) = jobs.create(ModelCapability::Music, "bg-model");
+                tokio::spawn(async move {
+                    let _guard = work_guard;
+                    let Ok(lease) = models.acquire("bg-model", AcquireOptions::default()).await
+                    else {
+                        return;
+                    };
+                    lease_acquired.notify_one();
+                    while !cancel_token.is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    drop(lease);
+                    job_finished.store(true, Ordering::SeqCst);
+                });
+                Ok(Some(crate::PluginRegistration {
+                    registered_models: vec!["bg-model".into()],
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let device = match DefaultBackend::open() {
+            Err(BackendError::NoDevice) => return Ok(()),
+            result => result?,
+        };
+        let dir = tempfile::tempdir()?;
+        let unloaded = Arc::new(AtomicBool::new(false));
+        let lease_acquired = Arc::new(Notify::new());
+        let job_finished = Arc::new(AtomicBool::new(false));
+        let host = TensaHost::builder()
+            .backend(Arc::new(device).into())
+            .data_dir(dir.path())
+            .plugin(Box::new(BgJobPlugin {
+                unloaded: Arc::clone(&unloaded),
+                lease_acquired: Arc::clone(&lease_acquired),
+                job_finished: Arc::clone(&job_finished),
+            }))
+            .build()
+            .await?;
+
+        timeout(GRACEFUL_DRAIN_TIMEOUT, lease_acquired.notified()).await?;
+        let control = host.control();
+        let _retained_router = host.router();
+        host.shutdown().await?;
+        assert!(
+            job_finished.load(Ordering::SeqCst),
+            "background job did not finish before shutdown returned"
+        );
+        assert!(
+            unloaded.load(Ordering::SeqCst),
+            "model remained resident after background job cancelled during shutdown"
+        );
+        assert_eq!(control.status().loaded_models, 0);
         Ok(())
     }
 }

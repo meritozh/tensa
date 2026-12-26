@@ -41,6 +41,15 @@ pub enum HostError {
     /// The platform backend could not be initialized.
     #[error("backend initialization failed: {0}")]
     Backend(String),
+    /// Opening the local artifact store failed.
+    #[error("failed to open artifact store at {}: {source}", path.display())]
+    ArtifactStore {
+        /// Data directory passed to the artifact store.
+        path: PathBuf,
+        /// Underlying store initialization error.
+        #[source]
+        source: tensa_runtime::RuntimeError,
+    },
     /// A runtime or artifact store operation failed.
     #[error(transparent)]
     Runtime(#[from] tensa_runtime::RuntimeError),

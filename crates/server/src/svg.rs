@@ -523,8 +523,13 @@ async fn handle_vectorize_svg(
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
     let title: String = parsed.title.chars().take(120).collect();
+    let _work_guard = state.track_background_work();
 
     tokio::spawn(async move {
+        let _work_guard = _work_guard;
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            return;
+        }
         let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
         let _ = bg_state.jobs.update_progress(
             &bg_job_id,
@@ -543,6 +548,10 @@ async fn handle_vectorize_svg(
                 return;
             }
         };
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            drop(lease);
+            return;
+        }
         let Some(engine_arc) = lease
             .downcast_ref::<LoadedUnlimitedSvg>()
             .and_then(LoadedUnlimitedSvg::engine)
@@ -710,7 +719,12 @@ async fn handle_trace_svg_stream(
 
     let bg_state = state.clone();
     let bg_model_id = model_id.clone();
+    let _work_guard = state.track_background_work();
     tokio::spawn(async move {
+        let _work_guard = _work_guard;
+        if cancel_worker.load(Ordering::Relaxed) || bg_state.shutdown.is_triggered() {
+            return;
+        }
         let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
         let _ = tx
             .send(
