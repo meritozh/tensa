@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(any(target_os = "macos", feature = "cuda"))]
 
+mod common;
+
 use std::{
     any::Any,
     sync::{
@@ -18,9 +20,10 @@ use axum::{
     http::{Request, StatusCode},
     routing::get,
 };
+use common::open_backend_or_skip;
 use serde_json::Value;
 use tensa_server::host::{
-    AcquireOptions, ArtifactStore, Backend, CapabilityPlugin, HostError, JobManager, LoadedModel,
+    AcquireOptions, ArtifactStore, CapabilityPlugin, HostError, JobManager, LoadedModel,
     ModelCapability, ModelDescriptor, ModelLoader, ModelState, PluginContext, PluginRegistration,
     Preload, RuntimeConfig, RuntimeError, RuntimeEvent, ShutdownSignal, TensaHost,
 };
@@ -106,13 +109,16 @@ async fn request(host: &TensaHost, uri: &str) -> Result<String> {
 
 #[tokio::test]
 async fn router_control_and_preload_share_one_runtime() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let fixture = Fixture::default();
     let signal = ShutdownSignal::new();
     let jobs = JobManager::new();
     let (job, _) = jobs.create(ModelCapability::Asr, "a");
     let host = TensaHost::builder()
-        .backend(Backend::open()?)
+        .backend(backend)
         .data_dir(dir.path())
         .jobs(jobs)
         .artifacts(ArtifactStore::open(dir.path())?)
@@ -173,10 +179,27 @@ async fn router_control_and_preload_share_one_runtime() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_should_report_missing_device_before_opening_stores() -> Result<()> {
+    if open_backend_or_skip()?.is_some() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("unused");
+    let result = TensaHost::builder().data_dir(&data).build().await;
+    assert!(matches!(result, Err(HostError::Backend(_))));
+    assert!(!data.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_preload_reclaims_earlier_models() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let fixture = Fixture::default();
     let result = TensaHost::builder()
+        .backend(backend)
         .data_dir(dir.path())
         .plugin(Box::new(fixture.clone()))
         .preload(Preload::Models(vec!["a".into(), "missing".into()]))
@@ -193,9 +216,13 @@ async fn failed_preload_reclaims_earlier_models() -> Result<()> {
 
 #[tokio::test]
 async fn watchdog_expires_models_and_drop_releases_loaders() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let fixture = Fixture::default();
     let host = TensaHost::builder()
+        .backend(backend)
         .data_dir(dir.path())
         .plugin(Box::new(fixture.clone()))
         .runtime(RuntimeConfig {
@@ -235,8 +262,15 @@ async fn watchdog_expires_models_and_drop_releases_loaders() -> Result<()> {
 
 #[tokio::test]
 async fn tcp_shutdown_drains_live_events_and_releases_listener() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
-    let host = TensaHost::builder().data_dir(dir.path()).build().await?;
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path())
+        .build()
+        .await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(host.serve_tcp(listener));
@@ -258,9 +292,16 @@ async fn tcp_shutdown_drains_live_events_and_releases_listener() -> Result<()> {
 #[tokio::test]
 async fn uds_shutdown_preserves_the_callers_socket() -> Result<()> {
     use tokio::net::{UnixListener, UnixStream};
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("host.sock");
-    let host = TensaHost::builder().data_dir(dir.path()).build().await?;
+    let host = TensaHost::builder()
+        .backend(backend)
+        .data_dir(dir.path())
+        .build()
+        .await?;
     let task = tokio::spawn(host.serve_uds(UnixListener::bind(&path)?));
     let mut stream = UnixStream::connect(&path).await?;
     stream
@@ -303,6 +344,9 @@ async fn reject_duplicate_ids_before_checkpoint_io() {
 #[tokio::test]
 async fn qwen_local_checkpoint_uses_the_selected_conversation_store() -> Result<()> {
     use tensa_server::host::{Conversations, Qwen4};
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     tokio::fs::write(root.join("config.json"), "{}").await?;
@@ -319,6 +363,7 @@ async fn qwen_local_checkpoint_uses_the_selected_conversation_store() -> Result<
         (Conversations::Sqlite(db.clone()), true),
     ] {
         let host = TensaHost::builder()
+            .backend(backend.clone())
             .data_dir(root)
             .register(Qwen4::new("custom", root))
             .conversations(store)
@@ -354,8 +399,12 @@ async fn qwen_local_checkpoint_uses_the_selected_conversation_store() -> Result<
 #[tokio::test]
 async fn shutdown_terminates_application_sse_without_a_platform_subscription() -> Result<()> {
     use axum::response::sse::{Event, Sse};
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let host = TensaHost::builder()
+        .backend(backend)
         .data_dir(dir.path())
         .fallback(Router::new().route(
             "/events",
