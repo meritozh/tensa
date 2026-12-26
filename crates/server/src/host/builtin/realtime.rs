@@ -85,6 +85,9 @@ impl From<Realtime> for ModelSpec {
 }
 
 impl Adapter for Realtime {
+    fn singleton(&self) -> Option<&'static str> {
+        Some("Realtime")
+    }
     fn validate(&self) -> Result<(), HostError> {
         if [&self.atd, &self.thinker, &self.tts]
             .iter()
@@ -101,6 +104,7 @@ impl Adapter for Realtime {
         _: &Backend,
         ctx: &mut PluginContext<'_>,
         _: RegistrationMode,
+        _: &Conversations,
     ) -> Result<PluginRegistration, HostError> {
         let models = ctx.models.list_models();
         for (id, family) in [

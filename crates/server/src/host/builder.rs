@@ -1,0 +1,325 @@
+//! Explicit initialization and validation of a host.
+
+use std::{collections::HashSet, path::PathBuf, time::Duration};
+
+use axum::{Extension, Router};
+use tensa_runtime::ModelManager;
+
+use super::{
+    AcquireOptions, ArtifactStore, Backend, CapabilityPlugin, HostError, JobManager, ModelSpec,
+    PluginContext, RuntimeConfig, ShutdownSignal, TensaHost, config::RegistrationMode,
+};
+use crate::{
+    AppliedPlugins, TensaServerState, build_unified_router_with_extensions,
+    chat_dispatch::DefaultChatModel,
+};
+
+/// Managed checkpoints to load before the host becomes available.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum Preload {
+    /// Load only on first use.
+    #[default]
+    None,
+    /// Load checkpoints recommended by their registration plugins.
+    Recommended,
+    /// Load these canonical IDs in order.
+    Models(Vec<String>),
+    /// Load all runtime slots, subject to ordinary admission and eviction.
+    All,
+}
+
+/// Qwen conversation and Studio settings storage, opened only when Qwen is registered.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum Conversations {
+    /// Use conversations.sqlite3 under the data directory.
+    #[default]
+    Default,
+    /// Open an explicit SQLite database.
+    Sqlite(PathBuf),
+    /// Use a private in-memory SQLite database.
+    InMemory,
+    /// Disable persistence and conversation storage.
+    Disabled,
+}
+
+/// Configuration for a single shared inference runtime. Setters apply in call order.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct HostBuilder {
+    data_dir: Option<PathBuf>,
+    backend: Option<Backend>,
+    runtime: RuntimeConfig,
+    jobs: Option<JobManager>,
+    artifacts: Option<ArtifactStore>,
+    conversations: Conversations,
+    signal: ShutdownSignal,
+    specs: Vec<ModelSpec>,
+    plugins: Vec<Box<dyn CapabilityPlugin>>,
+    default_chat_model: Option<String>,
+    preload: Preload,
+    fallback: Option<Router>,
+    compatibility: bool,
+}
+
+impl HostBuilder {
+    /// Sets the local store directory (default ./tensa-data).
+    pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(dir.into());
+        self
+    }
+
+    /// Reuses an existing platform backend instead of opening one.
+    pub fn backend(mut self, backend: Backend) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    /// Replaces all runtime settings.
+    pub fn runtime(mut self, config: RuntimeConfig) -> Self {
+        self.runtime = config;
+        self
+    }
+
+    /// Overrides the shared device memory budget.
+    pub fn memory_budget_bytes(mut self, bytes: u64) -> Self {
+        self.runtime.memory_budget_bytes = Some(bytes);
+        self
+    }
+
+    /// Sets the default model idle TTL.
+    pub fn keep_alive(mut self, duration: Duration) -> Self {
+        self.runtime.default_keep_alive = duration;
+        self
+    }
+
+    /// Shares an existing job manager.
+    pub fn jobs(mut self, jobs: JobManager) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Shares an existing artifact store.
+    pub fn artifacts(mut self, store: ArtifactStore) -> Self {
+        self.artifacts = Some(store);
+        self
+    }
+
+    /// Configures conversation persistence.
+    pub fn conversations(mut self, store: Conversations) -> Self {
+        self.conversations = store;
+        self
+    }
+
+    /// Coordinates shutdown with the embedding application.
+    pub fn shutdown_signal(mut self, signal: ShutdownSignal) -> Self {
+        self.signal = signal;
+        self
+    }
+
+    /// Appends a local model or service. Register components before compositions.
+    pub fn register(mut self, model: impl Into<ModelSpec>) -> Self {
+        self.specs.push(model.into());
+        self
+    }
+
+    /// Appends registrations in iteration order.
+    pub fn register_all(mut self, models: impl IntoIterator<Item = ModelSpec>) -> Self {
+        self.specs.extend(models);
+        self
+    }
+
+    /// Applies a custom capability after built-in registrations.
+    pub fn plugin(mut self, plugin: Box<dyn CapabilityPlugin>) -> Self {
+        self.plugins.push(plugin);
+        self
+    }
+
+    /// Sets the canonical chat checkpoint to use for requests that omit the model.
+    pub fn default_chat_model(mut self, id: impl Into<String>) -> Self {
+        self.default_chat_model = Some(id.into());
+        self
+    }
+
+    /// Selects startup model loading.
+    pub fn preload(mut self, policy: Preload) -> Self {
+        self.preload = policy;
+        self
+    }
+
+    /// Merges an application fallback, such as a static Studio router.
+    pub fn fallback(self, router: Router) -> Self {
+        self.optional_fallback(Some(router))
+    }
+
+    /// Sets or clears the application fallback.
+    pub fn optional_fallback(mut self, router: Option<Router>) -> Self {
+        self.fallback = router;
+        self
+    }
+
+    /// Uses daemon validation, stores, alias defaults and preload conventions.
+    /// Does not install process signal handlers or advertise any endpoint.
+    pub fn serve_compatibility(mut self) -> Self {
+        self.compatibility = true;
+        self
+    }
+
+    fn validate(&self) -> Result<(), HostError> {
+        if self.signal.is_triggered() {
+            return Err(HostError::ShuttingDown);
+        }
+        if self.runtime.watchdog_interval.is_zero() {
+            return Err(HostError::InvalidConfiguration(
+                "watchdog interval must be positive".into(),
+            ));
+        }
+        let mut names = HashSet::new();
+        for id in self.specs.iter().filter_map(ModelSpec::id) {
+            if !names.insert(id) {
+                return Err(HostError::DuplicateModelId(id.into()));
+            }
+        }
+        let mut singletons = HashSet::new();
+        for spec in &self.specs {
+            if let Some(kind) = spec.0.singleton()
+                && !singletons.insert(kind)
+            {
+                return Err(HostError::InvalidConfiguration(format!(
+                    "only one {kind} registration is supported"
+                )));
+            }
+            for alias in spec.aliases() {
+                if !names.insert(alias) {
+                    return Err(HostError::AliasConflict(alias.clone()));
+                }
+            }
+        }
+        if let Some(id) = &self.default_chat_model
+            && !self.specs.iter().any(|spec| {
+                spec.id() == Some(id.as_str())
+                    && matches!(spec.0.singleton(), Some("Gemma4" | "Qwen4" | "CausalLm"))
+            })
+        {
+            return Err(HostError::UnknownModel(id.clone()));
+        }
+        if !self.compatibility {
+            for spec in &self.specs {
+                spec.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates local specifications, assembles the router, preloads models and
+    /// starts one watchdog. Does not bind a listener.
+    ///
+    /// # Errors
+    /// Returns the first configuration, backend, store, registration or loading failure.
+    pub async fn build(self) -> Result<TensaHost, HostError> {
+        self.validate()?;
+        let backend = match self.backend {
+            Some(backend) => backend,
+            None => Backend::open()?,
+        };
+        let ttl = self.runtime.default_keep_alive;
+        let models = ModelManager::new(backend.driver()?, self.runtime);
+        let dir = self
+            .data_dir
+            .unwrap_or_else(|| PathBuf::from("./tensa-data"));
+        let artifacts = match self.artifacts {
+            Some(store) => store,
+            None => ArtifactStore::open(&dir)?,
+        };
+        let mut state = TensaServerState::new(
+            models.clone(),
+            self.jobs.unwrap_or_default(),
+            artifacts,
+            env!("CARGO_PKG_VERSION"),
+        );
+        state.shutdown = self.signal.clone();
+        let mut ctx = PluginContext {
+            models: &models,
+            server_state: &mut state,
+            data_dir: &dir,
+            default_keep_alive_s: ttl
+                .as_secs()
+                .saturating_add(u64::from(ttl.subsec_nanos() != 0)),
+        };
+        let mode = if self.compatibility {
+            RegistrationMode::Serve
+        } else {
+            RegistrationMode::Explicit
+        };
+        let mut applied = AppliedPlugins::default();
+        for spec in self.specs {
+            applied.include(
+                spec.0
+                    .apply(&backend, &mut ctx, mode, &self.conversations)?,
+            );
+        }
+        for plugin in self.plugins {
+            if let Some(reg) = plugin
+                .register(&mut ctx)
+                .map_err(|reason| HostError::Plugin {
+                    name: plugin.name().into(),
+                    reason,
+                })?
+            {
+                applied.include(reg);
+            }
+        }
+        let mut ids = HashSet::new();
+        for id in &applied.registered_models {
+            if !ids.insert(id.as_str()) {
+                return Err(HostError::DuplicateModelId(id.clone()));
+            }
+        }
+        #[cfg(feature = "train")]
+        if let Some(lm) = &state.causal_lm
+            && ids.contains(lm.model_id())
+        {
+            return Err(HostError::DuplicateModelId(lm.model_id().into()));
+        }
+        let mut router =
+            build_unified_router_with_extensions(state, applied.extensions, self.fallback);
+        if let Some(id) = self.default_chat_model {
+            router = router.layer(Extension(DefaultChatModel(id)));
+        }
+        let targets = match self.preload {
+            Preload::None => Vec::new(),
+            Preload::Recommended => applied.preload_models,
+            Preload::Models(ids) => ids,
+            Preload::All => models
+                .list_models()
+                .into_iter()
+                .map(|m| m.descriptor.id)
+                .collect(),
+        };
+        let options = AcquireOptions {
+            keep_alive: self.compatibility.then_some(ttl),
+            pin: false,
+        };
+        for id in targets {
+            if self.signal.is_triggered() {
+                break;
+            }
+            tracing::info!(model = %id, "pre-loading model on startup");
+            if let Err(err) = models.preload(&id, options.clone()).await {
+                models.unload_all_idle().await;
+                return Err(err.into());
+            }
+        }
+        if self.signal.is_triggered() {
+            models.unload_all_idle().await;
+            return Err(HostError::ShuttingDown);
+        }
+        Ok(TensaHost::new(
+            router,
+            models,
+            self.signal,
+            applied.advertised_capabilities,
+        ))
+    }
+}

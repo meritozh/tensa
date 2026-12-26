@@ -4,16 +4,13 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     fmt,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, DeviceKind, MetalTier};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
     error::{Result, RuntimeError},
@@ -322,19 +319,27 @@ impl Drop for ModelLease {
     }
 }
 
-/// Handle controlling the background idle-TTL watchdog task.
+/// Handle controlling the background idle-TTL watchdog task. Dropping it requests
+/// cancellation after the current sweep, without interrupting a model unload.
 #[derive(Debug)]
 pub struct WatchdogHandle {
-    shutdown: Arc<AtomicBool>,
+    shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WatchdogHandle {
     /// Signals the watchdog loop to exit and awaits completion.
     pub async fn stop(self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        self.task.abort();
-        let _ = self.task.await;
+        let _ = self.try_stop().await;
+    }
+
+    /// Requests cancellation and reports task failure to the runtime owner.
+    ///
+    /// # Errors
+    /// Returns the join error if the task panicked or was aborted.
+    pub async fn try_stop(self) -> std::result::Result<(), tokio::task::JoinError> {
+        let _ = self.shutdown.send(());
+        self.task.await
     }
 }
 
@@ -937,15 +942,15 @@ impl ModelManager {
     pub fn spawn_watchdog(&self) -> WatchdogHandle {
         let manager = self.clone();
         let interval = self.inner.watchdog_interval;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_flag = Arc::clone(&shutdown);
+        let (shutdown, mut stop) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticker.tick().await;
-                if shutdown_flag.load(Ordering::Relaxed) {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    _ = ticker.tick() => {}
                 }
                 let _ = manager.sweep_expired().await;
             }

@@ -5,7 +5,7 @@ use std::{fmt::Debug, path::Path, sync::Arc, time::Duration};
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 use tensa::Backend as _;
 
-use super::HostError;
+use super::{Conversations, HostError};
 use crate::{PluginContext, PluginRegistration};
 
 /// A shared handle to the platform's default GPU backend.
@@ -16,6 +16,15 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub(super) fn driver(&self) -> Result<Arc<dyn tensa_runtime::MemoryDriver>, HostError> {
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        return Ok(Arc::new(tensa_runtime::BackendMemoryDriver::new(
+            self.inner.clone(),
+        )));
+        #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+        Err(HostError::Backend("requires Metal or CUDA".into()))
+    }
+
     /// Opens the default platform device.
     ///
     /// # Errors
@@ -62,6 +71,9 @@ pub enum KeepAlive {
 }
 
 pub(super) trait Adapter: Debug + Send + Sync {
+    fn singleton(&self) -> Option<&'static str> {
+        None
+    }
     fn id(&self) -> Option<&str> {
         None
     }
@@ -77,6 +89,7 @@ pub(super) trait Adapter: Debug + Send + Sync {
         backend: &Backend,
         ctx: &mut PluginContext<'_>,
         mode: RegistrationMode,
+        conversations: &Conversations,
     ) -> Result<PluginRegistration, HostError>;
 }
 
@@ -127,7 +140,12 @@ impl ModelSpec {
         ctx: &mut PluginContext<'_>,
     ) -> Result<PluginRegistration, HostError> {
         self.validate()?;
-        self.0.apply(backend, ctx, RegistrationMode::Explicit)
+        self.0.apply(
+            backend,
+            ctx,
+            RegistrationMode::Explicit,
+            &Conversations::Default,
+        )
     }
 
     /// Compatibility bridge for the daemon's existing discovery and lazy validation policy.
@@ -138,7 +156,12 @@ impl ModelSpec {
         ctx: &mut PluginContext<'_>,
     ) -> Result<Option<PluginRegistration>, String> {
         self.0
-            .apply(backend, ctx, RegistrationMode::Serve)
+            .apply(
+                backend,
+                ctx,
+                RegistrationMode::Serve,
+                &Conversations::Default,
+            )
             .map(Some)
             .map_err(|err| err.to_string())
     }

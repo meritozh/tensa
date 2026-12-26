@@ -4,7 +4,7 @@ use std::{io, path::PathBuf};
 
 use thiserror::Error;
 
-/// A configuration or registration error.
+/// A host configuration, registration, serving or shutdown error.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum HostError {
@@ -41,7 +41,19 @@ pub enum HostError {
     /// The platform backend could not be initialized.
     #[error("backend initialization failed: {0}")]
     Backend(String),
-    /// A local file operation failed.
+    /// A runtime or artifact store operation failed.
+    #[error(transparent)]
+    Runtime(#[from] tensa_runtime::RuntimeError),
+    /// A request was made after shutdown began.
+    #[error("host is shutting down")]
+    ShuttingDown,
+    /// A shutdown phase exceeded its deadline.
+    #[error("timed out waiting for {0}")]
+    ShutdownTimeout(&'static str),
+    /// A host task failed during shutdown.
+    #[error("host task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+    /// A file or transport operation failed.
     #[error(transparent)]
     Io(#[from] io::Error),
 }

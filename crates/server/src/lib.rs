@@ -98,7 +98,7 @@ impl ShutdownSignal {
 
     /// Signals all subscribers that the server is shutting down.
     pub fn trigger(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     /// Returns `true` once shutdown has been triggered.
