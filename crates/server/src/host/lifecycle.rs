@@ -282,6 +282,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::{Extension, extract::WebSocketUpgrade, routing::get};
+    use tensa::{Backend as _, BackendError, DefaultBackend};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -292,6 +293,10 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_waits_for_upgraded_session() -> anyhow::Result<()> {
+        let device = match DefaultBackend::open() {
+            Err(BackendError::NoDevice) => return Ok(()),
+            result => result?,
+        };
         let dir = tempfile::tempdir()?;
         let upgraded = Arc::new(Notify::new());
         let ready = upgraded.clone();
@@ -306,6 +311,7 @@ mod tests {
             },
         );
         let host = TensaHost::builder()
+            .backend(Arc::new(device).into())
             .data_dir(dir.path())
             .fallback(Router::new().route("/ws", ws))
             .build()

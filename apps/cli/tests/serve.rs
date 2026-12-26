@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use tensa::{Backend as _, BackendError, DefaultBackend};
 use tokio::{
     fs,
     process::Command,
@@ -14,6 +15,10 @@ use tokio::{
 
 #[tokio::test]
 async fn serve_preserves_discovery_studio_and_shutdown() -> Result<()> {
+    // The daemon opens the platform device even when all slots are lazy.
+    if matches!(DefaultBackend::open(), Err(BackendError::NoDevice)) {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fs::write(root.join("index.html"), "fixture-studio").await?;
