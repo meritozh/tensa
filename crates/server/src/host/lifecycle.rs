@@ -1,6 +1,6 @@
 //! Runtime control, listener draining and watchdog ownership.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -19,8 +19,8 @@ use tokio::{
 };
 
 use super::{
-    AcquireOptions, HostBuilder, HostError, ModelSnapshot, RuntimeEvent, RuntimeStatus,
-    ShutdownSignal,
+    AcquireOptions, HostBuilder, HostError, MetricsSnapshot, ModelSnapshot, RuntimeEvent,
+    RuntimeStatus, ShutdownSignal, metrics::Registry,
 };
 use crate::GRACEFUL_DRAIN_TIMEOUT;
 
@@ -28,6 +28,7 @@ use crate::GRACEFUL_DRAIN_TIMEOUT;
 #[derive(Debug, Clone)]
 pub struct HostControl {
     models: ModelManager,
+    metrics: Arc<Registry>,
     signal: ShutdownSignal,
     // Receiver lifetimes track listeners and operations independently of handle clones.
     active: watch::Sender<()>,
@@ -44,6 +45,13 @@ impl HostControl {
     #[must_use]
     pub fn models(&self) -> Vec<ModelSnapshot> {
         self.models.list_models()
+    }
+
+    /// Reads each checkpoint's runtime and inference counters without issuing HTTP requests.
+    /// Concurrent updates can occur between individual counter reads.
+    #[must_use]
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.metrics.snapshot(self.models())
     }
 
     /// Subscribes to future runtime events.
@@ -146,6 +154,7 @@ pub(super) struct HostParts {
     pub active_work: watch::Sender<()>,
     pub signal: ShutdownSignal,
     pub capabilities: Vec<String>,
+    pub metrics: Registry,
     #[cfg(feature = "train")]
     pub train: crate::train::TrainSessionManager,
     #[cfg(feature = "train")]
@@ -176,6 +185,7 @@ impl TensaHost {
     pub(super) fn new(parts: HostParts) -> Self {
         let control = HostControl {
             models: parts.models,
+            metrics: Arc::new(parts.metrics),
             signal: parts.signal,
             active: parts.active_work,
         };

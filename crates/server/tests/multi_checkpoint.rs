@@ -222,6 +222,8 @@ async fn discovery_and_metrics_refer_to_canonical_slots_once() -> Result<()> {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     let health: Value = serde_json::from_str(&get(&host, "/health").await?)?;
     assert_eq!(health["models"], json!(names));
+    let snapshot = host.control().metrics();
+    assert_eq!(snapshot.checkpoints.len(), 4);
     let metrics = get(&host, "/metrics").await?;
     let mut types = BTreeSet::new();
     let mut series = BTreeSet::new();
@@ -241,6 +243,13 @@ async fn discovery_and_metrics_refer_to_canonical_slots_once() -> Result<()> {
         ("gemma4", "ga"),
         ("gemma4", "gb"),
     ] {
+        let row = &snapshot.checkpoints[id];
+        assert_eq!(row.family, family);
+        assert_eq!(row.runtime.as_ref().context("runtime")?.descriptor.id, id);
+        let chat = row.chat.as_ref().context("chat")?;
+        assert_eq!(chat.requests_total, 0);
+        assert_eq!(chat.in_flight_requests, 0);
+        assert_eq!(chat.decode_tokens_per_second, 0.0);
         for key in ["requests_total", "decode_tok_per_sec", "active_gpu_bytes"] {
             assert!(series.contains(
                 format!("{family}_{key}{{model=\"{id}\",family=\"{family}\"}}").as_str()
@@ -404,6 +413,9 @@ async fn prometheus_escapes_checkpoint_ids() -> Result<()> {
         .default_chat_model("ga")
         .build()
         .await?;
+    let snapshot = host.control().metrics();
+    assert_eq!(snapshot.checkpoints.len(), 2);
+    assert!(snapshot.checkpoints.contains_key(r#"b"\c"#));
     let metrics = get(&host, "/metrics").await?;
     assert!(metrics.contains(r#"gemma4_requests_total{model="b\"\\c",family="gemma4"} 0"#));
     host.shutdown().await?;
@@ -466,6 +478,88 @@ async fn repeated_capabilities_share_routes_and_use_selected_slots() -> Result<(
             matches!(rx.try_recv()?,RuntimeEvent::ModelLoading {model_id,..} if model_id == id)
         );
     }
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_read_live_counters_only_for_the_selected_checkpoint() -> Result<()> {
+    use tensa_server::host::extension::{CapabilityPlugin, PluginContext, PluginRegistration};
+
+    #[derive(Debug)]
+    struct Probe;
+
+    impl CapabilityPlugin for Probe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+
+        fn register(
+            &self,
+            ctx: &mut PluginContext<'_>,
+        ) -> Result<Option<PluginRegistration>, String> {
+            // Built-ins register before plugins. Only the last Gemma's state is attached here.
+            let gemma = ctx
+                .server_state
+                .gemma_chat
+                .as_ref()
+                .ok_or("missing gemma")?;
+            let metrics = gemma.metrics.clone();
+            let route = axum::routing::get(move || async move {
+                metrics.record_failure();
+                "ok"
+            });
+            Ok(Some(PluginRegistration {
+                root_router: Some(axum::Router::new().route("/probe", route)),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixtures(root).await?;
+    let host = TensaHost::builder()
+        .data_dir(root)
+        .register(Gemma4::new("first", root))
+        .register(Gemma4::new("second", root))
+        .default_chat_model("first")
+        .plugin(Box::new(Probe))
+        .build()
+        .await?;
+    let control = host.control();
+    let before = control.metrics();
+    get(&host, "/probe").await?;
+    let after = control.metrics();
+    assert_eq!(
+        before.checkpoints["second"]
+            .chat
+            .as_ref()
+            .context("before")?
+            .requests_total,
+        0
+    );
+    assert_eq!(
+        after.checkpoints["first"]
+            .chat
+            .as_ref()
+            .context("first")?
+            .requests_total,
+        0
+    );
+    assert_eq!(
+        after.checkpoints["second"]
+            .chat
+            .as_ref()
+            .context("second")?
+            .requests_failed_total,
+        1
+    );
+    assert!(
+        get(&host, "/metrics")
+            .await?
+            .contains(r#"gemma4_requests_failed_total{model="second",family="gemma4"} 1"#)
+    );
     host.shutdown().await?;
     Ok(())
 }

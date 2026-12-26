@@ -1,9 +1,137 @@
 //! Prometheus samples are composed before formatting. Only counters and
 //! disjoint resource counts have a meaningful family sum.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
-use crate::chat_catalog::{ChatCatalog, ChatEntry};
+use crate::{
+    chat_catalog::{ChatCatalog, ChatEntry},
+    host::ChatMetrics,
+};
+
+#[derive(Debug, Default)]
+pub(crate) struct ChatCounters {
+    requests_total: AtomicU64,
+    requests_failed: AtomicU64,
+    requests_cancelled: AtomicU64,
+    in_flight_requests: AtomicUsize,
+    prompt_tokens_total: AtomicU64,
+    cached_prefix_tokens_total: AtomicU64,
+    prefix_cache_hits_total: AtomicU64,
+    generated_tokens_total: AtomicU64,
+    ttft_micros_total: AtomicU64,
+    decode_micros_total: AtomicU64,
+}
+
+impl ChatCounters {
+    pub fn inc_in_flight(&self) {
+        self.in_flight_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_in_flight(&self) {
+        self.in_flight_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.requests_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_cancelled(&self) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_generation(
+        &self,
+        prompt: usize,
+        cached: usize,
+        generated: usize,
+        ttft_secs: f64,
+        decode_secs: f64,
+        cancelled: bool,
+    ) {
+        if cancelled {
+            self.record_cancelled();
+        } else {
+            self.requests_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.prompt_tokens_total
+            .fetch_add(prompt as u64, Ordering::Relaxed);
+        self.cached_prefix_tokens_total
+            .fetch_add(cached as u64, Ordering::Relaxed);
+        if cached > 0 {
+            self.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.generated_tokens_total
+            .fetch_add(generated as u64, Ordering::Relaxed);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let micros = |seconds: f64| (seconds * 1e6).max(0.0) as u64;
+        self.ttft_micros_total
+            .fetch_add(micros(ttft_secs), Ordering::Relaxed);
+        self.decode_micros_total
+            .fetch_add(micros(decode_secs), Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> ChatMetrics {
+        let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
+        let generated = load(&self.generated_tokens_total);
+        let decode = load(&self.decode_micros_total);
+        ChatMetrics {
+            requests_total: load(&self.requests_total),
+            requests_failed_total: load(&self.requests_failed),
+            requests_cancelled_total: load(&self.requests_cancelled),
+            in_flight_requests: self.in_flight_requests.load(Ordering::Relaxed),
+            prompt_tokens_total: load(&self.prompt_tokens_total),
+            cached_prefix_tokens_total: load(&self.cached_prefix_tokens_total),
+            prefix_cache_hits_total: load(&self.prefix_cache_hits_total),
+            generated_tokens_total: generated,
+            ttft_micros_total: load(&self.ttft_micros_total),
+            decode_micros_total: decode,
+            decode_tokens_per_second: if decode == 0 {
+                0.0
+            } else {
+                generated as f64 / (decode as f64 / 1e6)
+            },
+        }
+    }
+
+    pub fn samples(&self) -> Samples {
+        use Sample::*;
+        let chat = self.snapshot();
+        vec![
+            ("requests_total", Counter(chat.requests_total)),
+            ("requests_failed_total", Counter(chat.requests_failed_total)),
+            (
+                "requests_cancelled_total",
+                Counter(chat.requests_cancelled_total),
+            ),
+            ("in_flight_requests", Gauge(chat.in_flight_requests as u64)),
+            ("prompt_tokens_total", Counter(chat.prompt_tokens_total)),
+            (
+                "cached_prefix_tokens_total",
+                Counter(chat.cached_prefix_tokens_total),
+            ),
+            (
+                "prefix_cache_hits_total",
+                Counter(chat.prefix_cache_hits_total),
+            ),
+            (
+                "tokens_generated_total",
+                Counter(chat.generated_tokens_total),
+            ),
+            ("ttft_seconds_total", Micros(chat.ttft_micros_total)),
+            ("decode_seconds_total", Micros(chat.decode_micros_total)),
+            (
+                "decode_tok_per_sec",
+                Observation(format!("{:.2}", chat.decode_tokens_per_second)),
+            ),
+        ]
+    }
+}
 
 pub(crate) enum Sample {
     Counter(u64),

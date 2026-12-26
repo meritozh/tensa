@@ -23,9 +23,12 @@ use axum::{
 use common::open_backend_or_skip;
 use serde_json::Value;
 use tensa_server::host::{
-    AcquireOptions, ArtifactStore, CapabilityPlugin, HostError, JobManager, LoadedModel,
-    ModelCapability, ModelDescriptor, ModelLoader, ModelState, PluginContext, PluginRegistration,
-    Preload, RuntimeConfig, RuntimeError, RuntimeEvent, ShutdownSignal, TensaHost,
+    AcquireOptions, ArtifactStore, HostError, JobManager, ModelState, Preload, RuntimeConfig,
+    RuntimeEvent, ShutdownSignal, TensaHost,
+    extension::{
+        CapabilityPlugin, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
+        PluginContext, PluginRegistration, RuntimeError,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -136,6 +139,18 @@ async fn router_control_and_preload_share_one_runtime() -> Result<()> {
     assert_eq!(control.status().loaded_models, 1);
     assert_eq!(control.models()[0].keep_alive_s, Some(23));
     assert_eq!(control.models()[1].state, ModelState::Unloaded);
+    let metrics = control.metrics();
+    let row = &metrics.checkpoints["a"];
+    assert_eq!(metrics.checkpoints.len(), 2);
+    assert_eq!(row.family, "test");
+    assert!(row.chat.is_none());
+    let runtime = row
+        .runtime
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing slot"))?;
+    assert_eq!(runtime.load_count, 1);
+    assert_eq!(runtime.allocated_bytes, 10);
+    assert_eq!(runtime.active_leases, 0);
     assert_eq!(request(&host, "/v1/fixture").await?, "fixture");
     assert_eq!(request(&host, "/app").await?, "studio");
     assert!(request(&host, "/v1/jobs").await?.contains(&job.id));
@@ -147,6 +162,14 @@ async fn router_control_and_preload_share_one_runtime() -> Result<()> {
         matches!(events.try_recv()?, RuntimeEvent::ModelUnloaded { model_id, .. } if model_id == "a")
     );
     assert!(!control.unload("a").await?);
+    assert_eq!(
+        control.metrics().checkpoints["a"]
+            .runtime
+            .as_ref()
+            .map(|m| m.allocated_bytes),
+        Some(0)
+    );
+    assert_eq!(runtime.allocated_bytes, 10);
     let loaded = control
         .preload(
             "b",

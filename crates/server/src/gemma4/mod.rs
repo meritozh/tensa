@@ -39,7 +39,7 @@ use tensa_runtime::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::ShutdownSignal;
+use crate::{ShutdownSignal, chat_metrics::ChatCounters};
 
 /// Default maximum HTTP request body size for Gemma 4 multimodal requests (64 MiB).
 pub const DEFAULT_GEMMA4_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -202,16 +202,7 @@ impl Gemma4Config {
 /// Lock-free Prometheus telemetry registry for Gemma 4 chat and multimodal inference.
 #[derive(Debug, Default)]
 pub struct Gemma4Metrics {
-    requests_total: AtomicU64,
-    requests_failed: AtomicU64,
-    requests_cancelled: AtomicU64,
-    in_flight_requests: AtomicUsize,
-    prompt_tokens_total: AtomicU64,
-    cached_prefix_tokens_total: AtomicU64,
-    prefix_cache_hits_total: AtomicU64,
-    generated_tokens_total: AtomicU64,
-    ttft_micros_total: AtomicU64,
-    decode_micros_total: AtomicU64,
+    pub(crate) counters: Arc<ChatCounters>,
     last_active_gpu_bytes: AtomicU64,
 }
 
@@ -224,45 +215,34 @@ impl Gemma4Metrics {
 
     /// Increments active in-flight HTTP requests.
     pub fn inc_in_flight(&self) {
-        self.in_flight_requests.fetch_add(1, Ordering::Relaxed);
+        self.counters.inc_in_flight();
     }
 
     /// Decrements active in-flight HTTP requests.
     pub fn dec_in_flight(&self) {
-        self.in_flight_requests.fetch_sub(1, Ordering::Relaxed);
+        self.counters.dec_in_flight();
     }
 
     /// Records a failed inference request.
     pub fn record_failure(&self) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        self.requests_failed.fetch_add(1, Ordering::Relaxed);
+        self.counters.record_failure();
     }
 
     /// Records a cancelled inference request.
     pub fn record_cancelled(&self) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+        self.counters.record_cancelled();
     }
 
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, res: &GenerationResult) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        self.prompt_tokens_total
-            .fetch_add(res.prompt_tokens as u64, Ordering::Relaxed);
-        self.cached_prefix_tokens_total
-            .fetch_add(res.cached_prefix_tokens as u64, Ordering::Relaxed);
-        if res.cached_prefix_tokens > 0 {
-            self.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
-        }
-        self.generated_tokens_total
-            .fetch_add(res.generated_tokens as u64, Ordering::Relaxed);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let ttft_us = (res.ttft_secs * 1e6).max(0.0) as u64;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let decode_us = (res.decode_secs * 1e6).max(0.0) as u64;
-        self.ttft_micros_total.fetch_add(ttft_us, Ordering::Relaxed);
-        self.decode_micros_total
-            .fetch_add(decode_us, Ordering::Relaxed);
+        self.counters.record_generation(
+            res.prompt_tokens,
+            res.cached_prefix_tokens,
+            res.generated_tokens,
+            res.ttft_secs,
+            res.decode_secs,
+            false,
+        );
     }
 
     /// Updates the latest resident GPU memory footprint gauge.
@@ -278,54 +258,16 @@ impl Gemma4Metrics {
 
     pub(crate) fn samples(&self) -> crate::chat_metrics::Samples {
         use crate::chat_metrics::Sample::*;
-        let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
-        let gen_toks = load(&self.generated_tokens_total);
-        let decode = load(&self.decode_micros_total);
-        let decode_secs = decode as f64 / 1e6;
-        let avg_decode_tps = if decode_secs > 0.0 {
-            gen_toks as f64 / decode_secs
-        } else {
-            0.0
-        };
-
-        vec![
-            ("requests_total", Counter(load(&self.requests_total))),
-            (
-                "requests_failed_total",
-                Counter(load(&self.requests_failed)),
+        let mut samples = self.counters.samples();
+        samples.push((
+            "active_gpu_bytes",
+            Observation(
+                self.last_active_gpu_bytes
+                    .load(Ordering::Relaxed)
+                    .to_string(),
             ),
-            (
-                "requests_cancelled_total",
-                Counter(load(&self.requests_cancelled)),
-            ),
-            (
-                "in_flight_requests",
-                Gauge(self.in_flight_requests.load(Ordering::Relaxed) as u64),
-            ),
-            (
-                "prompt_tokens_total",
-                Counter(load(&self.prompt_tokens_total)),
-            ),
-            (
-                "cached_prefix_tokens_total",
-                Counter(load(&self.cached_prefix_tokens_total)),
-            ),
-            (
-                "prefix_cache_hits_total",
-                Counter(load(&self.prefix_cache_hits_total)),
-            ),
-            ("tokens_generated_total", Counter(gen_toks)),
-            ("ttft_seconds_total", Micros(load(&self.ttft_micros_total))),
-            ("decode_seconds_total", Micros(decode)),
-            (
-                "decode_tok_per_sec",
-                Observation(format!("{avg_decode_tps:.2}")),
-            ),
-            (
-                "active_gpu_bytes",
-                Observation(load(&self.last_active_gpu_bytes).to_string()),
-            ),
-        ]
+        ));
+        samples
     }
 }
 
@@ -922,6 +864,11 @@ mod tests {
         m.record_failure();
         m.dec_in_flight();
 
+        let snapshot = m.counters.snapshot();
+        assert_eq!(snapshot.ttft_micros_total, 50_000);
+        assert_eq!(snapshot.decode_micros_total, 500_000);
+        assert_eq!(snapshot.decode_tokens_per_second, 80.0);
+        assert_eq!(snapshot.requests_total, 3);
         let text = m.render_prometheus();
         assert!(text.contains("gemma4_requests_total 3\n"));
         assert!(text.contains("gemma4_requests_failed_total 1\n"));

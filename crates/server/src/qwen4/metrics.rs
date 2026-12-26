@@ -1,26 +1,22 @@
 //! Lock-free Prometheus metrics registry for `qwen4-rs-server`.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 use qwen4_rs_engine::StreamGenerationStats;
+
+use crate::chat_metrics::ChatCounters;
 
 /// Atomic counters and gauges rendered on `GET /metrics` in Prometheus text format.
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
-    requests_total: AtomicU64,
-    requests_failed: AtomicU64,
-    requests_cancelled: AtomicU64,
-    prompt_tokens_total: AtomicU64,
-    cached_prefix_tokens_total: AtomicU64,
-    prefix_cache_hits_total: AtomicU64,
-    generated_tokens_total: AtomicU64,
-    ttft_micros_total: AtomicU64,
-    decode_micros_total: AtomicU64,
     mtp_drafts_total: AtomicU64,
     mtp_accepted_total: AtomicU64,
     state_forks_total: AtomicU64,
     active_states: AtomicUsize,
-    in_flight_requests: AtomicUsize,
+    pub(crate) counters: Arc<ChatCounters>,
     last_active_gpu_bytes: AtomicU64,
     last_peak_gpu_bytes: AtomicU64,
     keepwarm_ticks_total: AtomicU64,
@@ -41,42 +37,29 @@ impl ServerMetrics {
 
     /// Records the start of an HTTP inference request.
     pub fn inc_in_flight(&self) {
-        self.in_flight_requests.fetch_add(1, Ordering::Relaxed);
+        self.counters.inc_in_flight();
     }
 
     /// Records the completion of an HTTP inference request.
     pub fn dec_in_flight(&self) {
-        self.in_flight_requests.fetch_sub(1, Ordering::Relaxed);
+        self.counters.dec_in_flight();
     }
 
     /// Records a failed inference request.
     pub fn record_failure(&self) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        self.requests_failed.fetch_add(1, Ordering::Relaxed);
+        self.counters.record_failure();
     }
 
     /// Records telemetry from a completed generation run.
     pub fn record_generation(&self, stats: &StreamGenerationStats) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        if stats.finish_reason == qwen4_rs_core::FinishReason::Cancelled {
-            self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
-        }
-        self.prompt_tokens_total
-            .fetch_add(stats.prompt_tokens as u64, Ordering::Relaxed);
-        self.cached_prefix_tokens_total
-            .fetch_add(stats.cached_prefix_tokens as u64, Ordering::Relaxed);
-        if stats.cached_prefix_tokens > 0 {
-            self.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed);
-        }
-        self.generated_tokens_total
-            .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let ttft_us = (stats.ttft_secs * 1e6).max(0.0) as u64;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let decode_us = (stats.decode_secs * 1e6).max(0.0) as u64;
-        self.ttft_micros_total.fetch_add(ttft_us, Ordering::Relaxed);
-        self.decode_micros_total
-            .fetch_add(decode_us, Ordering::Relaxed);
+        self.counters.record_generation(
+            stats.prompt_tokens,
+            stats.cached_prefix_tokens,
+            stats.generated_tokens,
+            stats.ttft_secs,
+            stats.decode_secs,
+            stats.finish_reason == qwen4_rs_core::FinishReason::Cancelled,
+        );
         self.mtp_drafts_total
             .fetch_add(stats.mtp_total_drafts as u64, Ordering::Relaxed);
         self.mtp_accepted_total
@@ -148,9 +131,6 @@ impl ServerMetrics {
     pub(crate) fn samples(&self) -> crate::chat_metrics::Samples {
         use crate::chat_metrics::Sample::*;
         let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
-        let gen_toks = load(&self.generated_tokens_total);
-        let decode = load(&self.decode_micros_total);
-        let decode_secs = decode as f64 / 1e6;
         let mtp_drafts = self.mtp_drafts_total.load(Ordering::Relaxed);
         let mtp_acc = self.mtp_accepted_total.load(Ordering::Relaxed);
         let mtp_ratio = if mtp_drafts > 0 {
@@ -158,45 +138,8 @@ impl ServerMetrics {
         } else {
             0.0
         };
-        let avg_decode_tps = if decode_secs > 0.0 {
-            gen_toks as f64 / decode_secs
-        } else {
-            0.0
-        };
-
-        vec![
-            ("requests_total", Counter(load(&self.requests_total))),
-            (
-                "requests_failed_total",
-                Counter(load(&self.requests_failed)),
-            ),
-            (
-                "requests_cancelled_total",
-                Counter(load(&self.requests_cancelled)),
-            ),
-            (
-                "in_flight_requests",
-                Gauge(self.in_flight_requests.load(Ordering::Relaxed) as u64),
-            ),
-            (
-                "prompt_tokens_total",
-                Counter(load(&self.prompt_tokens_total)),
-            ),
-            (
-                "cached_prefix_tokens_total",
-                Counter(load(&self.cached_prefix_tokens_total)),
-            ),
-            (
-                "prefix_cache_hits_total",
-                Counter(load(&self.prefix_cache_hits_total)),
-            ),
-            ("tokens_generated_total", Counter(gen_toks)),
-            ("ttft_seconds_total", Micros(load(&self.ttft_micros_total))),
-            ("decode_seconds_total", Micros(decode)),
-            (
-                "decode_tok_per_sec",
-                Observation(format!("{avg_decode_tps:.2}")),
-            ),
+        let mut samples = self.counters.samples();
+        samples.extend([
             (
                 "mtp_acceptance_ratio",
                 Observation(format!("{mtp_ratio:.4}")),
@@ -243,7 +186,8 @@ impl ServerMetrics {
                 Counter(load(&self.prefix_l3_hits_total)),
             ),
             ("prefix_l3_bytes", Gauge(load(&self.prefix_l3_bytes))),
-        ]
+        ]);
+        samples
     }
 }
 
