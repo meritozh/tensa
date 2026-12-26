@@ -55,6 +55,13 @@ impl TrainBackend for CpuContext {
         let lib = CpuOpsLibrary::load();
         SharedTrainOps::from_library_autotuned(self.as_ref(), lib.library())
     }
+
+    fn load_audio_ops(self: &Arc<Self>) -> Result<crate::SharedAudioOps<Self>> {
+        Err(BackendError::Pipeline {
+            name: "audio_ops".into(),
+            reason: "CPU backend does not implement GPU audio training kernels".into(),
+        })
+    }
 }
 
 #[inline(always)]

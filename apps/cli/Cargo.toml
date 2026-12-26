@@ -71,8 +71,12 @@ decide = [
 train = [
     "tensa-server/train",
 ]
+lance = [
+    "tensa/lance",
+]
 cuda = [
     "tensa/cuda",
+    "tensa-audio-train/cuda",
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
     "gemma4-rs?/cuda",
@@ -107,12 +111,14 @@ qwen4-rs-tokenizer = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true
 rust-embed.workspace = true
+safetensors.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 strands-decider = { workspace = true, optional = true }
 tensa.workspace = true
+tensa-audio-train.workspace = true
 tensa-core.workspace = true
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
