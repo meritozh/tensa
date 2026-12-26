@@ -6,6 +6,8 @@
     any(target_os = "macos", feature = "cuda")
 ))]
 
+mod common;
+
 use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result};
@@ -13,8 +15,11 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use common::open_backend_or_skip;
 use serde_json::{Value, json};
-use tensa_server::host::{Conversations, Gemma4, HostError, Qwen4, RuntimeEvent, TensaHost};
+use tensa_server::host::{
+    Backend, Conversations, Gemma4, HostError, Qwen4, RuntimeEvent, TensaHost,
+};
 use tower::ServiceExt;
 
 const ENDPOINTS: [&str; 5] = [
@@ -39,9 +44,10 @@ async fn fixtures(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn mixed(root: &Path) -> Result<TensaHost> {
+async fn mixed(root: &Path, backend: Backend) -> Result<TensaHost> {
     fixtures(root).await?;
     Ok(TensaHost::builder()
+        .backend(backend)
         .data_dir(root)
         .conversations(Conversations::InMemory)
         .register(
@@ -103,8 +109,11 @@ fn payload(route: &str, model: &str) -> Value {
 
 #[tokio::test]
 async fn mixed_catalog_selects_the_concrete_checkpoint_on_every_protocol() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
-    let host = mixed(dir.path()).await?;
+    let host = mixed(dir.path(), backend).await?;
     assert_eq!(host.capabilities(), ["chat"]);
     assert_eq!(host.control().models().len(), 4);
     for route in ENDPOINTS {
@@ -174,8 +183,11 @@ async fn mixed_catalog_selects_the_concrete_checkpoint_on_every_protocol() -> Re
 
 #[tokio::test]
 async fn discovery_and_metrics_refer_to_canonical_slots_once() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
-    let host = mixed(dir.path()).await?;
+    let host = mixed(dir.path(), backend).await?;
     let cards: Value = serde_json::from_str(&get(&host, "/v1/models").await?)?;
     let data = cards["data"].as_array().context("models")?;
     let mut names = BTreeSet::new();
@@ -244,6 +256,9 @@ async fn discovery_and_metrics_refer_to_canonical_slots_once() -> Result<()> {
 
 #[tokio::test]
 async fn guard_rejects_conflicts_and_runs_before_the_body_is_polled() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fixtures(root).await?;
@@ -255,6 +270,7 @@ async fn guard_rejects_conflicts_and_runs_before_the_body_is_polled() -> Result<
     .await?;
     let builder = || {
         TensaHost::builder()
+            .backend(backend.clone())
             .data_dir(root)
             .register(Qwen4::new("qa", root).config(&config))
             .register(Gemma4::new("ga", root))
@@ -327,24 +343,8 @@ async fn reject_collisions_and_invalid_primaries() -> Result<()> {
             .default_chat_model("qa")
             .build()
             .await;
-        assert!(matches!(result,Err(HostError::AliasConflict(name)) if name == conflict));
+        assert!(matches!(result, Err(HostError::AliasConflict(name)) if name == conflict));
     }
-    let yaml = root.join("aliases.yaml");
-    tokio::fs::write(
-        &yaml,
-        "aliases:\n  deep:\n    description: Deep\n    reasoningEffort: high\n    \
-         defaultTemperature: 0.6\n    defaultTopP: 0.9\n    defaultMaxTokens: 128\n    \
-         allowEffortOverride: true\n",
-    )
-    .await?;
-    let result = TensaHost::builder()
-        .data_dir(root)
-        .register(Qwen4::new("qa", root).config(&yaml))
-        .register(Qwen4::new("qb", root).config(&yaml))
-        .default_chat_model("qa")
-        .build()
-        .await;
-    assert!(matches!(result,Err(HostError::AliasConflict(name)) if name == "deep"));
     let result = TensaHost::builder()
         .register(Gemma4::new("ga", root))
         .primary_qwen("ga")
@@ -355,11 +355,49 @@ async fn reject_collisions_and_invalid_primaries() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_should_reject_aliases_shared_by_qwen_configs() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fixtures(root).await?;
+    let yaml = root.join("aliases.yaml");
+    tokio::fs::write(
+        &yaml,
+        r#"aliases:
+  deep:
+    description: Deep
+    reasoningEffort: high
+    defaultTemperature: 0.6
+    defaultTopP: 0.9
+    defaultMaxTokens: 128
+    allowEffortOverride: true
+"#,
+    )
+    .await?;
+    let result = TensaHost::builder()
+        .backend(backend)
+        .data_dir(root)
+        .register(Qwen4::new("qa", root).config(&yaml))
+        .register(Qwen4::new("qb", root).config(&yaml))
+        .default_chat_model("qa")
+        .build()
+        .await;
+    assert!(matches!(result, Err(HostError::AliasConflict(name)) if name == "deep"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn prometheus_escapes_checkpoint_ids() -> Result<()> {
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fixtures(root).await?;
     let host = TensaHost::builder()
+        .backend(backend)
         .data_dir(root)
         .register(Gemma4::new("ga", root))
         .register(Gemma4::new("b\"\\c", root))
@@ -384,12 +422,16 @@ async fn repeated_capabilities_share_routes_and_use_selected_slots() -> Result<(
         CohereAsr, EmbeddingGemma2, FishAtd, FishThinker, Realtime, StrandsDecider, VoxCpm,
     };
 
+    let Some(backend) = open_backend_or_skip()? else {
+        return Ok(());
+    };
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fixtures(root).await?;
     tokio::fs::write(root.join("decision_config.json"), "{}").await?;
     tokio::fs::write(root.join("readout.safetensors"), []).await?;
     let mut builder = TensaHost::builder()
+        .backend(backend)
         .data_dir(root)
         .memory_budget_bytes(128 << 30);
     for suffix in ["a", "b"] {
