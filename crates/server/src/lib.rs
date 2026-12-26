@@ -145,6 +145,8 @@ pub struct TensaServerState {
     pub version: &'static str,
     /// Broadcast shutdown signal used to cleanly close SSE streams during server drain.
     pub shutdown: ShutdownSignal,
+    /// Tracks active background inference jobs so host shutdown drains them before unloading.
+    pub(crate) active_work: watch::Sender<()>,
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
@@ -174,6 +176,7 @@ impl TensaServerState {
             artifacts,
             version,
             shutdown: ShutdownSignal::new(),
+            active_work: watch::channel(()).0,
             #[cfg(feature = "qwen4")]
             chat: None,
             #[cfg(feature = "gemma4")]
@@ -222,6 +225,19 @@ impl TensaServerState {
     #[must_use]
     pub fn shutdown_signal(&self) -> ShutdownSignal {
         self.shutdown.clone()
+    }
+
+    /// Acquires a lifetime guard for a detached background inference task so host shutdown waits
+    /// for its model lease to drop before stopping the watchdog and unloading models.
+    #[cfg(any(
+        feature = "image",
+        feature = "video",
+        feature = "music",
+        feature = "svg"
+    ))]
+    #[must_use]
+    pub(crate) fn track_background_work(&self) -> watch::Receiver<()> {
+        self.active_work.subscribe()
     }
 }
 

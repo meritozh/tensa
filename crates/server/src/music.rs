@@ -525,8 +525,13 @@ async fn handle_create_music_job(
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
+    let _work_guard = state.track_background_work();
 
     tokio::spawn(async move {
+        let _work_guard = _work_guard;
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            return;
+        }
         let _ = bg_state.jobs.update_progress_with_meta(
             &bg_job_id,
             JobState::LoadingModel,
@@ -551,6 +556,10 @@ async fn handle_create_music_job(
                 return;
             }
         };
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            drop(lease);
+            return;
+        }
         let Some(engine) = lease
             .downcast_ref::<LoadedAceMusic>()
             .and_then(LoadedAceMusic::engine)
