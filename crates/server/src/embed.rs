@@ -28,6 +28,7 @@ use tensa_runtime::{
 };
 
 use crate::{
+    host::{HostError, RegistrationMode},
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
     routes::{api_error, parse_keep_alive_header},
 };
@@ -663,7 +664,7 @@ fn find_cached_embed_snapshot(repo_id: &str) -> Option<PathBuf> {
     dirs.pop()
 }
 
-fn is_complete_embed_dir(dir: &Path) -> bool {
+pub(crate) fn is_complete_embed_dir(dir: &Path) -> bool {
     dir.is_dir()
         && dir.join("config.json").is_file()
         && dir.join("tokenizer.json").is_file()
@@ -705,6 +706,18 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
     }
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        self.register_with(ctx, RegistrationMode::Serve)
+            .map(Some)
+            .map_err(|err| err.to_string())
+    }
+}
+
+impl EmbeddingGemma2Plugin {
+    pub(crate) fn register_with(
+        &self,
+        ctx: &mut PluginContext<'_>,
+        mode: RegistrationMode,
+    ) -> Result<PluginRegistration, HostError> {
         let resolved_dir = self
             .model_dir
             .clone()
@@ -722,7 +735,8 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
                 dir.clone(),
                 self.load_vision,
             ));
-            ctx.models.register_model(
+            mode.insert(
+                ctx.models,
                 ModelDescriptor {
                     id: self.model_id.clone(),
                     family: "embedding-gemma2".to_owned(),
@@ -732,7 +746,7 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
                     default_keep_alive_s: Some(ctx.default_keep_alive_s),
                 },
                 loader,
-            );
+            )?;
             tracing::info!(
                 model = %self.model_id,
                 dir = %dir.display(),
@@ -753,7 +767,7 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
 
         // Always mount `POST /v1/embeddings` so callers receive a structured JSON 503 with
         // installation instructions when no embedding model is cached locally yet.
-        Ok(Some(PluginRegistration {
+        Ok(PluginRegistration {
             registered_models: registered,
             advertised_capabilities,
             preload_models: Vec::new(),
@@ -767,7 +781,7 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
             })),
             root_router: None,
             max_body_bytes: None,
-        }))
+        })
     }
 }
 
