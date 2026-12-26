@@ -91,6 +91,17 @@ impl Wan {
         self
     }
 
+    /// Resolve a daemon override once, before falling back to cached variants.
+    #[doc(hidden)]
+    pub fn resolve_for_serve(self) -> Result<Self, HostError> {
+        let variant = match self.resolve()? {
+            Variant::I2vA14b => WanVariant::I2vA14b,
+            Variant::Ti2v5b => WanVariant::Ti2v5b,
+            Variant::T2vA14b => WanVariant::T2vA14b,
+        };
+        Ok(self.variant(variant))
+    }
+
     fn resolve(&self) -> Result<Variant, HostError> {
         let variant = match self.variant {
             WanVariant::Auto => None,
@@ -118,6 +129,7 @@ impl Wan {
         let variant = match (mode, self.variant) {
             (RegistrationMode::Serve, WanVariant::I2vA14b) => Variant::I2vA14b,
             (RegistrationMode::Serve, WanVariant::Ti2v5b) => Variant::Ti2v5b,
+            (RegistrationMode::Serve, WanVariant::T2vA14b) => Variant::T2vA14b,
             _ => self.resolve()?,
         };
         let gib = match variant {

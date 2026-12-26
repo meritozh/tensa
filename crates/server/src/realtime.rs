@@ -46,6 +46,7 @@ use uuid::Uuid;
 use voxcpm_rs_core::{StreamEvent, SynthesisRequest};
 
 use crate::{
+    host::UpgradeGuard,
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
     tts::{LoadedVoxCpm, TtsActorHandle},
 };
@@ -277,15 +278,17 @@ pub fn realtime_v1_router(state: RealtimeRouterState) -> Router {
 async fn ws_realtime_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<RealtimeRouterState>,
+    guard: Option<axum::Extension<UpgradeGuard>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_realtime_ws(socket, state))
+    ws.on_upgrade(move |socket| handle_realtime_ws(socket, state, guard))
 }
 
 async fn ws_atd_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<RealtimeRouterState>,
+    guard: Option<axum::Extension<UpgradeGuard>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_atd_ws(socket, state))
+    ws.on_upgrade(move |socket| handle_atd_ws(socket, state, guard))
 }
 
 async fn send_server_event(
@@ -304,7 +307,15 @@ struct GenerationOutcome {
     tool_calls: Vec<ParsedToolCall>,
 }
 
-async fn handle_realtime_ws(socket: WebSocket, state: RealtimeRouterState) {
+async fn handle_realtime_ws(
+    socket: WebSocket,
+    state: RealtimeRouterState,
+    guard: Option<axum::Extension<UpgradeGuard>>,
+) {
+    let shutdown = guard.as_ref().map(|g| g.signal.clone()).unwrap_or_default();
+    if shutdown.is_triggered() {
+        return;
+    }
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // Acquire ATD + Thinker + VoxCPM2 atomically as a co-resident composite lease.
@@ -371,8 +382,10 @@ async fn handle_realtime_ws(socket: WebSocket, state: RealtimeRouterState) {
     let (talker_tx, mut talker_rx) = mpsc::channel::<TalkerAudioChunk>(32);
     let (gen_done_tx, mut gen_done_rx) = mpsc::channel::<GenerationOutcome>(8);
 
+    let mut closing = std::pin::pin!(shutdown.wait());
     loop {
         tokio::select! {
+            () = &mut closing => break,
             Some(chunk) = talker_rx.recv() => {
                 for action in duplex.on_talker_chunk(chunk) {
                     if let DuplexAction::SendEvent(ev) = action {
@@ -1018,8 +1031,16 @@ struct AtdWsChunkMsg {
     playing: bool,
 }
 
-async fn handle_atd_ws(socket: WebSocket, state: RealtimeRouterState) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
+async fn handle_atd_ws(
+    socket: WebSocket,
+    state: RealtimeRouterState,
+    guard: Option<axum::Extension<UpgradeGuard>>,
+) {
+    let shutdown = guard.as_ref().map(|g| g.signal.clone()).unwrap_or_default();
+    if shutdown.is_triggered() {
+        return;
+    }
+    let (mut ws_tx, ws_rx) = socket.split();
     let lease = match state
         .models
         .acquire(&state.atd_model_id, AcquireOptions::default())
@@ -1045,6 +1066,7 @@ async fn handle_atd_ws(socket: WebSocket, state: RealtimeRouterState) {
         return;
     };
 
+    let mut ws_rx = std::pin::pin!(ws_rx.take_until(shutdown.wait()));
     while let Some(Ok(msg)) = ws_rx.next().await {
         let Message::Text(text) = msg else {
             if matches!(msg, Message::Close(_)) {

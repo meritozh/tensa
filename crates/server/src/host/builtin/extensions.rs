@@ -22,7 +22,7 @@ impl Checkpoint {
 #[cfg(feature = "embed")]
 checkpoint! {
     /// EmbeddingGemma 2 text and optional image embeddings.
-    EmbeddingGemma2 { vision: bool = true }
+    EmbeddingGemma2 { vision: bool = true } singleton "EmbeddingGemma2"
 }
 
 #[cfg(feature = "embed")]
@@ -60,7 +60,7 @@ impl EmbeddingGemma2 {
 #[cfg(feature = "decide")]
 checkpoint! {
     /// Strands Decider base checkpoint with optional named PEFT adapters.
-    StrandsDecider { adapters: Vec<DeciderAdapterSpec> = Vec::new() }
+    StrandsDecider { adapters: Vec<DeciderAdapterSpec> = Vec::new() } singleton "StrandsDecider"
 }
 
 #[cfg(feature = "decide")]

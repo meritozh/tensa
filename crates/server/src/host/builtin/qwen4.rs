@@ -89,7 +89,7 @@ checkpoint! {
         dflash2_format: Option<String> = None,
         ple_disk: Option<bool> = None,
         max_concurrency: Option<usize> = None,
-    }
+    } with store singleton "Qwen4"
 }
 
 impl Qwen4 {
@@ -292,6 +292,7 @@ impl Qwen4 {
         backend: &Backend,
         ctx: &mut PluginContext<'_>,
         mode: RegistrationMode,
+        conversations: &Conversations,
     ) -> Result<PluginRegistration, HostError> {
         let cfg = self.settings(mode)?;
         let tok_path = cfg.resolved_tokenizer_path();
@@ -317,9 +318,23 @@ impl Qwen4 {
         let reg =
             self.source
                 .register(ctx, mode, "qwen4", ModelCapability::Chat, 20 << 30, loader)?;
-        let store = ConversationStore::open(ctx.data_dir.join("conversations.sqlite3"))
-            .inspect_err(|err| tracing::warn!(error = %err, "failed to open conversations store"))
-            .ok();
+        let store = match conversations {
+            Conversations::Disabled => None,
+            Conversations::Default => {
+                let result = ConversationStore::open(ctx.data_dir.join("conversations.sqlite3"));
+                if mode == RegistrationMode::Serve {
+                    result.inspect_err(|err| tracing::warn!(error = %err, "failed to open conversations store")).ok()
+                } else {
+                    Some(result.map_err(store_error)?)
+                }
+            }
+            Conversations::InMemory => {
+                Some(ConversationStore::open_in_memory().map_err(store_error)?)
+            }
+            Conversations::Sqlite(path) => {
+                Some(ConversationStore::open(path).map_err(store_error)?)
+            }
+        };
         ctx.server_state.chat = Some(AppState {
             concurrency: Arc::new(Semaphore::new(cfg.max_concurrency.max(1))),
             rate_limiter: Arc::new(ArcSwap::from_pointee(build_rate_limiter(&cfg))),
@@ -335,6 +350,10 @@ impl Qwen4 {
         });
         Ok(reg)
     }
+}
+
+fn store_error(err: impl std::fmt::Display) -> HostError {
+    HostError::InvalidConfiguration(format!("failed to open conversations store: {err}"))
 }
 
 #[cfg(test)]

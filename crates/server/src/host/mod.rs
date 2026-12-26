@@ -1,9 +1,10 @@
-//! Typed, local checkpoint registration for the unified server.
+//! Embeddable inference runtime and local checkpoint registration.
 //!
-//! Convert a family configuration into a [`ModelSpec`] and call [`ModelSpec::register`]
-//! with the application's shared backend and plugin context. Discovery is a caller policy.
-//! Registration keeps the existing single chat state per family. Aliases are metadata
-//! for routing, not additional runtime slots.
+//! Build a [`TensaHost`] to share one runtime across a mountable router and
+//! [`HostControl`]. No listener, discovery, signal handler or global subscriber is
+//! installed by default. Call [`TensaHost::shutdown`] for deterministic cleanup.
+//! The low-level [`ModelSpec::register`] interface remains available for applications
+//! that already own the runtime. One chat state per family is supported.
 //!
 //! ```
 //! # #[cfg(feature = "gemma4")]
@@ -15,11 +16,28 @@
 //! # }
 //! ```
 
+mod builder;
 mod config;
 mod error;
+mod lifecycle;
+#[doc(hidden)]
+pub mod serve;
 
+pub use builder::{Conversations, HostBuilder, Preload};
 pub use config::{Backend, KeepAlive, ModelSpec};
 pub use error::HostError;
+#[cfg(feature = "realtime")]
+pub(crate) use lifecycle::UpgradeGuard;
+pub use lifecycle::{HostControl, TensaHost};
+pub use tensa_runtime::{
+    AcquireOptions, ArtifactStore, JobManager, LoadedModel, ModelCapability, ModelDescriptor,
+    ModelLoader, ModelSnapshot, ModelState, RuntimeConfig, RuntimeError, RuntimeEvent,
+    RuntimeStatus,
+};
+
+pub use crate::{
+    CapabilityPlugin, PluginContext, PluginRegistration, RouterExtensions, ShutdownSignal,
+};
 
 #[cfg(any(
     feature = "qwen4",

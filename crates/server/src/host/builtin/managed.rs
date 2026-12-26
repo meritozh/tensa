@@ -78,25 +78,17 @@ impl RegistrationMode {
         descriptor: ModelDescriptor,
         loader: Arc<dyn ModelLoader>,
     ) -> Result<(), HostError> {
-        match self {
-            Self::Explicit => {
-                let id = descriptor.id.clone();
-                models
-                    .try_register_model(descriptor, loader)
-                    .map_err(|_| HostError::DuplicateModelId(id))
-            }
-            Self::Serve => {
-                models.register_model(descriptor, loader);
-                Ok(())
-            }
-        }
+        let id = descriptor.id.clone();
+        models
+            .try_register_model(descriptor, loader)
+            .map_err(|_| HostError::DuplicateModelId(id))
     }
 }
 
 // Generate the identical public checkpoint builders and type erasure once.
 // Family-specific validation and loader construction stay in ordinary Rust methods.
 macro_rules! checkpoint {
-    ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty = $default:expr),* $(,)? }) => {
+    ($(#[$meta:meta])* $name:ident { $($field:ident : $ty:ty = $default:expr),* $(,)? } $(with $store:ident)? $(singleton $kind:literal)?) => {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         #[must_use]
@@ -134,13 +126,16 @@ macro_rules! checkpoint {
             fn from(spec: $name) -> Self { Self(Arc::new(spec)) }
         }
         impl Adapter for $name {
+            $(fn singleton(&self) -> Option<&'static str> { Some($kind) })?
             fn id(&self) -> Option<&str> { Some(&self.source.id) }
             fn aliases(&self) -> &[String] { &self.source.aliases }
             fn path(&self) -> Option<&Path> { Some(&self.source.dir) }
             fn validate(&self) -> Result<(), HostError> { self.check() }
-            fn apply(&self, backend: &Backend, ctx: &mut PluginContext<'_>, mode: RegistrationMode)
+            fn apply(&self, backend: &Backend, ctx: &mut PluginContext<'_>, mode: RegistrationMode, conversations: &Conversations)
                 -> Result<PluginRegistration, HostError> {
-                self.install(backend, ctx, mode)
+                let _ = conversations;
+                $(let $store = conversations;)?
+                self.install(backend, ctx, mode $(, $store)?)
             }
         }
     };

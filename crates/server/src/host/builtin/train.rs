@@ -76,6 +76,9 @@ impl From<CausalLm> for ModelSpec {
     }
 }
 impl Adapter for CausalLm {
+    fn singleton(&self) -> Option<&'static str> {
+        Some("CausalLm")
+    }
     fn id(&self) -> Option<&str> {
         Some(&self.source.id)
     }
@@ -95,7 +98,8 @@ impl Adapter for CausalLm {
         &self,
         backend: &Backend,
         ctx: &mut PluginContext<'_>,
-        _: RegistrationMode,
+        mode: RegistrationMode,
+        _: &Conversations,
     ) -> Result<PluginRegistration, HostError> {
         if ctx.server_state.causal_lm.is_some() {
             return Err(HostError::InvalidConfiguration(
@@ -120,7 +124,12 @@ impl Adapter for CausalLm {
                 .map_err(|err| self.source.invalid(err))?,
         );
         Ok(PluginRegistration {
-            advertised_capabilities: vec!["chat".into()],
+            // The daemon historically advertises only managed chat checkpoints.
+            advertised_capabilities: if mode == RegistrationMode::Serve {
+                Vec::new()
+            } else {
+                vec!["chat".into()]
+            },
             ..PluginRegistration::default()
         })
     }
@@ -161,6 +170,9 @@ impl From<Training> for ModelSpec {
     }
 }
 impl Adapter for Training {
+    fn singleton(&self) -> Option<&'static str> {
+        Some("Training")
+    }
     fn validate(&self) -> Result<(), HostError> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&self.config.max_sessions) {
             return Err(HostError::InvalidConfiguration(
@@ -174,6 +186,7 @@ impl Adapter for Training {
         _: &Backend,
         ctx: &mut PluginContext<'_>,
         _: RegistrationMode,
+        _: &Conversations,
     ) -> Result<PluginRegistration, HostError> {
         self.validate()?;
         ctx.server_state.train = TrainSessionManager::new(self.config.clone());

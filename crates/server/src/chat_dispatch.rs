@@ -149,6 +149,18 @@ fn json_error(status: StatusCode, kind: &'static str, message: impl Into<String>
         .into_response()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DefaultChatModel(pub String);
+
+fn with_default(mut body: Value, default: Option<axum::Extension<DefaultChatModel>>) -> Value {
+    if let Some(axum::Extension(DefaultChatModel(id))) = default
+        && let Some(object) = body.as_object_mut()
+    {
+        object.entry("model").or_insert(Value::String(id));
+    }
+    body
+}
+
 fn extract_requested_model(body: &Value) -> Option<&str> {
     body.get("model")
         .and_then(Value::as_str)
@@ -246,8 +258,10 @@ fn resolve_target(
 async fn dispatch_chat_completions(
     State(state): State<TensaServerState>,
     headers: HeaderMap,
+    default: Option<axum::Extension<DefaultChatModel>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let body = with_default(body, default);
     let target = match resolve_target(&state, extract_requested_model(&body), true) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -325,8 +339,10 @@ async fn dispatch_chat_completions(
 async fn dispatch_completions(
     State(state): State<TensaServerState>,
     headers: HeaderMap,
+    default: Option<axum::Extension<DefaultChatModel>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let body = with_default(body, default);
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -394,8 +410,10 @@ async fn dispatch_completions(
 async fn dispatch_responses(
     State(state): State<TensaServerState>,
     headers: HeaderMap,
+    default: Option<axum::Extension<DefaultChatModel>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let body = with_default(body, default);
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -465,8 +483,10 @@ async fn dispatch_responses(
 async fn dispatch_anthropic_messages(
     State(state): State<TensaServerState>,
     headers: HeaderMap,
+    default: Option<axum::Extension<DefaultChatModel>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let body = with_default(body, default);
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -536,8 +556,10 @@ async fn dispatch_anthropic_messages(
 async fn dispatch_anthropic_count_tokens(
     State(state): State<TensaServerState>,
     headers: HeaderMap,
+    default: Option<axum::Extension<DefaultChatModel>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let body = with_default(body, default);
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
