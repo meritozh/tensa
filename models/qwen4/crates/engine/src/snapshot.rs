@@ -242,6 +242,16 @@ pub struct SnapshotManifest {
     /// 3D `(T, H, W)` coordinates of the trailing partial QSA indexer block (`clade:DES-508`).
     #[serde(default)]
     pub pending_pos_0: [i32; 3],
+    /// Block index owning `pending_pos_0` for straddling prefill->decode indexer blocks.
+    #[serde(default)]
+    pub pending_pos_0_block: Option<u32>,
+    /// 3D `(T, H, W)` coordinates of the trailing partial `mtp_layer` QSA indexer block
+    /// (`clade:DES-508`).
+    #[serde(default)]
+    pub mtp_pending_pos_0: [i32; 3],
+    /// Block index owning `mtp_pending_pos_0` for straddling prefill->decode MTP indexer blocks.
+    #[serde(default)]
+    pub mtp_pending_pos_0_block: Option<u32>,
     /// Cache context capacity (`max_ctx`) at save time.
     pub max_ctx: u32,
     /// EOS token ID used for Layer-1 PLE n-gram tail padding.
@@ -932,6 +942,9 @@ pub fn save_cache_snapshot<B: Backend>(
             processed_tokens: cache.processed_tokens,
             rope_delta: cache.rope_delta,
             pending_pos_0: cache.pending_pos_0,
+            pending_pos_0_block: cache.pending_pos_0_block,
+            mtp_pending_pos_0: cache.mtp_pending_pos_0,
+            mtp_pending_pos_0_block: cache.mtp_pending_pos_0_block,
             max_ctx: cache.max_ctx,
             eos_token_id,
             gdn_state_dtype: gdn_dtype_to_str(cache.gdn_state_dtype).to_owned(),
@@ -1360,6 +1373,13 @@ pub fn load_cache_snapshot<B: Backend>(
     cache.processed_tokens = manifest.processed_tokens;
     cache.rope_delta = manifest.rope_delta;
     cache.pending_pos_0 = manifest.pending_pos_0;
+    let idx_r = tc.indexer_compress_ratio.max(1);
+    cache.pending_pos_0_block = manifest.pending_pos_0_block.or_else(|| {
+        (manifest.rope_delta != 0 && !manifest.processed_tokens.is_multiple_of(idx_r))
+            .then_some(manifest.processed_tokens / idx_r)
+    });
+    cache.mtp_pending_pos_0 = manifest.mtp_pending_pos_0;
+    cache.mtp_pending_pos_0_block = manifest.mtp_pending_pos_0_block;
     cache.gdn_state_dirty = false;
 
     Ok(LoadedSnapshot {
