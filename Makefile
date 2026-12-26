@@ -278,9 +278,9 @@ version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["versio
 dry = os.environ.get("DRY_RUN", "") in ("1", "true", "yes")
 crates = [
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
-    "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-tensor", "tensa-autograd",
-    "tensa-nn", "tensa-graph", "tensa-optim", "tensa-import", "tensa-vision-train",
-    "tensa-lm-train", "tensa", "tensa-server",
+    "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-audio-train", "tensa-tensor",
+    "tensa-autograd", "tensa-nn", "tensa-graph", "tensa-optim", "tensa-import",
+    "tensa-vision-train", "tensa-lm-train", "tensa",
 ]
 
 def is_published(crate: str) -> bool:

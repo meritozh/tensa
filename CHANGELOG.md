@@ -2,6 +2,25 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.10.0] - 2026-12-25
+
+Major feature release introducing **native Qwen4-35B-A3B multimodal vision inference** (Metal 4 NAX vision acceleration + multimodal MTP speculative decoding across OpenAI, Anthropic, and Responses APIs) alongside a **native GPU audio training stack** (`tensa-audio-train`, `tensa audio-verify`, and optional `lance` dataset backend in `tensa-data`) beating PyTorch 2.16.0 MPS across all 5 audio training benchmarks (`1.05×–5.74×`).
+
+### Added — Native Qwen4-35B-A3B Multimodal Vision (`#188`, `#189`)
+- **End-to-End Pure-Rust Vision Pipeline (`qwen4-rs-{core,tokenizer,backend,engine}`, `tensa-server`)**:
+  - `VisionLoadPolicy` (`Lazy` / `Eager` / `Off`, **0.00 GiB** vision GPU memory on text-only workloads, **84.0 ms** on-demand load of `851.77 MiB` BF16 weights with `unload()` support), `ImageDetail` pixel budgets, bounded image decoding with EXIF orientation and white alpha compositing, `smart_resize` (factor 32), two-pass Pillow-compatible bicubic resize, `2×2` spatial-merge block-major patchify, BLAKE3 content digests, and anti-injection-preserving `<|image_pad|>` expansion.
+  - 12 mirrored Metal 3/4 NAX & CUDA kernels (`vision_ops.metal`, `vision_ops.cu`): Metal 4 NAX zero-SMEM direct-device `matmul2d<64, 64, 64>` BF16 vision GEMM with in-register fused `None/GeluTanh/GeluErf/ResidualAdd` epilogues, head-contiguous BHSD `[H, N, HD]` 2D Axial RoPE (`head_dim = 72`), packed `cu_seqlens` Q-tiled Bidirectional FlashAttention-2 (`32×` lower K/V DRAM traffic), 4-stream HC scatter, 3D Interleaved MRoPE (`[11, 11, 10]`), decoupled `rope_delta` 1D decode, and stateless post-image sparse indexer kernels preserving the exact 3D `(T, H, W)` anchor across straddling prefill->decode blocks (`pending_pos_0_block` / `mtp_pending_pos_0_block`, persisted in `SnapshotManifest`).
+  - **Multimodal MTP Speculative Decoding & Production Serving**: Shifted 3D MRoPE priming of `cache.mtp_layer` + `cache.last_h`, OpenAI `/v1/chat/completions` (`image_url`), Anthropic `/v1/messages` (`image`), and Responses `/v1/responses` (`input_image`) routing with SSRF remote URL blocking, collision-free image-span `PrefixCache` keying, 128 MiB `VisionEmbedCache` LRU, first-token grammar masking + sampling penalty history preservation, explicit paged-KV guards with contiguous cache enforcement, and cooperative actor yielding + cancellation between ViT quanta and prefill chunks.
+  - **Measured on Apple M5 Pro (`Qwen4-35B-A3B-oQ4e-mtp`)**: `512×512` (256 visual tokens) 27-layer ViT **`61.7 ms`** (`7.27×` over Metal 3 baseline), `1024×1024` (1024 visual tokens) **`441.1 ms`** (`14.04×`), warm multimodal TTFT **`446 ms`** (304 prompt tokens), and steady MTP decode **`80.7–91.8 tok/s`**.
+
+### Added — GPU Audio Training Stack, Discriminators & Lance Dataset Backend (`#187`)
+- **New `tensa-audio-train` Crate & `tensa audio-verify` CLI**:
+  - Reusable GPU audio training building blocks: Mel-spectrogram & Multi-Resolution STFT losses, HiFi-GAN Multi-Period (`MPD`) + Multi-Resolution (`MRD`) discriminators, UTMOS22 neural MOS scoring, spectral/prosody verification (`tensa audio-verify`), and `tensa-autograd` / `tensa-nn` integration (`Snake1d`, `AdaIn1d`, `MelSpectrogram`, `MultiResStftLoss`, fused `FusedSnake1dFn` / `FusedAdaIn1dLeakyReluFn` / `FusedStftFn`).
+  - Apple Silicon Metal 4 NAX direct-device FP32 audio GEMMs (`5.76–7.40 TFLOP/s`), coalesced 32-channel `AdaIN1d` & fused `AdaIN1d + LeakyReLU` Metal/CUDA kernels, and SM75+/SM80+ CUDA Tensor Core implicit Conv2d MMA (`f16acc` fwd/bwd).
+  - **Apple M5 Pro Audio Benchmarks vs PyTorch 2.16.0 MPS (5/5 wins, `1.05×–5.74×`)**: Fused `AdaIN1d + LeakyReLU` **`0.598 ms`** (`5.74×`), MultiRes-STFT + Mel loss **`3.063 ms`** (`2.17×`), combined `MPD(5) + MRD(3)` D+G step **`185.7 ms`** (`1.45×`), and Audio GEMM `4096×1024×1024` **`7.40 TFLOP/s`** (`1.11×`).
+- **Optional Lance Dataset Backend (`tensa-data`, `--features lance`)**: Native Lance multimodal dataset reader with zero-Python random-access streaming and HuggingFace support.
+- **Release Tooling**: Updated `make publish-crates` to publish all 18 public `tensa-*` / `tensa` platform crates (adding `tensa-audio-train`).
+
 ## [0.9.2] - 2026-12-25
 
 Phase 8 & Phase 9 single-device training breakthrough release: **Metal 4.1 2-SG `32×64` dynamic-K direct-store NAX GEMM** (`6.20–7.31 TFLOP/s`), **Strided Apple Accelerate AMX BSHD FlashAttention** (`2.67×–4.10×` faster CPU attention), zero-copy DiT & fused `conv1d_gelu_btc` audio pipelines, a Metal 4 softmax/logsumexp WAR race fix, and local backoff-aware `make publish-crates` governance. Pure-Rust `tensa` now sweeps **9/9 Metal workloads (`1.09×–18.0×` vs PyTorch 2.16.0 MPS)** AND wins **6/6 end-to-end CPU training & JIT workloads (`1.06×–1.84×` vs PyTorch 2.16.0 CPU)** on Apple M5 Pro.
