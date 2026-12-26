@@ -8,11 +8,15 @@
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::State,
     http::{HeaderMap, StatusCode, header},
-    middleware::{self as axum_mw, Next},
     response::{IntoResponse, Response},
     routing::post,
+};
+#[cfg(feature = "qwen4")]
+use axum::{
+    extract::Request,
+    middleware::{self as axum_mw, Next},
 };
 use serde_json::{Value, json};
 

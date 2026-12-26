@@ -22,6 +22,7 @@ pub mod embed;
 pub mod gemma4;
 #[cfg(feature = "hf_io")]
 pub mod hf_hub;
+pub mod host;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "indextts")]

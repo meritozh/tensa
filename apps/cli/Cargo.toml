@@ -20,13 +20,9 @@ path = "src/main.rs"
 [features]
 default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
-    "dep:gemma4-rs",
     "tensa-server/gemma4",
 ]
 qwen4 = [
-    "dep:arc-swap",
-    "dep:qwen4-rs-core",
-    "dep:qwen4-rs-tokenizer",
     "tensa-server/qwen4",
 ]
 asr = [
@@ -48,8 +44,6 @@ music = [
 ]
 video = [
     "dep:ltx-pipeline",
-    "dep:wan-core",
-    "dep:wan-pipeline",
     "tensa-server/video",
 ]
 image = [
@@ -83,21 +77,17 @@ cuda = [
     "tensa-audio-train/cuda",
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
-    "gemma4-rs?/cuda",
     "cohere-transcribe?/cuda",
     "voxcpm-rs-core?/cuda",
     "index-tts-rs-core?/cuda",
     "ltx-pipeline?/cuda",
     "strands-decider?/cuda",
     "embedding-gemma2?/cuda",
-    "wan-core?/cuda",
-    "wan-pipeline?/cuda",
 ]
 
 [dependencies]
 ace-music-rs-core = { workspace = true, optional = true }
 anyhow.workspace = true
-arc-swap = { workspace = true, optional = true }
 axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
@@ -107,13 +97,10 @@ dirs.workspace = true
 embedding-gemma2 = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
-gemma4-rs = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
 ltx-pipeline = { workspace = true, optional = true }
 mime_guess.workspace = true
-qwen4-rs-core = { workspace = true, optional = true }
-qwen4-rs-tokenizer = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true
 rust-embed.workspace = true
@@ -137,8 +124,6 @@ unlimited-svg-core = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 voxcpm-rs-core = { workspace = true, optional = true }
-wan-core = { workspace = true, optional = true }
-wan-pipeline = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
