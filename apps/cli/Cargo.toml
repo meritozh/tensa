@@ -30,7 +30,6 @@ asr = [
     "tensa-server/asr",
 ]
 tts = [
-    "dep:voxcpm-rs-core",
     "tensa-server/tts",
 ]
 indextts = [
@@ -39,19 +38,15 @@ indextts = [
     "tensa-server/indextts",
 ]
 music = [
-    "dep:ace-music-rs-core",
     "tensa-server/music",
 ]
 video = [
-    "dep:ltx-pipeline",
     "tensa-server/video",
 ]
 image = [
-    "dep:flux-schnell-core",
     "tensa-server/image",
 ]
 svg = [
-    "dep:unlimited-svg-core",
     "tensa-server/svg",
 ]
 realtime = [
@@ -63,7 +58,6 @@ decide = [
     "tensa-server/decide",
 ]
 embed = [
-    "dep:embedding-gemma2",
     "tensa-server/embed",
 ]
 train = [
@@ -78,15 +72,11 @@ cuda = [
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
     "cohere-transcribe?/cuda",
-    "voxcpm-rs-core?/cuda",
     "index-tts-rs-core?/cuda",
-    "ltx-pipeline?/cuda",
     "strands-decider?/cuda",
-    "embedding-gemma2?/cuda",
 ]
 
 [dependencies]
-ace-music-rs-core = { workspace = true, optional = true }
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -94,12 +84,9 @@ blake3.workspace = true
 clap.workspace = true
 cohere-transcribe = { workspace = true, optional = true }
 dirs.workspace = true
-embedding-gemma2 = { workspace = true, optional = true }
-flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
-ltx-pipeline = { workspace = true, optional = true }
 mime_guess.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
 rusqlite.workspace = true
@@ -120,10 +107,8 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "s
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-unlimited-svg-core = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
-voxcpm-rs-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

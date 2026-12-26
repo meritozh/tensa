@@ -8498,7 +8498,6 @@ dependencies = [
 name = "tensa-cli"
 version = "0.11.1"
 dependencies = [
- "ace-music-rs-core",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -8506,12 +8505,9 @@ dependencies = [
  "clap",
  "cohere-transcribe",
  "dirs",
- "embedding-gemma2",
- "flux-schnell-core",
  "futures-util",
  "index-tts-rs-core",
  "indicatif",
- "ltx-pipeline",
  "mime_guess",
  "reqwest 0.13.5",
  "rusqlite",
@@ -8533,10 +8529,8 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
- "unlimited-svg-core",
  "url",
  "uuid",
- "voxcpm-rs-core",
 ]
 
 [[package]]
