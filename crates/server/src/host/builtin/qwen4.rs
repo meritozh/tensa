@@ -172,31 +172,38 @@ impl Qwen4 {
             ));
         }
         self.source.validate_weights(&["config.json"])?;
-        if !self.tokenizer_path().is_file() {
+        let base_cfg = self.load_base_config()?;
+        let tok_path = self.resolve_tokenizer_path(base_cfg.tokenizer_path.as_deref());
+        if !tok_path.is_file() {
             return Err(self.source.invalid("missing tokenizer file"));
         }
         Ok(())
     }
 
-    fn tokenizer_path(&self) -> PathBuf {
-        self.tokenizer
-            .clone()
-            .unwrap_or_else(|| self.source.dir.join("tokenizer.json"))
-    }
-
-    fn settings(&self, mode: RegistrationMode) -> Result<ServerConfig, HostError> {
-        let mut cfg = if let Some(path) = &self.config {
+    fn load_base_config(&self) -> Result<ServerConfig, HostError> {
+        if let Some(path) = &self.config {
             ServerConfig::load(Some(path)).map_err(|err| {
                 HostError::InvalidConfiguration(format!(
                     "failed to load config {}: {err}",
                     path.display()
                 ))
-            })?
+            })
         } else {
-            ServerConfig::default()
-        };
+            Ok(ServerConfig::default())
+        }
+    }
+
+    fn resolve_tokenizer_path(&self, yaml_tokenizer: Option<&Path>) -> PathBuf {
+        self.tokenizer
+            .clone()
+            .or_else(|| yaml_tokenizer.map(Path::to_path_buf))
+            .unwrap_or_else(|| self.source.dir.join("tokenizer.json"))
+    }
+
+    fn settings(&self, mode: RegistrationMode) -> Result<ServerConfig, HostError> {
+        let mut cfg = self.load_base_config()?;
         cfg.model_dir = self.source.dir.clone();
-        cfg.tokenizer_path = Some(self.tokenizer_path());
+        cfg.tokenizer_path = Some(self.resolve_tokenizer_path(cfg.tokenizer_path.as_deref()));
         cfg.chat_template_path = self.chat_template.clone().or(cfg.chat_template_path);
         if let Some(addr) = self.bind {
             cfg.listen_addr = addr;
@@ -354,6 +361,50 @@ mod tests {
         assert!(matches!(
             model.max_concurrency(0).check(),
             Err(HostError::InvalidConfiguration(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_honor_yaml_tokenizer_path_unless_builder_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let weights = dir.path().join("weights");
+        let external = dir.path().join("external");
+        tokio::fs::create_dir_all(&weights).await?;
+        tokio::fs::create_dir_all(&external).await?;
+        tokio::fs::write(weights.join("config.json"), "{}").await?;
+        tokio::fs::write(weights.join("model.safetensors"), []).await?;
+        let yaml_tok = external.join("yaml-tokenizer.json");
+        let cli_tok = external.join("override-tokenizer.json");
+        tokio::fs::write(&yaml_tok, "{}").await?;
+        tokio::fs::write(&cli_tok, "{}").await?;
+        let config_path = dir.path().join("server.yaml");
+        tokio::fs::write(
+            &config_path,
+            format!("tokenizerPath: {}\n", yaml_tok.display()),
+        )
+        .await?;
+
+        // YAML tokenizerPath succeeds even without weights/tokenizer.json.
+        let from_yaml = Qwen4::new("local", &weights).config(&config_path);
+        from_yaml.check()?;
+        let cfg = from_yaml.settings(RegistrationMode::Explicit)?;
+        assert_eq!(cfg.tokenizer_path.as_deref(), Some(yaml_tok.as_path()));
+
+        // Explicit builder override takes precedence over YAML tokenizerPath.
+        let overridden = Qwen4::new("local", &weights)
+            .config(&config_path)
+            .tokenizer(&cli_tok);
+        overridden.check()?;
+        let cfg = overridden.settings(RegistrationMode::Explicit)?;
+        assert_eq!(cfg.tokenizer_path.as_deref(), Some(cli_tok.as_path()));
+
+        // Without YAML or override, falls back to weights/tokenizer.json and fails when absent.
+        let fallback = Qwen4::new("local", &weights);
+        assert!(matches!(
+            fallback.check(),
+            Err(HostError::InvalidCheckpoint { .. })
         ));
         Ok(())
     }
